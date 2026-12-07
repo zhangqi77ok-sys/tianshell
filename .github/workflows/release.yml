@@ -70,18 +70,24 @@ jobs:
           }
 
           $notes = @(
-            "## TianShell $tag 安全与稳定性更新",
+            "## TianShell $tag 安全、AI 协同与稳定性全面升级",
             "",
-            "### 核心安全加固",
-            "- 严格校验本地 HTTP Host 与 Origin（拒绝缺失 Host、Origin: null 与前缀仿冒域名），令牌比对采用常量时间算法。",
-            "- 首页 HTML 接入鉴权，阻止未授权访问与 DNS Rebinding 获取本地访问令牌；调试日志 URL Token 自动脱敏。",
-            "- SFTP「在终端打开当前目录」改为单引号安全转义并仅发送至当前激活标签；密码/口令提示行跳过命令历史落盘。",
-            "- 临时私钥文件采用独占创建并在释放时先覆写零再删除。",
+            "### 核心安全与 AI 护栏",
+            "- 严格校验本地 HTTP Host 与 Origin（拒绝缺失 Host、Origin: null 与前缀仿冒域名），常量时间令牌比对；未鉴权访问首页返回 401 本地解锁引导页；调试日志 URL Token 自动脱敏并支持 2MB 轮转。",
+            "- 新增 MCP 安全策略（mcpPolicy: full/readonly/paused）、主机标签隔离（ai:deny / ai:readonly）、高危毁灭命令护栏与活动广播脱敏。",
+            "- 重构 MCP 脱敏为 JSON 叶子节点递归脱敏（杜绝破坏 JSON 引号）；新增 sftp_patch 局部补丁（含 SHA-256 乐观锁），sftp_read 显式标注脱敏警告，sftp_write 默认拦截误写 [redacted]；放行 TLS 证书与公钥读取。",
+            "- SFTP「在终端打开当前目录」改为单引号安全转义并仅发送至当前激活标签；密码/口令提示行跳过命令历史；临时私钥释放前覆写零再删除。",
             "",
-            "### 可用性与稳定性提升",
-            "- 支持主机域名 DNS 解析连接；终端 Screen 缓冲升级为 UTF-8 增量解码，修复中文与 Emoji 乱码。",
-            "- 修复 Windows 终端 Ctrl+F / Ctrl+C / Ctrl+V 与 SFTP 面板快捷键。",
-            "- 为 SSH 会话启用 30s Keepalive 心跳与 30s 后台超时保护，修复隧道非阻塞写入部分写/WouldBlock 误断连。"
+            "### AI 工具与 MCP 协议增强",
+            "- Streamable HTTP 过期 Mcp-Session-Id 规范返回 HTTP 404、非法 JSON 返 400、旧版 SSE post_message 异步返 202、未知方法返 -32601；为全部 33 个 MCP 工具补齐 MCP 2025 Tool Annotations。",
+            "- runtime.json 改为原子写入；tianshell-mcp --attach 读超时提升至 180s，支持断连/404 自动重读热重连与 chunked 解码。",
+            "- 修复 PowerShell 退出码历史污染与负退出码解析卡死，修复超长行吞 Marker 与 ST/DCS 转义残留；交互命令增加清行前缀与 FIFO 有界任务队列；输出截断升级为 Head 25% + Tail 75%。",
+            "",
+            "### SSH、隧道、SFTP 与桌面体验",
+            "- 支持主机域名 DNS 解析、30s Keepalive 心跳；重构跳板机为单线程非阻塞转发（消除 libssh2 并发竞争），修复 exec_command stdout/stderr 双流死锁。",
+            "- 大文件流式上传/下载/打包解绑 30s 短请求超时；修复下载进度恒 100% 并补齐 Content-Length；取消/断流注入流错误防止保存残缺文件；SFTP 按会话记忆浏览目录。",
+            "- 修复隧道僵尸「假在线」、解除 1MB/s 人工限速并补齐 Keepalive 与非阻塞写入重试。",
+            "- 终端 Screen 升级为 UTF-8 增量解码修复中文/Emoji 乱码；修复 Windows Ctrl+F/C/V、SFTP 快捷键、AI 标签高亮、CSP 放行 localhost/::1、WebView2 缓存目录隔离与启动失败弹窗，修复绿色包缺失 WebView2Loader.dll 与 read_ui 目录劫持。"
           ) -join "`n"
 
           $notesFile = Join-Path $env:RUNNER_TEMP "release-notes.md"
