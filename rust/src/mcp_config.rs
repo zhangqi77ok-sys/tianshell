@@ -33,79 +33,138 @@ pub fn tiancode_user_mcp_path() -> Result<PathBuf, String> {
     Ok(home.join(".tiancode").join("mcp.json"))
 }
 
+pub fn claude_user_mcp_path() -> Result<PathBuf, String> {
+    let home = dirs::home_dir().ok_or_else(|| "找不到用户主目录，没有写入 Claude Code 配置".to_string())?;
+    Ok(home.join(".claude.json"))
+}
+
+pub fn codex_user_mcp_path() -> Result<PathBuf, String> {
+    let home = dirs::home_dir().ok_or_else(|| "找不到用户主目录，没有写入 Codex 配置".to_string())?;
+    Ok(home.join(".codex").join("config.toml"))
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 pub struct McpClientSyncResult {
     pub client: String,
     pub path: String,
     pub action: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 pub fn sync_detected_mcp_clients(url: &str, token: &str) -> Vec<McpClientSyncResult> {
-    let mut results = Vec::new();
-    let home = match dirs::home_dir() {
-        Some(h) => h,
-        None => return results,
+    let Some(home) = dirs::home_dir() else {
+        return Vec::new();
     };
+    sync_detected_mcp_clients_in(&home, url, token)
+}
 
-    // 1. TianCode: 检测 ~/.tiancode 目录
-    let tiancode_dir = home.join(".tiancode");
-    if tiancode_dir.exists() {
-        let path = tiancode_dir.join("mcp.json");
-        if let Ok(action) = write_cursor_mcp_file(&path, url, token) {
-            results.push(McpClientSyncResult {
-                client: "tiancode".into(),
-                path: path.display().to_string(),
-                action: action.as_str().into(),
-            });
-        }
+/// 在指定主目录下自动发现并同步 TianCode / Cursor / Claude Code / Codex 四类客户端配置，失败显式上报不静默吞错。
+pub fn sync_detected_mcp_clients_in(home: &Path, url: &str, token: &str) -> Vec<McpClientSyncResult> {
+    let mut results = Vec::new();
+
+    if home.join(".tiancode").exists() {
+        let path = home.join(".tiancode").join("mcp.json");
+        results.push(record_sync("tiancode", &path, write_cursor_mcp_file(&path, url, token)));
     }
-
-    // 2. Cursor: 检测 ~/.cursor 目录
-    let cursor_dir = home.join(".cursor");
-    if cursor_dir.exists() {
-        let path = cursor_dir.join("mcp.json");
-        if let Ok(action) = write_cursor_mcp_file(&path, url, token) {
-            results.push(McpClientSyncResult {
-                client: "cursor".into(),
-                path: path.display().to_string(),
-                action: action.as_str().into(),
-            });
-        }
+    if home.join(".cursor").exists() {
+        let path = home.join(".cursor").join("mcp.json");
+        results.push(record_sync("cursor", &path, write_cursor_mcp_file(&path, url, token)));
+    }
+    let claude_json = home.join(".claude.json");
+    if claude_json.exists() || home.join(".claude").exists() {
+        results.push(record_sync("claude", &claude_json, write_claude_mcp_file(&claude_json, url, token)));
+    }
+    if home.join(".codex").exists() {
+        let path = home.join(".codex").join("config.toml");
+        results.push(record_sync("codex", &path, write_codex_mcp_file(&path, url, token)));
     }
 
     results
 }
 
+fn record_sync(client: &str, path: &Path, outcome: Result<CursorMcpAction, String>) -> McpClientSyncResult {
+    match outcome {
+        Ok(action) => McpClientSyncResult {
+            client: client.into(),
+            path: path.display().to_string(),
+            action: action.as_str().into(),
+            error: None,
+        },
+        Err(err) => McpClientSyncResult {
+            client: client.into(),
+            path: path.display().to_string(),
+            action: "error".into(),
+            error: Some(err),
+        },
+    }
+}
+
 pub fn write_cursor_mcp_file(path: &Path, url: &str, token: &str) -> Result<CursorMcpAction, String> {
+    write_json_mcp_file(path, "Cursor", |orig| merge_cursor_mcp(orig, url, token))
+}
+
+pub fn write_claude_mcp_file(path: &Path, url: &str, token: &str) -> Result<CursorMcpAction, String> {
+    write_json_mcp_file(path, "Claude Code", |orig| merge_claude_mcp(orig, url, token))
+}
+
+fn write_json_mcp_file(
+    path: &Path,
+    label: &str,
+    merge: impl FnOnce(Option<&str>) -> Result<(Value, bool), String>,
+) -> Result<CursorMcpAction, String> {
     let existed = path.exists();
     let original = if existed {
-        Some(fs::read_to_string(path).map_err(|err| format!("读不到 Cursor 配置: {err}"))?)
+        Some(fs::read_to_string(path).map_err(|err| format!("读不到 {label} 配置: {err}"))?)
     } else {
         None
     };
-    let (next, changed) = merge_cursor_mcp(original.as_deref(), url, token)?;
+    let (next, changed) = merge(original.as_deref())?;
     if !changed {
         return Ok(CursorMcpAction::Unchanged);
     }
-    let mut text = serde_json::to_string_pretty(&next).map_err(|err| format!("整理 Cursor 配置失败: {err}"))?;
+    let mut text = serde_json::to_string_pretty(&next).map_err(|err| format!("整理 {label} 配置失败: {err}"))?;
     if !text.ends_with('\n') {
         text.push('\n');
     }
-    write_private_atomic(path, text.as_bytes()).map_err(|err| format!("写不了 Cursor 配置: {err}"))?;
+    write_private_atomic(path, text.as_bytes()).map_err(|err| format!("写不了 {label} 配置: {err}"))?;
+    Ok(if existed { CursorMcpAction::Updated } else { CursorMcpAction::Created })
+}
+
+pub fn write_codex_mcp_file(path: &Path, url: &str, token: &str) -> Result<CursorMcpAction, String> {
+    let existed = path.exists();
+    let original = if existed {
+        Some(fs::read_to_string(path).map_err(|err| format!("读不到 Codex 配置: {err}"))?)
+    } else {
+        None
+    };
+    let (next, changed) = merge_codex_toml(original.as_deref(), url, token)?;
+    if !changed {
+        return Ok(CursorMcpAction::Unchanged);
+    }
+    write_private_atomic(path, next.as_bytes()).map_err(|err| format!("写不了 Codex 配置: {err}"))?;
     Ok(if existed { CursorMcpAction::Updated } else { CursorMcpAction::Created })
 }
 
 /// 返回合并后的文档，以及 tianshell 这一条是否和原来不同。
 /// 失败时调用方不应写文件。错误文案不包含令牌或文件正文。
 pub fn merge_cursor_mcp(existing: Option<&str>, url: &str, token: &str) -> Result<(Value, bool), String> {
-    let entry = cursor_entry(url, token);
+    merge_json_mcp_entry(existing, "Cursor", cursor_entry(url, token))
+}
+
+/// 合并 Claude Code 用户级 `~/.claude.json`，保留所有其余顶层键与其他 MCP 服务。
+pub fn merge_claude_mcp(existing: Option<&str>, url: &str, token: &str) -> Result<(Value, bool), String> {
+    merge_json_mcp_entry(existing, "Claude Code", claude_entry(url, token))
+}
+
+fn merge_json_mcp_entry(existing: Option<&str>, label: &str, entry: Value) -> Result<(Value, bool), String> {
     let trimmed = existing.map(str::trim).filter(|text| !text.is_empty());
     let mut root = match trimmed {
         None => json!({}),
-        Some(text) => serde_json::from_str::<Value>(text).map_err(|_| "Cursor 配置不是合法 JSON，没有改动".to_string())?,
+        Some(text) => serde_json::from_str::<Value>(text).map_err(|_| format!("{label} 配置不是合法 JSON，没有改动"))?,
     };
     if !root.is_object() {
-        return Err("Cursor 配置的顶层不是对象，没有改动".into());
+        return Err(format!("{label} 配置的顶层不是对象，没有改动"));
     }
     match root.get("mcpServers") {
         None => {
@@ -123,8 +182,93 @@ pub fn merge_cursor_mcp(existing: Option<&str>, url: &str, token: &str) -> Resul
     }
 }
 
+/// 精确更新 Codex `~/.codex/config.toml` 中的 `[mcp_servers.tianshell]` 段，完整保留用户注释与其它配置段。
+pub fn merge_codex_toml(existing: Option<&str>, url: &str, token: &str) -> Result<(String, bool), String> {
+    let esc_url = toml_escape_basic(url, "MCP 地址")?;
+    let esc_token = toml_escape_basic(token, "访问令牌")?;
+    let block = format!(
+        "[mcp_servers.tianshell]\nurl = \"{esc_url}\"\nhttp_headers = {{ Authorization = \"Bearer {esc_token}\" }}\n"
+    );
+    let Some(raw) = existing.filter(|s| !s.trim().is_empty()) else {
+        return Ok((block, true));
+    };
+    let mut kept = Vec::new();
+    let mut in_tianshell = false;
+    let mut inserted = false;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if let Some(header) = parse_toml_header(trimmed) {
+            if is_tianshell_toml_header(header) {
+                if !inserted {
+                    kept.push(block.trim_end().to_string());
+                    inserted = true;
+                }
+                in_tianshell = true;
+                continue;
+            }
+            if in_tianshell {
+                in_tianshell = false;
+                if kept.last().map(|s| !s.is_empty()).unwrap_or(false) {
+                    kept.push(String::new());
+                }
+            }
+        }
+        if !in_tianshell {
+            kept.push(line.to_string());
+        }
+    }
+    if !inserted {
+        if kept.last().map(|s| !s.is_empty()).unwrap_or(false) {
+            kept.push(String::new());
+        }
+        kept.push(block.trim_end().to_string());
+    }
+    let mut next = kept.join("\n");
+    if !next.ends_with('\n') {
+        next.push('\n');
+    }
+    let normalized_raw = raw.replace("\r\n", "\n");
+    let changed = next != normalized_raw && format!("{normalized_raw}\n") != next;
+    Ok((next, changed))
+}
+
+fn parse_toml_header(trimmed: &str) -> Option<&str> {
+    if !trimmed.starts_with('[') {
+        return None;
+    }
+    let body = trimmed.split('#').next()?.trim();
+    if body.starts_with("[[") && body.ends_with("]]") && body.len() > 4 {
+        Some(body[2..body.len() - 2].trim())
+    } else if body.ends_with(']') && body.len() > 2 {
+        Some(body[1..body.len() - 1].trim())
+    } else {
+        None
+    }
+}
+
+fn is_tianshell_toml_header(header: &str) -> bool {
+    header == "mcp_servers.tianshell" || header.starts_with("mcp_servers.tianshell.")
+}
+
+fn toml_escape_basic(value: &str, label: &str) -> Result<String, String> {
+    if value.contains('\0') || value.contains('\r') || value.contains('\n') {
+        return Err(format!("{label} 包含非法控制字符，没有改动"));
+    }
+    Ok(value.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
 fn cursor_entry(url: &str, token: &str) -> Value {
     json!({
+        "url": url,
+        "headers": {
+            "Authorization": format!("Bearer {token}")
+        }
+    })
+}
+
+fn claude_entry(url: &str, token: &str) -> Value {
+    json!({
+        "type": "http",
         "url": url,
         "headers": {
             "Authorization": format!("Bearer {token}")
@@ -216,5 +360,68 @@ mod tests {
         let tc_path = tiancode_user_mcp_path().unwrap();
         let s = tc_path.to_string_lossy();
         assert!(s.ends_with(".tiancode/mcp.json") || s.ends_with(".tiancode\\mcp.json"));
+    }
+
+    #[test]
+    fn claude_and_codex_mergers_preserve_existing_config_and_report_errors() {
+        // Claude Code (~/.claude.json) 保留 projects/numStartups 与其它 MCP，仅写入 type=http 的 tianshell
+        let claude_existing = r#"{
+          "numStartups": 12,
+          "projects": {"/work": {}},
+          "mcpServers": {
+            "github": {"command": "npx", "args": ["-y", "gh"]}
+          }
+        }"#;
+        let (doc, changed) = merge_claude_mcp(Some(claude_existing), URL, TOKEN).unwrap();
+        assert!(changed);
+        assert_eq!(doc["numStartups"], 12);
+        assert_eq!(doc["mcpServers"]["github"]["command"], "npx");
+        assert_eq!(doc["mcpServers"]["tianshell"]["type"], "http");
+        assert_eq!(doc["mcpServers"]["tianshell"]["url"], URL);
+        let (_, changed_again) = merge_claude_mcp(Some(&doc.to_string()), URL, TOKEN).unwrap();
+        assert!(!changed_again);
+
+        // Codex (~/.codex/config.toml) 保留注释和其它段，仅精确替换 [mcp_servers.tianshell]
+        let codex_existing = "\
+# user comment
+model = \"gpt-5\"
+
+[mcp_servers.other]
+command = \"npx\"
+
+[mcp_servers.tianshell]
+url = \"http://127.0.0.1:1/mcp\"
+[mcp_servers.tianshell.http_headers]
+Authorization = \"Bearer old\"
+
+[profiles.fast] # keep inline comment
+approval_policy = \"on-request\"
+
+[[custom_rules]]
+name = \"keep-array-table\"
+";
+        let (toml_next, toml_changed) = merge_codex_toml(Some(codex_existing), URL, TOKEN).unwrap();
+        assert!(toml_changed);
+        assert!(toml_next.contains("# user comment"));
+        assert!(toml_next.contains("[mcp_servers.other]"));
+        assert!(toml_next.contains("[profiles.fast] # keep inline comment"));
+        assert!(toml_next.contains("[[custom_rules]]"));
+        assert!(toml_next.contains(URL));
+        assert!(!toml_next.contains("Bearer old"));
+        let (_, toml_same) = merge_codex_toml(Some(&toml_next), URL, TOKEN).unwrap();
+        assert!(!toml_same);
+
+        // 在沙箱目录中端到端验证 sync_detected_mcp_clients_in 覆盖 4 类客户端并显式上报损坏配置错误
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".cursor")).unwrap();
+        std::fs::write(dir.path().join(".cursor").join("mcp.json"), "{broken").unwrap();
+        std::fs::create_dir_all(dir.path().join(".claude")).unwrap();
+        std::fs::create_dir_all(dir.path().join(".codex")).unwrap();
+        let synced = sync_detected_mcp_clients_in(dir.path(), URL, TOKEN);
+        let cursor = synced.iter().find(|r| r.client == "cursor").unwrap();
+        assert_eq!(cursor.action, "error");
+        assert!(cursor.error.is_some());
+        assert!(synced.iter().any(|r| r.client == "claude" && r.action == "created"));
+        assert!(synced.iter().any(|r| r.client == "codex" && r.action == "created"));
     }
 }

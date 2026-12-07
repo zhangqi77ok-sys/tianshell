@@ -1,8 +1,10 @@
+use std::collections::HashSet;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
 use std::time::Duration;
 use base64::Engine;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use ssh2::Session;
 use thiserror::Error;
@@ -397,6 +399,144 @@ pub fn truncate_output(text: String, max_chars: usize) -> (String, bool) {
     (format!("{head}\n…（已省略中间 {omitted} 字符）…\n{tail}"), true)
 }
 
+/// 一次性探测远端主机基础环境画像的只读 POSIX 脚本。
+pub const HOST_PROBE_COMMAND: &str = "\
+echo __HOSTNAME__; hostname 2>/dev/null || uname -n; \
+echo __OS__; (grep -m1 '^PRETTY_NAME=' /etc/os-release 2>/dev/null | cut -d= -f2- | tr -d '\"') || uname -s; \
+echo __KERNEL__; uname -r 2>/dev/null || true; \
+echo __ARCH__; uname -m 2>/dev/null || true; \
+echo __SHELL__; printf '%s\\n' \"${SHELL:-/bin/sh}\"; \
+echo __USER__; id -un 2>/dev/null || whoami 2>/dev/null || true; \
+echo __HOME__; printf '%s\\n' \"${HOME:-}\"; \
+echo __PKG__; for p in apt-get dnf yum apk pacman zypper brew; do command -v $p >/dev/null 2>&1 && { echo $p; break; }; done; \
+echo __TOOLS__; for t in docker podman systemctl nginx git rg jq curl python3 node java go cargo tmux kubectl ss lsof; do command -v $t >/dev/null 2>&1 && printf '%s ' $t; done; echo ''; \
+echo __CPU__; nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || true; \
+echo __MEM__; awk '/^MemTotal:/ {printf \"%d\\n\", $2/1024}' /proc/meminfo 2>/dev/null || true; \
+echo __DISK__; df -P / 2>/dev/null | awk 'NR==2 {print $5}' || true";
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostProfile {
+    pub hostname: String,
+    pub os: String,
+    pub kernel: String,
+    pub arch: String,
+    pub shell: String,
+    pub user: String,
+    pub home: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pkg_manager: Option<String>,
+    pub tools: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cpu_cores: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mem_total_mb: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub root_disk_use: Option<String>,
+}
+
+/// 解析 `HOST_PROBE_COMMAND` 输出为结构化主机环境画像。
+pub fn parse_host_probe_output(raw: &str) -> HostProfile {
+    let mut profile = HostProfile::default();
+    let mut section = "";
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("__") && trimmed.ends_with("__") {
+            section = trimmed;
+            continue;
+        }
+        if trimmed.is_empty() {
+            continue;
+        }
+        apply_probe_section(&mut profile, section, trimmed);
+    }
+    profile
+}
+
+fn apply_probe_section(profile: &mut HostProfile, section: &str, value: &str) {
+    match section {
+        "__HOSTNAME__" if profile.hostname.is_empty() => profile.hostname = value.to_string(),
+        "__OS__" if profile.os.is_empty() => profile.os = value.to_string(),
+        "__KERNEL__" if profile.kernel.is_empty() => profile.kernel = value.to_string(),
+        "__ARCH__" if profile.arch.is_empty() => profile.arch = value.to_string(),
+        "__SHELL__" if profile.shell.is_empty() => profile.shell = value.to_string(),
+        "__USER__" if profile.user.is_empty() => profile.user = value.to_string(),
+        "__HOME__" if profile.home.is_empty() => profile.home = value.to_string(),
+        "__PKG__" if profile.pkg_manager.is_none() => profile.pkg_manager = Some(value.to_string()),
+        "__TOOLS__" => {
+            for tool in value.split_whitespace() {
+                if !profile.tools.iter().any(|t| t == tool) {
+                    profile.tools.push(tool.to_string());
+                }
+            }
+        }
+        "__CPU__" if profile.cpu_cores.is_none() => profile.cpu_cores = value.parse::<u32>().ok(),
+        "__MEM__" if profile.mem_total_mb.is_none() => profile.mem_total_mb = value.parse::<u64>().ok(),
+        "__DISK__" if profile.root_disk_use.is_none() => profile.root_disk_use = Some(value.to_string()),
+        _ => {}
+    }
+}
+
+/// 按主机列表、分组名/ID 或标签筛选批量执行目标，强制去重、上限控制且不允许无范围全库扫射。
+pub fn select_batch_hosts(
+    store: &HostStore,
+    hosts: &[String],
+    group: Option<&str>,
+    tag: Option<&str>,
+    max_hosts: usize,
+) -> Result<Vec<HostRecord>, String> {
+    let group_q = group.map(str::trim).filter(|s| !s.is_empty());
+    let tag_q = tag.map(str::trim).filter(|s| !s.is_empty());
+    if hosts.is_empty() && group_q.is_none() && tag_q.is_none() {
+        return Err("必须至少指定 hosts、group 或 tag 之一，禁止无范围批量执行".into());
+    }
+    let mut seen = HashSet::new();
+    let mut picked = Vec::new();
+    for query in hosts {
+        let q = query.trim();
+        let rec = store
+            .list()
+            .iter()
+            .find(|h| h.id == q || h.alias.eq_ignore_ascii_case(q))
+            .ok_or_else(|| format!("未找到主机「{q}」"))?;
+        if seen.insert(rec.id.clone()) {
+            picked.push(rec.clone());
+        }
+    }
+    if let Some(gq) = group_q {
+        let group_ids: HashSet<String> = store
+            .list_groups()
+            .iter()
+            .filter(|g| g.id == gq || g.name.eq_ignore_ascii_case(gq))
+            .map(|g| g.id.clone())
+            .collect();
+        for rec in store.list() {
+            let matched = rec
+                .group_id
+                .as_deref()
+                .map(|gid| gid == gq || group_ids.contains(gid))
+                .unwrap_or(false);
+            if matched && seen.insert(rec.id.clone()) {
+                picked.push(rec.clone());
+            }
+        }
+    }
+    if let Some(tq) = tag_q {
+        for rec in store.list() {
+            if rec.tags.iter().any(|t| t.eq_ignore_ascii_case(tq)) && seen.insert(rec.id.clone()) {
+                picked.push(rec.clone());
+            }
+        }
+    }
+    if picked.is_empty() {
+        return Err("没有匹配任何目标主机".into());
+    }
+    if picked.len() > max_hosts {
+        return Err(format!("命中主机数（{}）超过单次批量上限（{max_hosts}），请缩小范围", picked.len()));
+    }
+    Ok(picked)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -432,5 +572,78 @@ mod tests {
         assert!(truncated);
         assert!(out.contains("HEAD_START"), "must keep head: {out}");
         assert!(out.contains("TAIL_FATAL_ERROR"), "must keep tail error: {out}");
+    }
+
+    #[test]
+    fn parse_host_probe_output_extracts_os_tools_and_capacity() {
+        let sample = "\
+__HOSTNAME__
+prod-web-01
+__OS__
+Ubuntu 24.04.1 LTS
+__KERNEL__
+6.8.0-45-generic
+__ARCH__
+x86_64
+__SHELL__
+/bin/bash
+__USER__
+ops
+__HOME__
+/home/ops
+__PKG__
+apt-get
+__TOOLS__
+docker git rg nginx curl python3
+__CPU__
+8
+__MEM__
+16384
+__DISK__
+42%
+";
+        let profile = parse_host_probe_output(sample);
+        assert_eq!(profile.hostname, "prod-web-01");
+        assert_eq!(profile.os, "Ubuntu 24.04.1 LTS");
+        assert_eq!(profile.kernel, "6.8.0-45-generic");
+        assert_eq!(profile.pkg_manager.as_deref(), Some("apt-get"));
+        assert_eq!(profile.cpu_cores, Some(8));
+        assert_eq!(profile.mem_total_mb, Some(16384));
+        assert_eq!(profile.root_disk_use.as_deref(), Some("42%"));
+        assert!(profile.tools.contains(&"docker".to_string()));
+        assert!(profile.tools.contains(&"rg".to_string()));
+    }
+
+    #[test]
+    fn select_batch_hosts_filters_deduplicates_and_requires_scope() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = crate::vault::load_or_create_master_key(&dir.path().join("vault.key")).unwrap();
+        let mut store = HostStore::load(dir.path().join("hosts.json"), key).unwrap();
+        let group = store.save_group("WebCluster", None).unwrap();
+        store
+            .save_draft(&serde_json::json!({
+                "alias": "web-1", "host": "10.0.1.1", "username": "ops",
+                "authType": "password", "secret": "pw",
+                "groupId": group.id, "tags": ["prod", "nginx"]
+            }))
+            .unwrap();
+        store
+            .save_draft(&serde_json::json!({
+                "alias": "web-2", "host": "10.0.1.2", "username": "ops",
+                "authType": "password", "secret": "pw",
+                "groupId": group.id, "tags": ["prod", "ai:deny"]
+            }))
+            .unwrap();
+        // 空选择器必须拒绝，防止误扫全库
+        assert!(select_batch_hosts(&store, &[], None, None, 32).is_err());
+        // 同时传 hosts + group 自动去重
+        let picked = select_batch_hosts(&store, &["web-1".into()], Some("webcluster"), None, 32).unwrap();
+        assert_eq!(picked.len(), 2);
+        // 按标签筛选
+        let by_tag = select_batch_hosts(&store, &[], None, Some("NGINX"), 32).unwrap();
+        assert_eq!(by_tag.len(), 1);
+        assert_eq!(by_tag[0].alias, "web-1");
+        // 指定不存在的主机必须报错
+        assert!(select_batch_hosts(&store, &["ghost".into()], None, None, 32).is_err());
     }
 }

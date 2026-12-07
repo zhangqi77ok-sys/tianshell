@@ -6,11 +6,65 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
+use serde::Serialize;
 use serde_json::{json, Value};
 use ssh2::{Channel, Session};
+use uuid::Uuid;
 use crate::ssh::{connect_chain, SshTarget};
 use crate::state::lock;
 use crate::types::TunnelRule;
+use crate::util::iso_now;
+
+const MAX_EPHEMERAL_TUNNELS: usize = 16;
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EphemeralTunnelInfo {
+    pub id: String,
+    pub host_id: String,
+    pub alias: String,
+    pub local_host: String,
+    pub local_port: u16,
+    pub remote_host: String,
+    pub remote_port: u16,
+    pub active: bool,
+    pub connections: usize,
+    pub created_at: String,
+}
+
+pub struct EphemeralTunnelRequest<'a> {
+    pub host_id: &'a str,
+    pub alias: &'a str,
+    pub remote_host: &'a str,
+    pub remote_port: u16,
+    pub local_port: u16,
+}
+
+/// 构造临时本地端口转发规则（强制绑定 127.0.0.1，不写入持久化 tunnels.json）。
+pub fn build_ephemeral_rule(
+    host_id: &str,
+    remote_host: &str,
+    remote_port: u16,
+    local_port: u16,
+) -> Result<TunnelRule, String> {
+    let target = remote_host.trim();
+    if target.is_empty() || target.contains('\0') || target.chars().any(char::is_whitespace) {
+        return Err("无效的 remote_host".into());
+    }
+    if remote_port == 0 {
+        return Err("remote_port 必须在 1..=65535 之间".into());
+    }
+    Ok(TunnelRule {
+        id: format!("eph-{}", Uuid::new_v4().simple()),
+        name: format!("ephemeral-{target}:{remote_port}"),
+        host_id: host_id.to_string(),
+        mode: "local".into(),
+        local_host: "127.0.0.1".into(),
+        local_port,
+        remote_host: Some(target.to_string()),
+        remote_port: Some(remote_port),
+    })
+}
 
 struct ActiveTunnel {
     port: u16,
@@ -22,6 +76,7 @@ struct ActiveTunnel {
 pub struct TunnelManager {
     active: Mutex<HashMap<String, ActiveTunnel>>,
     errors: Mutex<HashMap<String, String>>,
+    ephemeral: Mutex<HashMap<String, EphemeralTunnelInfo>>,
 }
 
 impl TunnelManager {
@@ -29,6 +84,7 @@ impl TunnelManager {
         Self {
             active: Mutex::new(HashMap::new()),
             errors: Mutex::new(HashMap::new()),
+            ephemeral: Mutex::new(HashMap::new()),
         }
     }
 
@@ -119,12 +175,72 @@ impl TunnelManager {
         for id in ids {
             self.stop(&id);
         }
+        lock(&self.ephemeral).clear();
     }
 
-    pub fn runtimes(&self, rules: &[TunnelRule]) -> Vec<Value> {
+    /// 启动一条不落盘的临时本地转发隧道（默认 127.0.0.1:0 由系统自动分配空闲端口），进程退出时自动关闭。
+    pub fn start_ephemeral(
+        &self,
+        req: &EphemeralTunnelRequest<'_>,
+        chain: &[SshTarget],
+    ) -> Result<EphemeralTunnelInfo, String> {
+        self.reap_finished();
+        if lock(&self.ephemeral).len() >= MAX_EPHEMERAL_TUNNELS {
+            return Err(format!(
+                "活跃临时隧道数量已达上限（{MAX_EPHEMERAL_TUNNELS}），请先调用 close_ephemeral_tunnel 释放"
+            ));
+        }
+        let rule = build_ephemeral_rule(req.host_id, req.remote_host, req.remote_port, req.local_port)?;
+        let bound_port = self.start(&rule, chain)?;
+        let info = EphemeralTunnelInfo {
+            id: rule.id.clone(),
+            host_id: req.host_id.to_string(),
+            alias: req.alias.to_string(),
+            local_host: rule.local_host,
+            local_port: bound_port,
+            remote_host: rule.remote_host.unwrap_or_else(|| "127.0.0.1".into()),
+            remote_port: req.remote_port,
+            active: true,
+            connections: 0,
+            created_at: iso_now(),
+        };
+        lock(&self.ephemeral).insert(rule.id, info.clone());
+        Ok(info)
+    }
+
+    /// 停止一条临时隧道（拒绝误关用户的持久化隧道规则）。
+    pub fn stop_ephemeral(&self, id: &str) -> Result<(), String> {
+        let removed = lock(&self.ephemeral).remove(id);
+        if removed.is_none() {
+            return Err(format!("未找到临时隧道「{id}」（不能用此接口关闭持久化规则）"));
+        }
+        self.stop(id);
+        Ok(())
+    }
+
+    /// 列出所有活跃临时隧道，同时回收已退出的僵尸句柄。
+    pub fn list_ephemeral(&self) -> Vec<EphemeralTunnelInfo> {
+        self.reap_finished();
+        let active = lock(&self.active);
+        let mut eph = lock(&self.ephemeral);
+        eph.retain(|id, _| active.contains_key(id));
+        eph.values()
+            .map(|item| {
+                let mut copy = item.clone();
+                copy.active = true;
+                copy.connections = active
+                    .get(&item.id)
+                    .map(|t| t.conns.load(Ordering::Relaxed))
+                    .unwrap_or(0);
+                copy
+            })
+            .collect()
+    }
+
+    fn reap_finished(&self) {
         let mut active = lock(&self.active);
         let mut errors = lock(&self.errors);
-        // 清理已异常退出的僵尸隧道线程，避免界面永久显示「假在线」。
+        let mut eph = lock(&self.ephemeral);
         let finished_ids: Vec<(String, bool)> = active
             .iter()
             .filter(|(_, item)| item.join.as_ref().is_some_and(JoinHandle::is_finished))
@@ -136,10 +252,17 @@ impl TunnelManager {
                     let _ = handle.join();
                 }
             }
+            eph.remove(&id);
             if !was_stopped {
                 errors.entry(id).or_insert_with(|| "隧道连接已断开".into());
             }
         }
+    }
+
+    pub fn runtimes(&self, rules: &[TunnelRule]) -> Vec<Value> {
+        self.reap_finished();
+        let active = lock(&self.active);
+        let errors = lock(&self.errors);
         rules
             .iter()
             .map(|rule| {
@@ -167,6 +290,12 @@ impl TunnelManager {
 impl Default for TunnelManager {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+impl Drop for TunnelManager {
+    fn drop(&mut self) {
+        self.stop_all();
     }
 }
 
@@ -507,5 +636,52 @@ mod tests {
         let list = manager.runtimes(&[rule]);
         assert_eq!(list[0]["active"], json!(false), "finished tunnel must not report active=true");
         assert!(lock(&manager.active).is_empty(), "finished tunnel handle must be reaped");
+    }
+
+    #[test]
+    fn ephemeral_tunnels_are_validated_isolated_and_reaped() {
+        assert!(build_ephemeral_rule("h1", "127.0.0.1", 0, 0).is_err());
+        assert!(build_ephemeral_rule("h1", "", 5432, 0).is_err());
+        let rule = build_ephemeral_rule("h1", "127.0.0.1", 5432, 0).unwrap();
+        assert!(rule.id.starts_with("eph-"));
+        assert_eq!(rule.local_host, "127.0.0.1");
+        assert_eq!(rule.local_port, 0);
+        assert_eq!(rule.remote_port, Some(5432));
+
+        let manager = TunnelManager::new();
+        // 拒绝关闭非临时隧道 ID
+        assert!(manager.stop_ephemeral("persistent-rule-1").is_err());
+
+        // 已结束的临时隧道会被自动回收
+        let handle = thread::spawn(|| {});
+        while !handle.is_finished() {
+            thread::sleep(Duration::from_millis(1));
+        }
+        lock(&manager.active).insert(
+            "eph-done".into(),
+            ActiveTunnel {
+                port: 49999,
+                conns: Arc::new(AtomicUsize::new(0)),
+                stop: Arc::new(AtomicBool::new(false)),
+                join: Some(handle),
+            },
+        );
+        lock(&manager.ephemeral).insert(
+            "eph-done".into(),
+            EphemeralTunnelInfo {
+                id: "eph-done".into(),
+                host_id: "h1".into(),
+                alias: "db".into(),
+                local_host: "127.0.0.1".into(),
+                local_port: 49999,
+                remote_host: "127.0.0.1".into(),
+                remote_port: 5432,
+                active: true,
+                connections: 0,
+                created_at: "2026-01-01T00:00:00Z".into(),
+            },
+        );
+        assert!(manager.list_ephemeral().is_empty());
+        assert!(lock(&manager.active).is_empty());
     }
 }

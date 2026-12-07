@@ -203,8 +203,8 @@ pub fn read_bytes_limited(sess: &Session, file_path: &str, max_bytes: usize) -> 
     Ok((buf, truncated))
 }
 
-fn looks_like_private_key(buf: &[u8]) -> bool {
-    let head = &buf[..buf.len().min(4096)];
+pub(crate) fn looks_like_private_key(buf: &[u8]) -> bool {
+    let head = &buf[..buf.len().min(PRIVATE_KEY_PROBE_BYTES)];
     let text = String::from_utf8_lossy(head).to_ascii_uppercase();
     text.contains("PRIVATE KEY")
 }
@@ -851,6 +851,760 @@ fn write_exclusive(sftp: &ssh2::Sftp, path: &str, bytes: &[u8], mode: u32, on_pr
     }
     file.flush()?;
     Ok(())
+}
+
+pub const DEFAULT_TRANSFER_MAX_BYTES: u64 = 256 * 1024 * 1024;
+pub const HARD_TRANSFER_MAX_BYTES: u64 = 1024 * 1024 * 1024;
+pub const DEFAULT_TRANSFER_MAX_FILES: usize = 500;
+pub const HARD_TRANSFER_MAX_FILES: usize = 5_000;
+const MAX_TRANSFER_DEPTH: usize = 32;
+const STREAM_CHUNK_BYTES: usize = 65_536;
+const PRIVATE_KEY_PROBE_BYTES: usize = 4096;
+
+#[derive(Debug, Clone)]
+pub struct TransferOptions {
+    pub overwrite: bool,
+    pub max_bytes: u64,
+    pub max_files: usize,
+}
+
+impl Default for TransferOptions {
+    fn default() -> Self {
+        Self {
+            overwrite: true,
+            max_bytes: DEFAULT_TRANSFER_MAX_BYTES,
+            max_files: DEFAULT_TRANSFER_MAX_FILES,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TransferReport {
+    pub direction: String,
+    pub local_path: String,
+    pub remote_path: String,
+    pub files_transferred: usize,
+    pub dirs_created: usize,
+    pub total_bytes: u64,
+    pub skipped: Vec<String>,
+}
+
+struct TransferRun<'a> {
+    opts: &'a TransferOptions,
+    report: TransferReport,
+}
+
+impl<'a> TransferRun<'a> {
+    fn new(direction: &str, local_path: &Path, remote_path: &str, opts: &'a TransferOptions) -> Self {
+        Self {
+            opts,
+            report: TransferReport {
+                direction: direction.to_string(),
+                local_path: local_path.to_string_lossy().to_string(),
+                remote_path: remote_path.to_string(),
+                ..TransferReport::default()
+            },
+        }
+    }
+
+    fn remaining_bytes(&self) -> u64 {
+        self.opts.max_bytes.saturating_sub(self.report.total_bytes)
+    }
+
+    fn ensure_file_quota(&self) -> Result<(), SftpError> {
+        if self.report.files_transferred >= self.opts.max_files {
+            return Err(SftpError::Rejected(format!(
+                "传输文件数已达上限（{}），已中止以防误传大目录",
+                self.opts.max_files
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// 校验远端传输路径：禁止空路径、空字节，默认拦截对根目录 `/` 的直接操作。
+pub(crate) fn validate_remote_transfer_path(remote_path: &str, allow_root: bool) -> Result<String, SftpError> {
+    if remote_path.is_empty() || remote_path.contains('\0') {
+        return Err(SftpError::Rejected("远端路径为空或包含非法空字节".into()));
+    }
+    let trimmed = remote_path.trim_end_matches('/');
+    let cleaned = if trimmed.is_empty() {
+        "/".to_string()
+    } else {
+        trimmed.to_string()
+    };
+    if !allow_root && cleaned == "/" {
+        return Err(SftpError::Rejected("安全拦截：禁止直接对根目录 / 执行传输".into()));
+    }
+    Ok(cleaned)
+}
+
+/// 校验单个路径文件名片段在 POSIX 与 Windows 上均为安全的普通单段名称（防止 `..` 或 Windows 盘符前缀逃逸）。
+fn is_safe_entry_name(name: &str) -> bool {
+    if name.is_empty() || name == "." || name == ".." || name.contains('/') || name.contains('\\') || name.contains('\0') {
+        return false;
+    }
+    let mut comps = Path::new(name).components();
+    matches!(comps.next(), Some(std::path::Component::Normal(_))) && comps.next().is_none()
+}
+
+/// 解析单文件上传的目标远端路径；目标为目录或以 `/` 结尾时自动拼接源文件名。
+pub(crate) fn resolve_upload_dest_file(
+    local_file: &Path,
+    remote_path: &str,
+    remote_is_dir: bool,
+) -> Result<String, SftpError> {
+    if remote_path.is_empty() || remote_path.contains('\0') {
+        return Err(SftpError::Rejected("远端路径为空或包含非法空字节".into()));
+    }
+    if remote_is_dir || remote_path.ends_with('/') {
+        let name = local_file
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|n| is_safe_entry_name(n))
+            .ok_or_else(|| SftpError::Rejected("无法解析本地文件名".into()))?;
+        let base = remote_path.trim_end_matches('/');
+        return Ok(if base.is_empty() {
+            format!("/{name}")
+        } else {
+            format!("{base}/{name}")
+        });
+    }
+    validate_remote_transfer_path(remote_path, false)
+}
+
+/// 解析单文件下载的目标本地路径；目标为目录或以路径分隔符结尾时自动拼接远端文件名。
+pub(crate) fn resolve_download_dest_file(
+    local_path: &Path,
+    remote_file: &str,
+    local_is_dir: bool,
+) -> Result<std::path::PathBuf, SftpError> {
+    let raw = local_path.to_string_lossy();
+    if raw.is_empty() || raw.contains('\0') || remote_file.contains('\0') {
+        return Err(SftpError::Rejected("路径为空或包含非法空字节".into()));
+    }
+    let ends_with_sep = raw.ends_with('/') || raw.ends_with('\\');
+    if local_is_dir || ends_with_sep {
+        let trimmed = remote_file.trim_end_matches('/');
+        let name = trimmed.rsplit('/').next().unwrap_or("");
+        if !is_safe_entry_name(name) {
+            return Err(SftpError::Rejected("远端文件名非法，拒绝拼接本地路径".into()));
+        }
+        return Ok(local_path.join(name));
+    }
+    Ok(local_path.to_path_buf())
+}
+
+/// 分块流式拷贝：先缓读至多 4KB 做私钥头检测，再以 64KB 分块直写并强制校验字节配额。
+pub(crate) fn copy_stream_checked<R: Read, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
+    remaining_budget: u64,
+) -> Result<u64, SftpError> {
+    let mut buf = [0u8; STREAM_CHUNK_BYTES];
+    let mut probe = Vec::with_capacity(PRIVATE_KEY_PROBE_BYTES);
+    let mut probe_flushed = false;
+    let mut total = 0u64;
+
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        total = total.checked_add(n as u64).ok_or_else(|| SftpError::Rejected("传输字节数溢出".into()))?;
+        if total > remaining_budget {
+            return Err(SftpError::Rejected("传输总字节数超出本次上限，已中止".into()));
+        }
+        if probe_flushed {
+            writer.write_all(&buf[..n])?;
+            continue;
+        }
+        let need = PRIVATE_KEY_PROBE_BYTES - probe.len();
+        let take = need.min(n);
+        probe.extend_from_slice(&buf[..take]);
+        if probe.len() == PRIVATE_KEY_PROBE_BYTES {
+            flush_checked_probe(&probe, &buf[take..n], writer)?;
+            probe_flushed = true;
+        }
+    }
+    if !probe_flushed && !probe.is_empty() {
+        flush_checked_probe(&probe, &[], writer)?;
+    }
+    writer.flush()?;
+    Ok(total)
+}
+
+fn flush_checked_probe<W: Write>(probe: &[u8], rest: &[u8], writer: &mut W) -> Result<(), SftpError> {
+    if looks_like_private_key(probe) {
+        return Err(SftpError::Rejected("安全拦截：拒绝传输私钥内容".into()));
+    }
+    writer.write_all(probe)?;
+    if !rest.is_empty() {
+        writer.write_all(rest)?;
+    }
+    Ok(())
+}
+
+/// 将读取流原子写入本地文件：先落同目录临时文件，校验通过并刷盘后再替换目标，失败自动清理临时文件。
+pub(crate) fn write_local_atomic<R: Read>(
+    dest: &Path,
+    reader: &mut R,
+    overwrite: bool,
+    remaining_budget: u64,
+) -> Result<Option<u64>, SftpError> {
+    if !overwrite && dest.exists() {
+        return Ok(None);
+    }
+    let parent = dest.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    let name = dest
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty())
+        .ok_or_else(|| SftpError::Rejected("无效的本地目标路径".into()))?;
+    let nonce = uuid::Uuid::new_v4().simple().to_string();
+    let staging = parent.join(format!(".{name}.tianshell-dl-{nonce}"));
+
+    let written = {
+        let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&staging)?;
+        match copy_stream_checked(reader, &mut file, remaining_budget) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                drop(file);
+                let _ = std::fs::remove_file(&staging);
+                return Err(err);
+            }
+        }
+    };
+    if !overwrite && dest.exists() {
+        let _ = std::fs::remove_file(&staging);
+        return Ok(None);
+    }
+    if let Err(err) = commit_local_file(&staging, dest, overwrite) {
+        let _ = std::fs::remove_file(&staging);
+        return Err(err);
+    }
+    Ok(Some(written))
+}
+
+fn commit_local_file(staging: &Path, dest: &Path, overwrite: bool) -> Result<(), SftpError> {
+    match std::fs::rename(staging, dest) {
+        Ok(()) => Ok(()),
+        Err(_) if overwrite && dest.is_file() => {
+            // Windows 上目标已存在时 rename 会失败：先移入同目录隐藏备份名再替换，失败可回滚原文件。
+            let parent = dest.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+            let name = dest.file_name().and_then(|n| n.to_str()).unwrap_or("file");
+            let backup = parent.join(format!(".{name}.tianshell-bak-{}", uuid::Uuid::new_v4().simple()));
+            std::fs::rename(dest, &backup)?;
+            match std::fs::rename(staging, dest) {
+                Ok(()) => {
+                    let _ = std::fs::remove_file(&backup);
+                    Ok(())
+                }
+                Err(rename_err) => {
+                    let _ = std::fs::rename(&backup, dest);
+                    Err(rename_err.into())
+                }
+            }
+        }
+        Err(err) => Err(err.into()),
+    }
+}
+
+/// 通过 SFTP 将任意读取流按 64KB 分块写入远端临时文件并原子提交，不占用整文件内存。
+pub fn write_reader<R: Read>(
+    sess: &Session,
+    file_path: &str,
+    reader: &mut R,
+    remaining_budget: u64,
+) -> Result<u64, SftpError> {
+    let sftp = sess.sftp()?;
+    write_reader_with_sftp(&sftp, sess, file_path, reader, remaining_budget)
+}
+
+fn write_reader_with_sftp<R: Read>(
+    sftp: &ssh2::Sftp,
+    sess: &Session,
+    file_path: &str,
+    reader: &mut R,
+    remaining_budget: u64,
+) -> Result<u64, SftpError> {
+    let target = follow_write_target(file_path, |path| classify_node(sftp, path))?;
+    let temp = staged_upload_path(&target.path, &uuid::Uuid::new_v4().simple().to_string())?;
+    let mode = staging_mode(target.mode);
+    let written = {
+        let mut file = sftp.open_mode(
+            Path::new(&temp),
+            ssh2::OpenFlags::WRITE | ssh2::OpenFlags::EXCLUSIVE,
+            mode as i32,
+            ssh2::OpenType::File,
+        )?;
+        match copy_stream_checked(reader, &mut file, remaining_budget) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                drop(file);
+                let _ = sftp.unlink(Path::new(&temp));
+                return Err(err);
+            }
+        }
+    };
+    if let Some(orig_mode) = target.mode {
+        if let Err(err) = restore_staged_mode(sftp, &temp, orig_mode) {
+            let _ = sftp.unlink(Path::new(&temp));
+            return Err(err);
+        }
+    }
+    if let Err(err) = commit_staged_upload(sftp, sess, &temp, &target) {
+        let _ = sftp.unlink(Path::new(&temp));
+        return Err(err);
+    }
+    Ok(written)
+}
+
+fn restore_staged_mode(sftp: &ssh2::Sftp, temp: &str, mode: u32) -> Result<(), SftpError> {
+    let mut stat = sftp.lstat(Path::new(temp))?;
+    stat.perm = Some(mode);
+    sftp.setstat(Path::new(temp), stat)?;
+    Ok(())
+}
+
+/// 逐级确保远端目录存在，返回本次新建的目录数。
+pub fn ensure_remote_dir(sftp: &ssh2::Sftp, dir_path: &str) -> Result<usize, SftpError> {
+    let cleaned = validate_remote_transfer_path(dir_path, true)?;
+    if cleaned == "/" || cleaned == "." {
+        return Ok(0);
+    }
+    let absolute = cleaned.starts_with('/');
+    let mut current = String::new();
+    let mut created = 0usize;
+    for part in cleaned.split('/').filter(|p| !p.is_empty()) {
+        if absolute || !current.is_empty() {
+            current.push('/');
+        }
+        current.push_str(part);
+        match sftp.stat(Path::new(&current)) {
+            Ok(st) if st.is_dir() => {}
+            Ok(_) => return Err(SftpError::Rejected(format!("远端路径 {current} 已存在且不是目录"))),
+            Err(err) if is_missing(&err) => {
+                sftp.mkdir(Path::new(&current), 0o755)?;
+                created += 1;
+            }
+            Err(err) => return Err(err.into()),
+        }
+    }
+    Ok(created)
+}
+
+/// 流式上传本地文件或目录到远端 SFTP，绕开 LLM 上下文与 base64 编码开销。
+pub fn transfer_upload_path(
+    sess: &Session,
+    local_path: &Path,
+    remote_path: &str,
+    opts: &TransferOptions,
+) -> Result<TransferReport, SftpError> {
+    let meta = std::fs::metadata(local_path)?;
+    let sftp = sess.sftp()?;
+    let mut run = TransferRun::new("upload", local_path, remote_path, opts);
+    if meta.is_file() {
+        let remote_is_dir = matches!(sftp.stat(Path::new(remote_path)), Ok(st) if st.is_dir());
+        let dest = resolve_upload_dest_file(local_path, remote_path, remote_is_dir)?;
+        run.report.remote_path = dest.clone();
+        let parent = parent_posix(&dest);
+        if parent != "." && parent != "/" {
+            run.report.dirs_created += ensure_remote_dir(&sftp, &parent)?;
+        }
+        upload_one_file(&sftp, sess, local_path, &dest, &mut run)?;
+        return Ok(run.report);
+    }
+    if meta.is_dir() {
+        let dest_dir = validate_remote_transfer_path(remote_path, false)?;
+        run.report.remote_path = dest_dir.clone();
+        run.report.dirs_created += ensure_remote_dir(&sftp, &dest_dir)?;
+        upload_dir_rec(&sftp, sess, local_path, &dest_dir, 0, &mut run)?;
+        return Ok(run.report);
+    }
+    Err(SftpError::Rejected("本地路径既不是普通文件也不是目录".into()))
+}
+
+fn upload_one_file(
+    sftp: &ssh2::Sftp,
+    sess: &Session,
+    local_file: &Path,
+    remote_dest: &str,
+    run: &mut TransferRun<'_>,
+) -> Result<(), SftpError> {
+    if !run.opts.overwrite && sftp.lstat(Path::new(remote_dest)).is_ok() {
+        run.report.skipped.push(format!("{remote_dest} (已存在)"));
+        return Ok(());
+    }
+    run.ensure_file_quota()?;
+    let mut src = std::fs::File::open(local_file)?;
+    let bytes = write_reader_with_sftp(sftp, sess, remote_dest, &mut src, run.remaining_bytes())?;
+    run.report.files_transferred += 1;
+    run.report.total_bytes += bytes;
+    Ok(())
+}
+
+fn upload_dir_rec(
+    sftp: &ssh2::Sftp,
+    sess: &Session,
+    local_dir: &Path,
+    remote_dir: &str,
+    depth: usize,
+    run: &mut TransferRun<'_>,
+) -> Result<(), SftpError> {
+    if depth >= MAX_TRANSFER_DEPTH {
+        return Err(SftpError::Rejected(format!("目录递归深度超过上限 ({MAX_TRANSFER_DEPTH})")));
+    }
+    for entry in std::fs::read_dir(local_dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        let ftype = entry.file_type()?;
+        if ftype.is_symlink() {
+            run.report.skipped.push(format!("{} (符号链接)", path.display()));
+            continue;
+        }
+        let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+            run.report.skipped.push(format!("{} (非 UTF-8 文件名)", path.display()));
+            continue;
+        };
+        let child_remote = format!("{}/{}", remote_dir.trim_end_matches('/'), name);
+        if ftype.is_dir() {
+            run.report.dirs_created += ensure_remote_dir(sftp, &child_remote)?;
+            upload_dir_rec(sftp, sess, &path, &child_remote, depth + 1, run)?;
+        } else if ftype.is_file() {
+            upload_one_file(sftp, sess, &path, &child_remote, run)?;
+        }
+    }
+    Ok(())
+}
+
+/// 流式下载远端 SFTP 文件或目录到本地文件系统，绕开 LLM 上下文与 base64 编码开销。
+pub fn transfer_download_path(
+    sess: &Session,
+    remote_path: &str,
+    local_path: &Path,
+    opts: &TransferOptions,
+) -> Result<TransferReport, SftpError> {
+    let clean_remote = validate_remote_transfer_path(remote_path, false)?;
+    let sftp = sess.sftp()?;
+    let stat = sftp.stat(Path::new(&clean_remote))?;
+    let mut run = TransferRun::new("download", local_path, &clean_remote, opts);
+    match read_node(stat.perm) {
+        ReadNode::Regular => {
+            let dest = resolve_download_dest_file(local_path, &clean_remote, local_path.is_dir())?;
+            run.report.local_path = dest.to_string_lossy().to_string();
+            download_one_file(&sftp, &clean_remote, &dest, &mut run)?;
+            Ok(run.report)
+        }
+        ReadNode::Directory => {
+            if !local_path.exists() {
+                std::fs::create_dir_all(local_path)?;
+                run.report.dirs_created += 1;
+            } else if !local_path.is_dir() {
+                return Err(SftpError::Rejected("本地目标路径已存在且不是目录".into()));
+            }
+            download_dir_rec(&sftp, &clean_remote, local_path, 0, &mut run)?;
+            Ok(run.report)
+        }
+        ReadNode::Special => Err(SftpError::Rejected("远端路径不是普通文件或目录，拒绝下载".into())),
+    }
+}
+
+fn download_one_file(
+    sftp: &ssh2::Sftp,
+    remote_file: &str,
+    local_dest: &Path,
+    run: &mut TransferRun<'_>,
+) -> Result<(), SftpError> {
+    if !run.opts.overwrite && local_dest.exists() {
+        run.report.skipped.push(format!("{} (已存在)", local_dest.display()));
+        return Ok(());
+    }
+    run.ensure_file_quota()?;
+    let mut file = sftp.open(Path::new(remote_file))?;
+    match write_local_atomic(local_dest, &mut file, run.opts.overwrite, run.remaining_bytes())? {
+        Some(bytes) => {
+            run.report.files_transferred += 1;
+            run.report.total_bytes += bytes;
+        }
+        None => run.report.skipped.push(format!("{} (已存在)", local_dest.display())),
+    }
+    Ok(())
+}
+
+fn download_dir_rec(
+    sftp: &ssh2::Sftp,
+    remote_dir: &str,
+    local_dir: &Path,
+    depth: usize,
+    run: &mut TransferRun<'_>,
+) -> Result<(), SftpError> {
+    if depth >= MAX_TRANSFER_DEPTH {
+        return Err(SftpError::Rejected(format!("目录递归深度超过上限 ({MAX_TRANSFER_DEPTH})")));
+    }
+    for (entry_path, stat) in sftp.readdir(Path::new(remote_dir))? {
+        let name = entry_path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if !is_safe_entry_name(name) {
+            continue;
+        }
+        let child_remote = format!("{}/{}", remote_dir.trim_end_matches('/'), name);
+        let perm = stat.perm.unwrap_or(0);
+        if (perm & 0o170000) == 0o120000 {
+            run.report.skipped.push(format!("{child_remote} (符号链接)"));
+            continue;
+        }
+        let child_local = local_dir.join(name);
+        match read_node(stat.perm) {
+            ReadNode::Directory => {
+                if !child_local.exists() {
+                    std::fs::create_dir_all(&child_local)?;
+                    run.report.dirs_created += 1;
+                }
+                download_dir_rec(sftp, &child_remote, &child_local, depth + 1, run)?;
+            }
+            ReadNode::Regular => download_one_file(sftp, &child_remote, &child_local, run)?,
+            ReadNode::Special => run.report.skipped.push(format!("{child_remote} (特殊文件)")),
+        }
+    }
+    Ok(())
+}
+
+pub const MAX_LIST_PAGE_LIMIT: usize = 1000;
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LineSlice {
+    pub content: String,
+    pub start_line: usize,
+    pub end_line: usize,
+    pub total_lines: usize,
+    pub exact_line_numbers: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ListQuery {
+    pub glob: Option<String>,
+    pub kind: Option<String>,
+    pub sort_by: String,
+    pub desc: bool,
+    pub offset: usize,
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ListPage {
+    pub path: String,
+    pub total: usize,
+    pub returned: usize,
+    pub offset: usize,
+    pub has_more: bool,
+    pub entries: Vec<SftpEntry>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SftpStatInfo {
+    pub path: String,
+    pub kind: String,
+    pub size: u64,
+    pub mtime_ms: u64,
+    pub mode: u32,
+    pub mode_octal: String,
+    pub permissions: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub symlink_target: Option<String>,
+}
+
+/// 按行范围或尾部行数切分文本，可选前置 1-based 行号；不触发额外网络往返。
+pub fn slice_text_lines(
+    text: &str,
+    start_line: Option<usize>,
+    end_line: Option<usize>,
+    tail_lines: Option<usize>,
+    numbered: bool,
+    exact_line_numbers: bool,
+) -> LineSlice {
+    let lines: Vec<&str> = text.lines().collect();
+    let total_lines = lines.len();
+    if total_lines == 0 {
+        return LineSlice {
+            content: String::new(),
+            start_line: 0,
+            end_line: 0,
+            total_lines: 0,
+            exact_line_numbers,
+        };
+    }
+    let (start_idx, end_idx) = if let Some(tail_n) = tail_lines {
+        let count = tail_n.clamp(1, total_lines);
+        (total_lines - count, total_lines)
+    } else {
+        let start = start_line.unwrap_or(1).max(1).saturating_sub(1).min(total_lines);
+        let end = end_line.map(|e| e.min(total_lines)).unwrap_or(total_lines).max(start);
+        (start, end)
+    };
+    let slice = &lines[start_idx..end_idx];
+    let content = if numbered {
+        slice
+            .iter()
+            .enumerate()
+            .map(|(i, line)| format!("{:>6} | {line}", start_idx + i + 1))
+            .collect::<Vec<_>>()
+            .join("\n")
+    } else {
+        slice.join("\n")
+    };
+    LineSlice {
+        content,
+        start_line: if slice.is_empty() { 0 } else { start_idx + 1 },
+        end_line: if slice.is_empty() { 0 } else { end_idx },
+        total_lines,
+        exact_line_numbers,
+    }
+}
+
+/// 迭代式通配符匹配（支持 `*` 与 `?`），无递归爆栈与 ReDoS 风险。
+pub fn glob_match(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut star_p, mut star_t) = (None, 0usize);
+
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_p = Some(pi);
+            star_t = ti;
+            pi += 1;
+        } else if let Some(sp) = star_p {
+            pi = sp + 1;
+            star_t += 1;
+            ti = star_t;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+/// 对目录项按类型与通配符过滤，排序后执行偏移分页，返回总数与是否有下一页。
+pub fn filter_list_entries(path: &str, mut entries: Vec<SftpEntry>, query: &ListQuery) -> ListPage {
+    if let Some(kind) = query.kind.as_deref().map(str::trim).filter(|k| !k.is_empty()) {
+        entries.retain(|e| e.kind.eq_ignore_ascii_case(kind));
+    }
+    if let Some(glob) = query.glob.as_deref().map(str::trim).filter(|g| !g.is_empty()) {
+        entries.retain(|e| glob_match(glob, &e.name));
+    }
+    match query.sort_by.as_str() {
+        "size" => entries.sort_by_key(|e| e.size),
+        "mtime" => entries.sort_by_key(|e| e.mtime_ms),
+        _ => entries.sort_by(|a, b| {
+            a.name
+                .to_ascii_lowercase()
+                .cmp(&b.name.to_ascii_lowercase())
+                .then_with(|| a.name.cmp(&b.name))
+        }),
+    }
+    if query.desc {
+        entries.reverse();
+    }
+    let total = entries.len();
+    let offset = query.offset.min(total);
+    let page: Vec<SftpEntry> = match query.limit {
+        Some(limit) => entries.into_iter().skip(offset).take(limit.clamp(1, MAX_LIST_PAGE_LIMIT)).collect(),
+        None => entries.into_iter().skip(offset).collect(),
+    };
+    let returned = page.len();
+    ListPage {
+        path: path.to_string(),
+        total,
+        returned,
+        offset,
+        has_more: offset + returned < total,
+        entries: page,
+    }
+}
+
+/// 读取远端路径元数据（lstat，符号链接同时解析指向目标）。
+pub fn stat_entry(sess: &Session, file_path: &str) -> Result<SftpStatInfo, SftpError> {
+    if file_path.is_empty() || file_path.contains('\0') {
+        return Err(SftpError::Rejected("路径为空或包含非法空字节".into()));
+    }
+    let sftp = sess.sftp()?;
+    let stat = sftp.lstat(Path::new(file_path))?;
+    let raw_mode = stat.perm.unwrap_or(0);
+    let kind = if (raw_mode & 0o170000) == 0o040000 {
+        "dir"
+    } else if (raw_mode & 0o170000) == 0o120000 {
+        "symlink"
+    } else {
+        "file"
+    };
+    let symlink_target = if kind == "symlink" {
+        sftp.readlink(Path::new(file_path))
+            .ok()
+            .and_then(|p| p.to_str().map(str::to_string))
+    } else {
+        None
+    };
+    let mode = raw_mode & 0o7777;
+    Ok(SftpStatInfo {
+        path: file_path.to_string(),
+        kind: kind.to_string(),
+        size: stat.size.unwrap_or(0),
+        mtime_ms: stat.mtime.unwrap_or(0) * 1000,
+        mode,
+        mode_octal: format!("{mode:04o}"),
+        permissions: format_unix_mode(raw_mode),
+        symlink_target,
+    })
+}
+
+/// 严格按八进制解析 POSIX 权限（如 `"755"`、`"0644"`、`"0o1777"`），防止十进制误传。
+pub fn parse_octal_mode(raw: &str) -> Result<u32, SftpError> {
+    let trimmed = raw.trim();
+    let digits = trimmed
+        .strip_prefix("0o")
+        .or_else(|| trimmed.strip_prefix("0O"))
+        .unwrap_or(trimmed);
+    if !(3..=4).contains(&digits.len()) || !digits.bytes().all(|b| (b'0'..=b'7').contains(&b)) {
+        return Err(SftpError::Rejected(format!(
+            "无效的八进制权限「{raw}」，请传 3~4 位八进制数（如 0644、0755）"
+        )));
+    }
+    u32::from_str_radix(digits, 8)
+        .map_err(|_| SftpError::Rejected(format!("无效的八进制权限「{raw}」")))
+}
+
+/// 带非空目录保护的 SFTP 删除：未传 `recursive=true` 时拒绝删除非空目录，且始终不跟随目录符号链接。
+pub fn remove_path_guarded(sess: &Session, file_path: &str, recursive: bool) -> Result<(), SftpError> {
+    if file_path.is_empty() || file_path == "/" {
+        return Err(SftpError::Rejected("安全拦截：禁止删除根目录 /".into()));
+    }
+    let sftp = sess.sftp()?;
+    let stat = sftp.lstat(Path::new(file_path))?;
+    if remove_action(stat.file_type().is_symlink(), stat.is_dir()) == RemoveAction::Recurse && !recursive {
+        let has_children = sftp.readdir(Path::new(file_path))?.into_iter().any(|(p, _)| {
+            let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            !name.is_empty() && name != "." && name != ".."
+        });
+        if has_children {
+            return Err(SftpError::Rejected(
+                "目标是非空目录，请显式设置 recursive=true 确认递归删除".into(),
+            ));
+        }
+        sftp.rmdir(Path::new(file_path))?;
+        return Ok(());
+    }
+    remove_rec(&sftp, file_path)
 }
 
 #[cfg(test)]
@@ -1679,5 +2433,181 @@ mod tests {
         let (all_updated, all_count) = apply_text_patch(original, "MODE=dev", "MODE=prod", true, None).unwrap();
         assert_eq!(all_count, 2);
         assert!(!all_updated.contains("MODE=dev"));
+    }
+
+    #[test]
+    fn transfer_path_resolution_and_guards_work_safely() {
+        assert!(validate_remote_transfer_path("", false).is_err());
+        assert!(validate_remote_transfer_path("/", false).is_err());
+        assert!(validate_remote_transfer_path("/tmp/a\0b", false).is_err());
+        assert_eq!(validate_remote_transfer_path("/var/www/", false).unwrap(), "/var/www");
+
+        // 上传单文件到目录或以 / 结尾的目标自动拼接源文件名
+        let local = std::path::Path::new("dist/app.tar.gz");
+        assert_eq!(
+            resolve_upload_dest_file(local, "/opt/deploy", true).unwrap(),
+            "/opt/deploy/app.tar.gz"
+        );
+        assert_eq!(
+            resolve_upload_dest_file(local, "/opt/deploy/", false).unwrap(),
+            "/opt/deploy/app.tar.gz"
+        );
+        assert_eq!(
+            resolve_upload_dest_file(local, "/opt/deploy/custom.tgz", false).unwrap(),
+            "/opt/deploy/custom.tgz"
+        );
+
+        // 下载单文件到本地目录自动拼接远端文件名，拒绝非法 basename
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(
+            resolve_download_dest_file(dir.path(), "/var/log/app.log", true).unwrap(),
+            dir.path().join("app.log")
+        );
+        assert!(resolve_download_dest_file(dir.path(), "/var/log/..", true).is_err());
+        assert!(resolve_upload_dest_file(local, "/opt/\0/", true).is_err());
+        #[cfg(windows)]
+        assert!(resolve_download_dest_file(dir.path(), "/tmp/C:evil", true).is_err());
+    }
+
+    #[test]
+    fn copy_stream_checked_blocks_private_key_and_enforces_byte_budget() {
+        // 跨分片拼接私钥头仍应被拦截
+        struct SlowReader<'a> {
+            data: &'a [u8],
+            pos: usize,
+        }
+        impl<'a> Read for SlowReader<'a> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.pos >= self.data.len() {
+                    return Ok(0);
+                }
+                let n = buf.len().min(7).min(self.data.len() - self.pos);
+                buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+                self.pos += n;
+                Ok(n)
+            }
+        }
+
+        let secret = b"-----BEGIN OPENSSH PRIVATE KEY-----\nabcdef\n";
+        let mut out = Vec::new();
+        let err = copy_stream_checked(&mut SlowReader { data: secret, pos: 0 }, &mut out, 1024).unwrap_err();
+        assert!(err.to_string().contains("私钥"), "{err}");
+
+        // 超出字节配额必须拒绝
+        let big = vec![b'x'; 200];
+        let mut out2 = Vec::new();
+        let err2 = copy_stream_checked(&mut &big[..], &mut out2, 100).unwrap_err();
+        assert!(err2.to_string().contains("上限"), "{err2}");
+
+        // 普通证书和二进制数据正常流式拷贝
+        let cert = b"-----BEGIN CERTIFICATE-----\nMIIBIjAN\n-----END CERTIFICATE-----\n";
+        let mut out3 = Vec::new();
+        let written = copy_stream_checked(&mut &cert[..], &mut out3, 1024).unwrap();
+        assert_eq!(written as usize, cert.len());
+        assert_eq!(out3, cert);
+    }
+
+    #[test]
+    fn write_local_atomic_respects_overwrite_and_cleans_staging_on_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("nested").join("artifact.bin");
+        let payload = b"hello-stream-payload";
+        let written = write_local_atomic(&target, &mut &payload[..], true, 1024).unwrap();
+        assert_eq!(written, Some(payload.len() as u64));
+        assert_eq!(std::fs::read(&target).unwrap(), payload);
+
+        // overwrite=false 时跳过并保留原文件
+        let newer = b"new-content";
+        let skipped = write_local_atomic(&target, &mut &newer[..], false, 1024).unwrap();
+        assert_eq!(skipped, None);
+        assert_eq!(std::fs::read(&target).unwrap(), payload);
+
+        // overwrite=true 时替换
+        let replaced = write_local_atomic(&target, &mut &newer[..], true, 1024).unwrap();
+        assert_eq!(replaced, Some(newer.len() as u64));
+        assert_eq!(std::fs::read(&target).unwrap(), newer);
+
+        // 遇到私钥失败时原文件不受损且无残留临时文件
+        let secret = b"-----BEGIN RSA PRIVATE KEY-----\nsecret\n";
+        assert!(write_local_atomic(&target, &mut &secret[..], true, 1024).is_err());
+        assert_eq!(std::fs::read(&target).unwrap(), newer);
+        let leftovers: Vec<_> = std::fs::read_dir(target.parent().unwrap())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".tianshell-dl-"))
+            .collect();
+        assert!(leftovers.is_empty(), "staging files leaked: {leftovers:?}");
+    }
+
+    #[test]
+    fn slice_text_lines_supports_range_tail_and_line_numbers() {
+        let doc = "alpha\nbeta\ngamma\ndelta\nepsilon\n";
+        let ranged = slice_text_lines(doc, Some(2), Some(4), None, true, true);
+        assert_eq!(ranged.start_line, 2);
+        assert_eq!(ranged.end_line, 4);
+        assert_eq!(ranged.total_lines, 5);
+        assert!(ranged.exact_line_numbers);
+        assert_eq!(ranged.content, "     2 | beta\n     3 | gamma\n     4 | delta");
+
+        let tailed = slice_text_lines(doc, None, None, Some(2), false, false);
+        assert_eq!(tailed.start_line, 4);
+        assert_eq!(tailed.end_line, 5);
+        assert!(!tailed.exact_line_numbers);
+        assert_eq!(tailed.content, "delta\nepsilon");
+
+        let past_eof = slice_text_lines(doc, Some(99), Some(120), None, false, true);
+        assert_eq!(past_eof.content, "");
+        assert_eq!(past_eof.start_line, 0);
+    }
+
+    #[test]
+    fn glob_match_and_filter_list_entries_handle_filtering_sorting_and_pagination() {
+        assert!(glob_match("*.log", "app.log"));
+        assert!(glob_match("web-?.conf", "web-1.conf"));
+        assert!(!glob_match("web-?.conf", "web-12.conf"));
+        assert!(glob_match("*err*", "2026-error.txt"));
+
+        let mk = |name: &str, kind: &str, size: u64, mtime_ms: u64| SftpEntry {
+            name: name.into(),
+            path: format!("/var/log/{name}"),
+            kind: kind.into(),
+            size,
+            mtime_ms,
+            mode: 0o644,
+            permissions: "-rw-r--r--".into(),
+        };
+        let rows = vec![
+            mk("b.log", "file", 300, 1000),
+            mk("a.log", "file", 100, 3000),
+            mk("c.log", "file", 200, 2000),
+            mk("archive", "dir", 4096, 4000),
+            mk("readme.txt", "file", 50, 5000),
+        ];
+        let page = filter_list_entries(
+            "/var/log",
+            rows,
+            &ListQuery {
+                glob: Some("*.log".into()),
+                kind: Some("file".into()),
+                sort_by: "size".into(),
+                desc: true,
+                offset: 1,
+                limit: Some(1),
+            },
+        );
+        assert_eq!(page.total, 3);
+        assert_eq!(page.returned, 1);
+        assert!(page.has_more);
+        assert_eq!(page.entries[0].name, "c.log");
+    }
+
+    #[test]
+    fn parse_octal_mode_validates_bounds() {
+        assert_eq!(parse_octal_mode("755").unwrap(), 0o755);
+        assert_eq!(parse_octal_mode("0644").unwrap(), 0o644);
+        assert_eq!(parse_octal_mode("0o1777").unwrap(), 0o1777);
+        assert!(parse_octal_mode("888").is_err());
+        assert!(parse_octal_mode("77777").is_err());
+        assert!(parse_octal_mode("").is_err());
     }
 }

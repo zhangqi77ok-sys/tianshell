@@ -1,6 +1,7 @@
 //! Which open tab a coding tool should use.
 
 use serde::Serialize;
+use serde_json::json;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct TerminalView {
@@ -34,6 +35,15 @@ pub enum RunRoute {
     Dial,
     Ambiguous(Vec<String>),
     NoSuchSession,
+}
+
+#[derive(Debug)]
+pub enum SmartRoute {
+    Attach(String),
+    Dial,
+    Busy(TerminalView),
+    Ambiguous(Vec<TerminalView>),
+    NoSuchSession(Vec<TerminalView>),
 }
 
 pub fn is_local_host(host: Option<&str>) -> bool {
@@ -71,6 +81,56 @@ pub fn route_run(tabs: &[TerminalView], session_id: Option<&str>, host: Option<&
         TerminalPick::Many(tabs) => RunRoute::Ambiguous(tabs.into_iter().map(|tab| tab.session_id).collect()),
         TerminalPick::Missing => RunRoute::NoSuchSession,
     }
+}
+
+/// 面向 AI 协作防干扰的路由决策：支持 `isolate` 跳过交互标签，识别忙碌标签并返回完整候选上下文。
+pub fn route_run_smart(
+    tabs: &[TerminalView],
+    session_id: Option<&str>,
+    host: Option<&str>,
+    new_session: bool,
+    isolate: bool,
+) -> SmartRoute {
+    if new_session || isolate {
+        return SmartRoute::Dial;
+    }
+    if let Some(id) = session_id.map(str::trim).filter(|s| !s.is_empty()) {
+        return match tabs.iter().find(|tab| tab.session_id == id) {
+            Some(tab) => SmartRoute::Attach(tab.session_id.clone()),
+            None => SmartRoute::NoSuchSession(tabs.to_vec()),
+        };
+    }
+    match pick_terminal(tabs, None, host) {
+        TerminalPick::One(tab) if tab.busy => SmartRoute::Busy(tab),
+        TerminalPick::One(tab) => SmartRoute::Attach(tab.session_id),
+        TerminalPick::None => SmartRoute::Dial,
+        TerminalPick::Many(matched) => SmartRoute::Ambiguous(matched),
+        TerminalPick::Missing => SmartRoute::NoSuchSession(tabs.to_vec()),
+    }
+}
+
+/// 生成面向 AI 的结构化可行动错误 JSON（包含错误码、提示与候选终端详情）。
+pub fn format_route_error(code: &str, message: &str, hint: &str, candidates: &[TerminalView]) -> String {
+    let items: Vec<_> = candidates
+        .iter()
+        .map(|tab| {
+            json!({
+                "sessionId": tab.session_id,
+                "alias": tab.alias,
+                "kind": tab.kind,
+                "cwd": tab.cwd,
+                "busy": tab.busy,
+                "lastExit": tab.last_exit
+            })
+        })
+        .collect();
+    serde_json::to_string_pretty(&json!({
+        "code": code,
+        "message": message,
+        "hint": hint,
+        "candidates": items
+    }))
+    .unwrap_or_else(|_| message.to_string())
 }
 
 fn tab_matches(tab: &TerminalView, host: &str) -> bool {
@@ -120,5 +180,34 @@ mod tests {
             RunRoute::Ambiguous(ids) => assert_eq!(ids.len(), 2),
             other => panic!("expected ambiguous, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn route_run_smart_avoids_busy_tab_and_formats_structured_candidates() {
+        let mut busy_tab = tab("s-busy", "ssh", "prod");
+        busy_tab.busy = true;
+        busy_tab.cwd = Some("/var/app".into());
+
+        // 唯一匹配标签正在忙碌时返回 Busy，防止打断用户或报错缺上下文
+        match route_run_smart(&[busy_tab.clone()], None, Some("prod"), false, false) {
+            SmartRoute::Busy(t) => assert_eq!(t.session_id, "s-busy"),
+            other => panic!("expected Busy, got {other:?}"),
+        }
+        // isolate=true 直接走独立连接，不碰界面交互标签
+        assert!(matches!(
+            route_run_smart(&[busy_tab.clone()], None, Some("prod"), false, true),
+            SmartRoute::Dial
+        ));
+        // 找不到 session_id 时携带当前所有候选标签
+        match route_run_smart(&[busy_tab.clone()], Some("missing"), None, false, false) {
+            SmartRoute::NoSuchSession(all) => assert_eq!(all.len(), 1),
+            other => panic!("expected NoSuchSession, got {other:?}"),
+        }
+        let err_json = format_route_error("TAB_BUSY", "终端正忙", "传 isolate=true", &[busy_tab]);
+        let parsed: serde_json::Value = serde_json::from_str(&err_json).unwrap();
+        assert_eq!(parsed["code"], "TAB_BUSY");
+        assert_eq!(parsed["candidates"][0]["sessionId"], "s-busy");
+        assert_eq!(parsed["candidates"][0]["cwd"], "/var/app");
+        assert_eq!(parsed["candidates"][0]["busy"], true);
     }
 }

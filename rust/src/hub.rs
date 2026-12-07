@@ -88,6 +88,45 @@ struct HistoryFinish {
 pub const MAX_FINISHED_JOBS: usize = 200;
 pub const MAX_JOB_INDEX: usize = 500;
 
+/// 识别命令执行尚未结束时常见的阻塞交互提示（密码、二次确认、分页器），供 AI 及时处理而非傻等超时。
+pub(crate) fn detect_interactive_prompt(tail: &str) -> Option<&'static str> {
+    if looks_like_secret_prompt(tail) {
+        return Some("password_prompt");
+    }
+    let last_line = tail.lines().rev().find(|l| !l.trim().is_empty())?.trim();
+    let lower = last_line.to_ascii_lowercase();
+    const CONFIRM_PATTERNS: [&str; 6] = [
+        "[y/n]",
+        "(y/n)",
+        "yes/no",
+        "continue connecting",
+        "press enter",
+        "do you want to continue",
+    ];
+    if CONFIRM_PATTERNS.iter().any(|p| lower.contains(p))
+        || (lower.contains("are you sure") && last_line.ends_with('?'))
+    {
+        return Some("confirm_prompt");
+    }
+    if last_line == ":" || lower.contains("--more--") || lower.ends_with("(end)") {
+        return Some("pager_prompt");
+    }
+    None
+}
+
+/// 按 UTF-8 字符边界安全截取自 `cursor` 起的增量输出；若发生滚动截断导致 `cursor > len` 则自动重置。
+pub(crate) fn slice_from_cursor(stdout: &str, cursor: usize) -> (String, usize, bool) {
+    let next = stdout.len();
+    if cursor > next {
+        return (stdout.to_string(), next, true);
+    }
+    let mut start = cursor;
+    while start < next && !stdout.is_char_boundary(start) {
+        start += 1;
+    }
+    (stdout[start..].to_string(), next, false)
+}
+
 /// 判断当前终端光标行是否处于密码/口令等敏感输入提示，避免明文落入历史记录。
 fn looks_like_secret_prompt(screen_tail: &str) -> bool {
     let last_line = screen_tail.rsplit('\n').next().unwrap_or("").trim();
@@ -189,6 +228,8 @@ pub struct JobView {
     pub stdout: String,
     pub truncated: bool,
     pub streams: String,
+    #[serde(rename = "waitingForInput", skip_serializing_if = "Option::is_none")]
+    pub waiting_for_input: Option<String>,
 }
 
 pub struct SessionHub {
@@ -259,6 +300,13 @@ impl SessionHub {
         let tabs = lock(&self.tabs);
         let tab = tabs.get(session_id).ok_or_else(|| "找不到这个会话".to_string())?;
         Ok(tab.host_id.clone())
+    }
+
+    pub fn tab_is_powershell(&self, session_id: &str) -> bool {
+        lock(&self.screens)
+            .get(session_id)
+            .map(|mind| lock(mind).shell == ShellKind::PowerShell)
+            .unwrap_or(false)
     }
 
     pub fn open_local(&self, cols: u32, rows: u32) -> Result<ConnectInfo, String> {
@@ -898,11 +946,17 @@ fn snapshot(session_id: &str, mind: &TabMind) -> Option<JobView> {
     let (raw, log_cut) = mind.screen.since(job.log_mark);
     let marker = parse_end_marker(&raw, &job.nonce);
     let (stdout, cut) = truncate_output(transcript_before_marker(&raw, &job.nonce), 200_000);
+    let done = job.done || marker.is_some();
+    let waiting_for_input = if done {
+        None
+    } else {
+        detect_interactive_prompt(&stdout).map(str::to_string)
+    };
     Some(JobView {
         job_id: job.id.clone(),
         session_id: session_id.to_string(),
         command: job.command.clone(),
-        done: job.done || marker.is_some(),
+        done,
         cancelled: job.cancelled,
         timed_out: false,
         exit_code: job.exit_code.or_else(|| marker.as_ref().map(|(code, _)| *code)),
@@ -910,6 +964,7 @@ fn snapshot(session_id: &str, mind: &TabMind) -> Option<JobView> {
         stdout,
         truncated: log_cut || cut,
         streams: "merged".into(),
+        waiting_for_input,
     })
 }
 
@@ -1065,6 +1120,7 @@ mod tests {
                 stdout: "output".into(),
                 truncated: false,
                 streams: "output".into(),
+                waiting_for_input: None,
             };
             insert_finished_bounded(&mut map, key, view);
         }
@@ -1126,5 +1182,42 @@ mod tests {
         assert_eq!(map.get("job_7"), Some(&7));
         assert_eq!(map.get("job_8"), Some(&8));
         assert_eq!(map.get("job_9"), Some(&9));
+    }
+
+    #[test]
+    fn detect_interactive_prompt_identifies_password_confirm_and_pager() {
+        assert_eq!(detect_interactive_prompt("[sudo] password for ops: "), Some("password_prompt"));
+        assert_eq!(
+            detect_interactive_prompt("Do you want to continue? [Y/n] "),
+            Some("confirm_prompt")
+        );
+        assert_eq!(
+            detect_interactive_prompt("Are you sure you want to continue connecting (yes/no/[fingerprint])? "),
+            Some("confirm_prompt")
+        );
+        assert_eq!(detect_interactive_prompt("line 1\nline 2\n--More--"), Some("pager_prompt"));
+        assert_eq!(detect_interactive_prompt("lines 1-20/40 (END)"), Some("pager_prompt"));
+        assert_eq!(detect_interactive_prompt("Compiling tianshell v0.0.1\nFinished"), None);
+    }
+
+    #[test]
+    fn slice_from_cursor_handles_utf8_boundaries_and_resets_when_truncated() {
+        let text = "进度：50%\n完成";
+        let (delta, next, reset) = slice_from_cursor(text, 0);
+        assert_eq!(delta, text);
+        assert_eq!(next, text.len());
+        assert!(!reset);
+
+        // 落在多字节中文中间位置时应向后对齐字符边界，不 panic
+        let (aligned, next2, reset2) = slice_from_cursor(text, 1);
+        assert_eq!(aligned, "度：50%\n完成");
+        assert_eq!(next2, text.len());
+        assert!(!reset2);
+
+        // cursor 超过当前长度时重置并返回全文
+        let (full, next3, reset3) = slice_from_cursor(text, 9999);
+        assert_eq!(full, text);
+        assert_eq!(next3, text.len());
+        assert!(reset3);
     }
 }
