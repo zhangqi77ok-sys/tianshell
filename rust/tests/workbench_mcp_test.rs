@@ -77,6 +77,14 @@ fn workbench_starts_mcp_with_the_http_server() {
     assert_eq!(status, 401, "{body}");
 
     let (status, _, body) = http(server.port, "GET", "/", None, None);
+    assert_eq!(status, 401, "{body}");
+    assert!(!body.contains(&server.token), "unauthenticated index must not leak token");
+
+    let (status, _, body) = exchange(server.port, "GET", "/?token=wrong", "Origin: http://localhost.evil.com\r\n", None);
+    assert_eq!(status, 403, "{body}");
+
+    let authed_index = format!("/?token={}", server.token);
+    let (status, _, body) = http(server.port, "GET", &authed_index, None, None);
     assert_eq!(status, 200, "{body}");
     assert!(body.contains("TianShell"));
     assert!(body.contains(&server.token));

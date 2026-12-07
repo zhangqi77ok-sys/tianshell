@@ -351,12 +351,32 @@ fn pump(session: &Session, stream: &mut TcpStream, channel: &mut Channel) -> boo
     match channel.read(&mut buf) {
         Ok(0) => return false,
         Ok(n) => {
-            if stream.write_all(&buf[..n]).is_err() {
+            if !write_nonblocking_all(stream, &buf[..n], Duration::from_secs(5)) {
                 return false;
             }
         }
         Err(err) if retry_io(&err) => {}
         Err(_) => return false,
+    }
+    true
+}
+
+/// 在非阻塞 socket 上完整写入数据，遇到 WouldBlock/Interrupted 或部分写时持续推进直到完成或超时。
+fn write_nonblocking_all(writer: &mut impl Write, data: &[u8], timeout: Duration) -> bool {
+    let mut offset = 0;
+    let started = std::time::Instant::now();
+    while offset < data.len() {
+        match writer.write(&data[offset..]) {
+            Ok(0) => return false,
+            Ok(n) => offset += n,
+            Err(err) if retry_io(&err) => {
+                if started.elapsed() >= timeout {
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Err(_) => return false,
+        }
     }
     true
 }
@@ -371,4 +391,45 @@ fn retry_io(err: &std::io::Error) -> bool {
 fn ssh_retry(err: &ssh2::Error) -> bool {
     let text = err.to_string().to_ascii_lowercase();
     text.contains("eagain") || text.contains("would block") || text.contains("try again")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct FlakyWriter {
+        calls: usize,
+        written: Vec<u8>,
+    }
+
+    impl Write for FlakyWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.calls += 1;
+            match self.calls {
+                1 => Err(std::io::Error::new(std::io::ErrorKind::WouldBlock, "would block")),
+                2 => {
+                    let take = buf.len().min(3);
+                    self.written.extend_from_slice(&buf[..take]);
+                    Ok(take)
+                }
+                3 => Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "interrupted")),
+                _ => {
+                    self.written.extend_from_slice(buf);
+                    Ok(buf.len())
+                }
+            }
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn write_nonblocking_all_handles_would_block_and_partial_writes() {
+        let mut writer = FlakyWriter { calls: 0, written: Vec::new() };
+        let payload = b"hello-tunnel-payload";
+        assert!(write_nonblocking_all(&mut writer, payload, Duration::from_secs(1)));
+        assert_eq!(writer.written, payload);
+    }
 }

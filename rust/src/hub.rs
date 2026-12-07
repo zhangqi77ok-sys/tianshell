@@ -88,6 +88,28 @@ struct HistoryFinish {
 pub const MAX_FINISHED_JOBS: usize = 200;
 pub const MAX_JOB_INDEX: usize = 500;
 
+/// 判断当前终端光标行是否处于密码/口令等敏感输入提示，避免明文落入历史记录。
+fn looks_like_secret_prompt(screen_tail: &str) -> bool {
+    let last_line = screen_tail.rsplit('\n').next().unwrap_or("").trim();
+    if !(last_line.ends_with(':') || last_line.ends_with('：')) {
+        return false;
+    }
+    let lower = last_line.to_ascii_lowercase();
+    const KEYWORDS: [&str; 10] = [
+        "password",
+        "passphrase",
+        "enter pin",
+        "pin code",
+        "verification code",
+        "passcode",
+        "otp",
+        "secret",
+        "密码",
+        "口令",
+    ];
+    KEYWORDS.iter().any(|kw| lower.contains(kw))
+}
+
 pub fn insert_finished_bounded(map: &mut HashMap<String, JobView>, key: String, val: JobView) {
     if map.len() >= MAX_FINISHED_JOBS && !map.contains_key(&key) {
         if let Some(old_key) = map.keys().next().cloned() {
@@ -449,11 +471,18 @@ impl SessionHub {
         let mind = self.mind(session_id)?;
         let submitted = {
             let mut mind = lock(&mind);
-            let lines = mind.assembler.feed(data);
-            for line in &lines {
-                note_cd(&mut mind.cwd, line);
+            let (tail, _) = mind.screen.text(256);
+            if looks_like_secret_prompt(&tail) {
+                // 处于密码/口令交互提示行时仅清空行缓冲，严禁将敏感输入记入命令历史。
+                mind.assembler.feed("\u{15}");
+                Vec::new()
+            } else {
+                let lines = mind.assembler.feed(data);
+                for line in &lines {
+                    note_cd(&mut mind.cwd, line);
+                }
+                lines
             }
-            lines
         };
         if !submitted.is_empty() {
             let meta = self.tab_meta(session_id);
@@ -991,5 +1020,38 @@ mod tests {
             insert_job_index_bounded(&mut map, key, "sess_1".into());
         }
         assert_eq!(map.len(), MAX_JOB_INDEX);
+    }
+
+    #[test]
+    fn test_write_input_skips_history_on_secret_prompt() {
+        let history = Arc::new(crate::history::CommandHistory::memory());
+        let hub = SessionHub::new(2000);
+        hub.set_history(history.clone());
+
+        let mut screen = Screen::new();
+        screen.ingest(b"[sudo] password for ops: ");
+        {
+            let mut screens = lock(&hub.screens);
+            screens.insert(
+                "sess_secret".into(),
+                Arc::new(Mutex::new(TabMind {
+                    shell: ShellKind::Posix,
+                    kind: "ssh".into(),
+                    alias: "prod".into(),
+                    host_id: None,
+                    cwd: None,
+                    last_exit: None,
+                    screen,
+                    assembler: LineAssembler::new(),
+                    job: None,
+                })),
+            );
+        }
+
+        let _ = hub.write_input("sess_secret", "SuperSecretPass!\n", "user");
+        assert!(
+            history.search(None, None, 10).is_empty(),
+            "password typed at secret prompt must not be saved in command history"
+        );
     }
 }

@@ -313,7 +313,7 @@ async fn health() -> Response {
     Json(json!({"ok": true, "service": "tianshell", "mcp": true})).into_response()
 }
 
-async fn index(State(state): State<AppState>) -> Response {
+async fn index(_authed: Authed, State(state): State<AppState>) -> Response {
     (
         [("content-type", "text/html; charset=utf-8"), ("cache-control", "no-store")],
         render_index(&state.token),

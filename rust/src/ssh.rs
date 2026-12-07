@@ -1,5 +1,5 @@
-use std::io::Read;
-use std::net::{TcpListener, TcpStream};
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
 use std::time::Duration;
 use base64::Engine;
@@ -51,6 +51,13 @@ struct TempKey(PathBuf);
 
 impl Drop for TempKey {
     fn drop(&mut self) {
+        if let Ok(meta) = std::fs::metadata(&self.0) {
+            if let Ok(mut file) = std::fs::OpenOptions::new().write(true).open(&self.0) {
+                let zeros = vec![0u8; meta.len() as usize];
+                let _ = file.write_all(&zeros);
+                let _ = file.flush();
+            }
+        }
         let _ = std::fs::remove_file(&self.0);
     }
 }
@@ -151,12 +158,18 @@ fn authenticate_session(sess: &Session, target: &SshTarget) -> Result<(), SshErr
     } else if let Some(private_key) = &target.private_key {
         let prepared = prepare_private_key(private_key, target.passphrase.as_deref()).map_err(SshError::Message)?;
         let key_file = std::env::temp_dir().join(format!("ts_{}.key", Uuid::new_v4()));
-        std::fs::write(&key_file, prepared.material.as_bytes())?;
+        // 使用 create_new 防止路径碰撞或符号链接劫持，并在 TempKey::drop 中先覆写零再删除。
+        let mut opts = std::fs::OpenOptions::new();
+        opts.create_new(true).write(true);
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&key_file, std::fs::Permissions::from_mode(0o600));
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
         }
+        let mut file = opts.open(&key_file)?;
+        file.write_all(prepared.material.as_bytes())?;
+        file.flush()?;
+        drop(file);
         let _guard = TempKey(key_file.clone());
         sess.userauth_pubkey_file(&target.username, None, &key_file, prepared.passphrase.as_deref())?;
     }
@@ -166,12 +179,27 @@ fn authenticate_session(sess: &Session, target: &SshTarget) -> Result<(), SshErr
     Ok(())
 }
 
+/// 解析 IP 或域名并按超时逐个尝试建立 TCP 连接。
+fn connect_tcp_with_timeout(host: &str, port: u16, timeout: Duration) -> Result<TcpStream, std::io::Error> {
+    let addrs: Vec<SocketAddr> = (host, port).to_socket_addrs()?.collect();
+    if addrs.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AddrNotAvailable,
+            format!("无法解析主机地址: {host}:{port}"),
+        ));
+    }
+    let mut last_err = None;
+    for addr in addrs {
+        match TcpStream::connect_timeout(&addr, timeout) {
+            Ok(stream) => return Ok(stream),
+            Err(err) => last_err = Some(err),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| std::io::Error::other("TCP 连接失败")))
+}
+
 pub fn connect_direct(target: &SshTarget) -> Result<(Session, String), SshError> {
-    let addr = format!("{}:{}", target.host, target.port);
-    let tcp = TcpStream::connect_timeout(
-        &addr.parse().map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidInput, err))?,
-        Duration::from_secs(15),
-    )?;
+    let tcp = connect_tcp_with_timeout(&target.host, target.port, Duration::from_secs(15))?;
     let _ = tcp.set_nodelay(true);
     let mut sess = Session::new()?;
     sess.set_timeout(15000);
@@ -179,6 +207,7 @@ pub fn connect_direct(target: &SshTarget) -> Result<(Session, String), SshError>
     sess.handshake()?;
     let fingerprint = check_host_key(&sess, target.known_fingerprint.as_deref())?;
     authenticate_session(&sess, target)?;
+    sess.set_keepalive(true, 30);
     Ok((sess, fingerprint))
 }
 
@@ -225,6 +254,7 @@ fn connect_through(current: &Session, next: &SshTarget) -> Result<(Session, Stri
     next_sess.handshake()?;
     let fingerprint = check_host_key(&next_sess, next.known_fingerprint.as_deref())?;
     authenticate_session(&next_sess, next)?;
+    next_sess.set_keepalive(true, 30);
     Ok((next_sess, fingerprint))
 }
 
@@ -246,4 +276,33 @@ pub fn truncate_output(text: String, max_chars: usize) -> (String, bool) {
     }
     let trimmed: String = text.chars().take(max_chars).collect();
     (format!("{trimmed}\n…（输出已截断）"), true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn connect_direct_resolves_hostname_beyond_literal_ip() {
+        // 未修复前，connect_direct 直接对 "localhost:1" 调用 SocketAddr::parse 必然报 InvalidInput。
+        let target = SshTarget {
+            id: "t1".into(),
+            alias: "local".into(),
+            host: "localhost".into(),
+            port: 1,
+            username: "root".into(),
+            password: None,
+            private_key: None,
+            passphrase: None,
+            known_fingerprint: None,
+        };
+        let Err(err) = connect_direct(&target) else {
+            panic!("connecting to closed port 1 should fail");
+        };
+        let msg = err.to_string();
+        assert!(
+            !msg.contains("invalid socket address"),
+            "hostname must be DNS-resolved instead of failing SocketAddr::parse: {msg}"
+        );
+    }
 }

@@ -93,6 +93,14 @@ impl SideSsh {
         &self,
         op: impl FnOnce(&Session) -> T + Send + 'static,
     ) -> Result<T, String> {
+        self.call_with_timeout(Duration::from_secs(30), op)
+    }
+
+    pub fn call_with_timeout<T: Send + 'static>(
+        &self,
+        timeout: Duration,
+        op: impl FnOnce(&Session) -> T + Send + 'static,
+    ) -> Result<T, String> {
         let (reply_tx, reply_rx) = mpsc::channel();
         let job: SideJob = Box::new(move |session| {
             let _ = reply_tx.send(op(session));
@@ -100,7 +108,10 @@ impl SideSsh {
         self.tx
             .send(ActorMsg::Job(job))
             .map_err(|_| "SSH 会话已经关闭".to_string())?;
-        reply_rx.recv().map_err(|_| "SSH 会话已经关闭".to_string())
+        reply_rx.recv_timeout(timeout).map_err(|err| match err {
+            RecvTimeoutError::Timeout => "SSH 后台操作超时，请检查网络连接".to_string(),
+            RecvTimeoutError::Disconnected => "SSH 会话已经关闭".to_string(),
+        })
     }
 
     pub fn close(&self) {
@@ -150,6 +161,7 @@ trait ShellIo {
     fn drain(&mut self) -> bool;
     fn write_all(&mut self, data: &[u8]);
     fn resize(&mut self, cols: u32, rows: u32);
+    fn send_keepalive(&mut self) {}
     fn shutdown(&mut self);
 }
 
@@ -181,6 +193,10 @@ impl ShellIo for SshShell {
         }
     }
 
+    fn send_keepalive(&mut self) {
+        let _ = self.session.keepalive_send();
+    }
+
     fn shutdown(&mut self) {
         let _ = self.channel.close();
         let _ = self.channel.wait_close();
@@ -192,12 +208,17 @@ impl ShellIo for SshShell {
 
 fn pty_actor_loop<I: ShellIo>(mut io: I, rx: Receiver<PtyMsg>, stop: Arc<AtomicBool>) {
     io.set_blocking(false);
+    let mut last_keepalive = std::time::Instant::now();
     loop {
         if stop.load(Ordering::Relaxed) {
             break;
         }
         if !io.drain() {
             break;
+        }
+        if last_keepalive.elapsed() >= Duration::from_secs(20) {
+            io.send_keepalive();
+            last_keepalive = std::time::Instant::now();
         }
         match rx.recv_timeout(Duration::from_millis(12)) {
             Ok(PtyMsg::Write(data)) => {
@@ -446,5 +467,15 @@ mod tests {
         let started = Instant::now();
         send_when_room(&tx, "gone".into(), 4);
         assert!(started.elapsed() < Duration::from_millis(80));
+    }
+
+    #[test]
+    fn side_call_with_timeout_fails_instead_of_hanging() {
+        let (tx, _rx) = mpsc::channel::<ActorMsg<SideJob>>();
+        let side = SideSsh { tx };
+        let err = side
+            .call_with_timeout(Duration::from_millis(30), |_| ())
+            .expect_err("stalled side actor should time out");
+        assert!(err.contains("超时"), "unexpected error: {err}");
     }
 }

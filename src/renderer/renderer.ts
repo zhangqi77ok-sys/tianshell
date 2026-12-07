@@ -229,8 +229,12 @@ const sftpCtrl = new SftpController({
       showToast('当前终端会话已断开', 'error');
       return;
     }
-    sendQuickCommand(`cd "${dir}"\n`);
-    showToast(`已在终端执行: cd "${dir}"`);
+    const isPs = tab.info.shell === 'powershell';
+    const cmd = isPs
+      ? `Set-Location -LiteralPath '${dir.replace(/'/g, "''")}'`
+      : `cd '${dir.replace(/'/g, "'\\''")}'`;
+    sendToActive(quickCommandInput(cmd, isPs ? 'powershell' : 'posix'));
+    showToast(`已在终端切换目录: ${dir}`);
   },
   toast: showToast,
   promptText,
@@ -665,8 +669,20 @@ function createTermInstance(info: ConnectInfo): void {
   const fit = new FitAddon();
   term.loadAddon(fit);
   term.attachCustomKeyEventHandler((event: KeyboardEvent) => {
+    if (event.type !== 'keydown') {
+      return true;
+    }
     if (event.ctrlKey || event.metaKey) {
-      if (event.key === 'PageUp' || event.key === 'PageDown' || event.key === '\\') {
+      const lower = event.key.toLowerCase();
+      if (event.key === 'PageUp' || event.key === 'PageDown' || event.key === '\\' || lower === 'f' || lower === 'v') {
+        return false;
+      }
+      if (lower === 'c' && !event.shiftKey && term.hasSelection()) {
+        const sel = term.getSelection();
+        if (sel) {
+          void navigator.clipboard.writeText(sel).catch(() => {});
+          term.clearSelection();
+        }
         return false;
       }
     }

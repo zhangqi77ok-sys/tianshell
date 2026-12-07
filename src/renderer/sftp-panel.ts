@@ -1084,11 +1084,14 @@ export class SftpController {
           return;
         }
 
-        const sftpPanel = document.getElementById('sftp-panel');
-        const isSftpVisible = sftpPanel && !sftpPanel.classList.contains('hidden');
-        if (!isSftpVisible) return;
+        const sftpPanel = document.getElementById('view-sftp');
+        const activeEl = document.activeElement as HTMLElement | null;
+        const inTerminal = Boolean(activeEl?.closest('#view-terminal, .xterm'));
+        const isSftpVisible = Boolean(
+          sftpPanel && (sftpPanel.offsetParent !== null || document.querySelector('.app')?.getAttribute('data-view') === 'sftp')
+        );
+        if (!isSftpVisible || inTerminal) return;
 
-        const activeEl = document.activeElement;
         const isInputActive = activeEl && (
           activeEl.tagName === 'INPUT' ||
           activeEl.tagName === 'TEXTAREA' ||

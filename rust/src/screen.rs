@@ -70,6 +70,7 @@ pub struct Screen {
     written: u64,
     mode: EscMode,
     esc: Vec<u8>,
+    utf8_pending: Vec<u8>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -93,6 +94,7 @@ impl Screen {
             written: 0,
             mode: EscMode::Normal,
             esc: Vec::new(),
+            utf8_pending: Vec::with_capacity(4),
         }
     }
 
@@ -169,6 +171,7 @@ impl Screen {
         match self.mode {
             EscMode::Normal => {
                 if byte == 0x1b {
+                    self.flush_incomplete_utf8();
                     self.mode = EscMode::Esc;
                     self.esc.clear();
                 } else {
@@ -258,7 +261,45 @@ impl Screen {
         *self.current() = next;
     }
 
+    fn flush_incomplete_utf8(&mut self) {
+        if !self.utf8_pending.is_empty() {
+            self.utf8_pending.clear();
+            self.put_char('\u{FFFD}');
+        }
+    }
+
+    fn push_multibyte_utf8(&mut self, byte: u8) {
+        // 遇到新的 UTF-8 起始字节时，若前一个多字节序列尚未完成，先补替换符再重新开始。
+        if (byte & 0b1100_0000) != 0b1000_0000 && !self.utf8_pending.is_empty() {
+            self.flush_incomplete_utf8();
+        }
+        self.utf8_pending.push(byte);
+        let mut pending = std::mem::take(&mut self.utf8_pending);
+        match std::str::from_utf8(&pending) {
+            Ok(decoded) => {
+                for ch in decoded.chars() {
+                    self.put_char(ch);
+                }
+                pending.clear();
+                self.utf8_pending = pending;
+            }
+            Err(err) if err.error_len().is_some() => {
+                pending.clear();
+                self.utf8_pending = pending;
+                self.put_char('\u{FFFD}');
+            }
+            Err(_) => {
+                self.utf8_pending = pending;
+            }
+        }
+    }
+
     fn visible(&mut self, byte: u8) {
+        if byte >= 0x80 {
+            self.push_multibyte_utf8(byte);
+            return;
+        }
+        self.flush_incomplete_utf8();
         match byte {
             b'\n' => {
                 self.push_log_char('\n');
@@ -595,6 +636,18 @@ mod tests {
         screen.ingest(b"\r\nab\x08c");
         let (text, _) = screen.text(1000);
         assert!(text.contains("ac"), "{text}");
+    }
+
+    #[test]
+    fn screen_decodes_multibyte_utf8_and_split_chunks() {
+        let mut screen = Screen::new();
+        let sample = "你好世界🚀";
+        let bytes = sample.as_bytes();
+        // 故意在多字节 UTF-8 字符中间拆包输入，验证增量状态机拼接能力
+        screen.ingest(&bytes[..4]);
+        screen.ingest(&bytes[4..]);
+        let (text, _) = screen.text(1000);
+        assert!(text.contains(sample), "expected intact UTF-8 '{sample}', got: {text:?}");
     }
 
     #[test]

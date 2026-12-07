@@ -17,6 +17,22 @@ fn log_debug(msg: &str) {
     }
 }
 
+/// 对 URL 中的 token 查询参数做脱敏，防止本地调试日志泄露明文访问令牌。
+fn redact_url_token(url: &str) -> String {
+    let Some(value_start) = ["?token=", "&token="]
+        .iter()
+        .filter_map(|pat| url.find(pat).map(|pos| pos + pat.len()))
+        .min()
+    else {
+        return url.to_string();
+    };
+    let tail = &url[value_start..];
+    match tail.find('&') {
+        Some(amp) => format!("{}***{}", &url[..value_start], &tail[amp..]),
+        None => format!("{}***", &url[..value_start]),
+    }
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     log_debug("=== tianshell main() started ===");
 
@@ -65,7 +81,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         open_browser: false,
     }) {
         Ok(r) => {
-            log_debug(&format!("start_workbench OK, url: {}", r.url));
+            log_debug(&format!("start_workbench OK, url: {}", redact_url_token(&r.url)));
             r
         }
         Err(err) => {
@@ -967,4 +983,25 @@ unsafe fn get_or_create_app_icon(hwnd: isize) -> isize {
     }
 
     LoadIconW(0, 32512 as *const u16)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::redact_url_token;
+
+    #[test]
+    fn redact_url_token_masks_only_exact_token_query_param() {
+        assert_eq!(
+            redact_url_token("http://127.0.0.1:8080/?token=secret123"),
+            "http://127.0.0.1:8080/?token=***"
+        );
+        assert_eq!(
+            redact_url_token("http://127.0.0.1:8080/?mytoken=keep&token=secret123&tab=1"),
+            "http://127.0.0.1:8080/?mytoken=keep&token=***&tab=1"
+        );
+        assert_eq!(
+            redact_url_token("http://127.0.0.1:8080/health"),
+            "http://127.0.0.1:8080/health"
+        );
+    }
 }
