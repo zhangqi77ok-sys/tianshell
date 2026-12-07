@@ -333,6 +333,9 @@ impl McpHandler {
             local_port,
         };
         let info = tunnels.start_ephemeral(&req, &chain)?;
+        if let Some(hub) = &self.terminals {
+            hub.broadcast(json!({"type": "catalog:changed", "kind": "tunnels"}));
+        }
         Ok(tool_text(json_text(&serde_json::to_value(&info).unwrap_or(json!({}))), false))
     }
 
@@ -343,6 +346,9 @@ impl McpHandler {
             .ok_or("当前 MCP 进程未启用隧道管理器")?;
         let id = text_arg(&args, "id").ok_or("缺少临时隧道 id 参数")?;
         tunnels.stop_ephemeral(&id)?;
+        if let Some(hub) = &self.terminals {
+            hub.broadcast(json!({"type": "catalog:changed", "kind": "tunnels"}));
+        }
         Ok(tool_text(json_text(&json!({"id": id, "closed": true})), false))
     }
 
@@ -858,6 +864,7 @@ impl McpHandler {
     fn finish_on_tab(&self, session_id: &str, command: &str, timeout: u64, source: &str) -> Result<Value, String> {
         let hub = self.hub()?;
         let started = hub.begin_command(session_id, command, source)?;
+        self.track_active_job(&started.job_id);
         let mut view = hub.wait_job(&started.job_id, Duration::from_secs(timeout))?;
         view.command = self.scrub(&view.command);
         view.stdout = self.scrub(&view.stdout);

@@ -255,16 +255,37 @@ fn pty_actor_loop<I: ShellIo>(mut io: I, rx: Receiver<PtyMsg>, stop: Arc<AtomicB
     io.shutdown();
 }
 
+const SIDE_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(20);
+
 fn side_actor(session: Session, rx: Receiver<ActorMsg<SideJob>>) {
     session.set_blocking(true);
-    side_actor_loop(rx, |job| job(&session));
+    // 侧通道空闲超过 20 秒自动发送 SSH Keepalive，避免被 NAT/防火墙掐断导致 SFTP 或 MCP 首次复用失败。
+    side_actor_loop_with_keepalive(
+        rx,
+        SIDE_KEEPALIVE_INTERVAL,
+        |job| job(&session),
+        || {
+            let _ = session.keepalive_send();
+        },
+    );
 }
 
-fn side_actor_loop<J>(rx: Receiver<ActorMsg<J>>, mut run: impl FnMut(J)) {
-    while let Ok(msg) = rx.recv() {
-        match msg {
-            ActorMsg::Job(job) => run(job),
-            ActorMsg::Close => break,
+#[cfg(test)]
+fn side_actor_loop<J>(rx: Receiver<ActorMsg<J>>, run: impl FnMut(J)) {
+    side_actor_loop_with_keepalive(rx, SIDE_KEEPALIVE_INTERVAL, run, || {});
+}
+
+fn side_actor_loop_with_keepalive<J>(
+    rx: Receiver<ActorMsg<J>>,
+    keepalive_interval: Duration,
+    mut run: impl FnMut(J),
+    mut on_keepalive: impl FnMut(),
+) {
+    loop {
+        match rx.recv_timeout(keepalive_interval) {
+            Ok(ActorMsg::Job(job)) => run(job),
+            Ok(ActorMsg::Close) | Err(RecvTimeoutError::Disconnected) => break,
+            Err(RecvTimeoutError::Timeout) => on_keepalive(),
         }
     }
 }
@@ -508,5 +529,26 @@ mod tests {
         });
         let value = side.call_unbounded(|_| 42usize).expect("unbounded call must succeed");
         assert_eq!(value, 42);
+    }
+
+    #[test]
+    fn side_actor_sends_keepalive_while_idle_and_exits_on_close() {
+        let (tx, rx) = mpsc::channel::<ActorMsg<()>>();
+        let ticks = Arc::new(AtomicU64::new(0));
+        let ticks_worker = ticks.clone();
+        let worker = std::thread::spawn(move || {
+            side_actor_loop_with_keepalive(
+                rx,
+                Duration::from_millis(12),
+                |_| {},
+                move || {
+                    ticks_worker.fetch_add(1, Ordering::SeqCst);
+                },
+            );
+        });
+        std::thread::sleep(Duration::from_millis(55));
+        let _ = tx.send(ActorMsg::Close);
+        worker.join().expect("side actor must exit cleanly on Close");
+        assert!(ticks.load(Ordering::SeqCst) >= 2, "expected keepalive ticks during idle");
     }
 }

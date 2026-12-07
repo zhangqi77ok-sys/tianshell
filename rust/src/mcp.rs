@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io::{BufRead, Write};
 use std::sync::{Arc, Mutex};
@@ -27,6 +28,32 @@ const SSH_POOL_TTL: Duration = Duration::from_secs(60);
 const SSH_POOL_MAX_IDLE: usize = 16;
 pub(crate) const HOST_PROFILE_TTL: Duration = Duration::from_secs(600);
 pub(crate) const MAX_HOST_PROFILES: usize = 64;
+
+thread_local! {
+    static CURRENT_MCP_REQUEST_KEY: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+struct RequestScope<'a> {
+    handler: &'a McpHandler,
+    key: String,
+    prev: Option<String>,
+}
+
+impl<'a> RequestScope<'a> {
+    fn enter(handler: &'a McpHandler, key: String) -> Self {
+        let prev = CURRENT_MCP_REQUEST_KEY.with(|slot| slot.borrow_mut().replace(key.clone()));
+        Self { handler, key, prev }
+    }
+}
+
+impl Drop for RequestScope<'_> {
+    fn drop(&mut self) {
+        lock(&self.handler.active_jobs).remove(&self.key);
+        CURRENT_MCP_REQUEST_KEY.with(|slot| {
+            *slot.borrow_mut() = self.prev.take();
+        });
+    }
+}
 
 struct PoolEntry<T> {
     conn: T,
@@ -241,6 +268,7 @@ pub struct McpHandler {
     pub(crate) sessions: Mutex<HashMap<String, SessionRecord>>,
     pub(crate) ssh_pool: ConnectionPool<ssh2::Session>,
     pub(crate) host_profiles: Mutex<HashMap<String, (HostProfile, Instant)>>,
+    pub(crate) active_jobs: Mutex<HashMap<String, String>>,
 }
 
 impl McpHandler {
@@ -269,6 +297,7 @@ impl McpHandler {
             sessions: Mutex::new(HashMap::new()),
             ssh_pool: ConnectionPool::new(SSH_POOL_TTL, SSH_POOL_MAX_IDLE),
             host_profiles: Mutex::new(HashMap::new()),
+            active_jobs: Mutex::new(HashMap::new()),
         })
     }
 
@@ -290,6 +319,7 @@ impl McpHandler {
             sessions: Mutex::new(HashMap::new()),
             ssh_pool: ConnectionPool::new(SSH_POOL_TTL, SSH_POOL_MAX_IDLE),
             host_profiles: Mutex::new(HashMap::new()),
+            active_jobs: Mutex::new(HashMap::new()),
         }
     }
 
@@ -308,11 +338,16 @@ impl McpHandler {
             sessions: Mutex::new(HashMap::new()),
             ssh_pool: ConnectionPool::new(SSH_POOL_TTL, SSH_POOL_MAX_IDLE),
             host_profiles: Mutex::new(HashMap::new()),
+            active_jobs: Mutex::new(HashMap::new()),
         }
     }
 
     pub fn handle_request(&self, req: JsonRpcRequest) -> Option<Value> {
-        let id = req.id.clone()?;
+        let Some(id) = req.id.clone() else {
+            self.handle_notification(&req);
+            return None;
+        };
+        let _scope = RequestScope::enter(self, id.to_string());
         let result = match req.method.as_str() {
             "initialize" => Ok(self.handle_initialize(req.params.as_ref())),
             "tools/list" => Ok(self.handle_tools_list()),
@@ -336,6 +371,28 @@ impl McpHandler {
                 "id": id,
                 "error": {"code": code, "message": message}
             })),
+        }
+    }
+
+    /// 处理 JSON-RPC 无 `id` 通知；收到 `notifications/cancelled` 时联动取消对应正在运行的交互终端任务。
+    pub fn handle_notification(&self, req: &JsonRpcRequest) {
+        if req.method != "notifications/cancelled" {
+            return;
+        }
+        let Some(req_id) = req.params.as_ref().and_then(|p| p.get("requestId")) else {
+            return;
+        };
+        let key = req_id.to_string();
+        let job_id = lock(&self.active_jobs).remove(&key);
+        if let (Some(job_id), Some(hub)) = (job_id, &self.terminals) {
+            let _ = hub.cancel_job(&job_id);
+        }
+    }
+
+    pub(crate) fn track_active_job(&self, job_id: &str) {
+        let key = CURRENT_MCP_REQUEST_KEY.with(|slot| slot.borrow().clone());
+        if let Some(req_key) = key {
+            lock(&self.active_jobs).insert(req_key, job_id.to_string());
         }
     }
 
@@ -1709,5 +1766,19 @@ mod tests {
             .handle_tools_call(json!({"name": "run_command", "arguments": {"binding": "api", "command": "ls"}}))
             .unwrap_err();
         assert!(err.contains("ai:readonly"), "policy must apply after binding resolution: {err}");
+    }
+
+    #[test]
+    fn cancelled_notification_clears_tracked_request_job_without_error() {
+        let handler = test_handler();
+        lock(&handler.active_jobs).insert("7".into(), "job-xyz".into());
+        let reply = handler.handle_request(JsonRpcRequest {
+            jsonrpc: "2.0".into(),
+            id: None,
+            method: "notifications/cancelled".into(),
+            params: Some(json!({"requestId": 7, "reason": "user stopped"})),
+        });
+        assert!(reply.is_none());
+        assert!(!lock(&handler.active_jobs).contains_key("7"));
     }
 }

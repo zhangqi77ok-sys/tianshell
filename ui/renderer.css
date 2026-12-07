@@ -3178,6 +3178,190 @@ dialog.editor-dialog.maximized {
   color: var(--accent);
   vertical-align: baseline;
 }
+.mcp-policy-pill {
+  height: 26px;
+  padding: 0 9px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 500;
+  gap: 6px;
+  border: 1px solid var(--line);
+  background: var(--elevated);
+  color: var(--ink);
+  flex-shrink: 0;
+}
+.mcp-policy-pill .mcp-policy-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--teal);
+  flex-shrink: 0;
+}
+.mcp-policy-pill.policy-full {
+  border-color: rgba(16, 185, 129, 0.35);
+  color: #34d399;
+}
+[data-theme=light] .mcp-policy-pill.policy-full {
+  color: #047857;
+  background: rgba(5, 150, 105, 0.08);
+}
+.mcp-policy-pill.policy-readonly {
+  border-color: rgba(245, 158, 11, 0.45);
+  background: rgba(245, 158, 11, 0.12);
+  color: #fbbf24;
+}
+.mcp-policy-pill.policy-readonly .mcp-policy-dot {
+  background: #f59e0b;
+}
+[data-theme=light] .mcp-policy-pill.policy-readonly {
+  color: #b45309;
+  background: rgba(245, 158, 11, 0.14);
+}
+.mcp-policy-pill.policy-paused {
+  border-color: rgba(244, 63, 94, 0.55);
+  background: rgba(244, 63, 94, 0.16);
+  color: #fb7185;
+}
+.mcp-policy-pill.policy-paused .mcp-policy-dot {
+  background: var(--danger);
+}
+[data-theme=light] .mcp-policy-pill.policy-paused {
+  color: #be123c;
+  background: rgba(225, 29, 72, 0.12);
+}
+.mcp-policy-pill:disabled {
+  opacity: 0.55;
+  cursor: wait;
+}
+.group-ops {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  opacity: 0.72;
+  transition: opacity 0.12s ease;
+}
+.group-hdr:hover .group-ops,
+.group-hdr:focus-within .group-ops {
+  opacity: 1;
+}
+.group-delete {
+  flex: none;
+  background: none;
+  border: none;
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0;
+  text-transform: none;
+  min-height: 18px;
+  padding: 0 2px;
+}
+.host-ai-badge {
+  display: inline-flex;
+  align-items: center;
+  margin-left: 6px;
+  padding: 0 5px;
+  border-radius: 4px;
+  font-size: 10px;
+  line-height: 16px;
+  font-weight: 600;
+  vertical-align: middle;
+}
+.host-ai-badge.deny {
+  background: rgba(244, 63, 94, 0.16);
+  color: #fb7185;
+  border: 1px solid rgba(244, 63, 94, 0.4);
+}
+[data-theme=light] .host-ai-badge.deny {
+  color: #be123c;
+  background: rgba(225, 29, 72, 0.1);
+}
+.host-ai-badge.readonly {
+  background: rgba(245, 158, 11, 0.14);
+  color: #fbbf24;
+  border: 1px solid rgba(245, 158, 11, 0.4);
+}
+[data-theme=light] .host-ai-badge.readonly {
+  color: #b45309;
+  background: rgba(217, 119, 6, 0.12);
+}
+.settings-security {
+  margin: 8px 0 4px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.settings-security legend {
+  padding: 0 6px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--muted);
+}
+.mcp-sync-results {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--line);
+  background: var(--elevated);
+  font-size: 11.5px;
+}
+.mcp-sync-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.mcp-sync-row.ok .mcp-sync-badge {
+  color: var(--teal);
+}
+.mcp-sync-row.err .mcp-sync-badge {
+  color: var(--danger);
+}
+.mcp-sync-path {
+  color: var(--muted);
+  font-size: 11px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.tunnel-info-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+.tunnel-main-line {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.tunnel-badge-ephemeral {
+  font-size: 10px;
+  font-weight: 600;
+  padding: 0 6px;
+  line-height: 16px;
+  border-radius: 999px;
+  background: rgba(59, 130, 246, 0.16);
+  color: #60a5fa;
+  border: 1px solid rgba(59, 130, 246, 0.35);
+}
+[data-theme=light] .tunnel-badge-ephemeral {
+  color: #1d4ed8;
+  background: rgba(37, 99, 235, 0.12);
+}
+.tunnel-conn-count {
+  font-size: 11px;
+  color: var(--muted);
+}
+.tunnel-error-line {
+  font-size: 11px;
+  color: var(--danger);
+}
 /*! Bundled license information:
 
 @xterm/xterm/css/xterm.css:

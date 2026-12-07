@@ -4,6 +4,7 @@ import type {
   ConnectInfo,
   HostDraft,
   HostGroup,
+  McpClientSyncItem,
   PublicHost,
   SftpEntry,
   TunnelRule,
@@ -134,9 +135,14 @@ export const webApi = {
       body: JSON.stringify({ path: targetPath, kind }),
     }),
   writeCursorMcp: () =>
-    apiRequest<{ action: 'created' | 'updated' | 'unchanged'; path: string }>('/api/mcp/cursor', {
+    apiRequest<{ action: 'created' | 'updated' | 'unchanged'; path: string; synced?: McpClientSyncItem[] }>('/api/mcp/cursor', {
       method: 'POST',
       body: JSON.stringify({ confirm: true }),
+    }),
+  syncAllMcp: () =>
+    apiRequest<{ synced: McpClientSyncItem[] }>('/api/mcp/sync', {
+      method: 'POST',
+      body: JSON.stringify({}),
     }),
   sftpUploadFile: async (sid: string, targetPath: string, file: File) =>
     apiRequest<{ tid: string }>(

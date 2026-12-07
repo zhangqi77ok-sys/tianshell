@@ -2,7 +2,7 @@ import { FitAddon } from '@xterm/addon-fit';
 import { Terminal } from '@xterm/xterm';
 import '@xterm/xterm/css/xterm.css';
 import './styles.css';
-import type { ConnectInfo, ServerMetrics, TransferTask } from '../shared/types.js';
+import type { ConnectInfo, McpClientSyncItem, McpPolicy, ServerMetrics, TransferTask } from '../shared/types.js';
 import { connectWs, resolveClientToken, webApi } from './api-client.js';
 import { HostTreeController } from './host-tree.js';
 import { MonitorAndToolsController } from './monitor-panel.js';
@@ -1624,6 +1624,7 @@ function bindGlobalUi(): void {
     moreWrap?.classList.remove('open');
   });
   document.getElementById('cancel-settings')?.addEventListener('click', () => setDlg.close());
+  document.getElementById('mcp-policy-btn')?.addEventListener('click', () => void cycleMcpPolicy());
   document.getElementById('settings-form')?.addEventListener('submit', async (e) => {
     e.preventDefault();
     try {
@@ -1632,15 +1633,20 @@ function bindGlobalUi(): void {
         fontSize: Number((document.getElementById('set-font') as HTMLInputElement).value),
         monitorIntervalMs: Number((document.getElementById('set-interval') as HTMLInputElement).value),
         showHiddenFiles: (document.getElementById('set-hidden') as HTMLInputElement).checked,
+        mcpPolicy: (document.getElementById('set-mcp-policy') as HTMLSelectElement).value as McpPolicy,
+        mcpBlockDangerous: (document.getElementById('set-mcp-block-dangerous') as HTMLInputElement).checked,
       });
       fontSize = s.fontSize;
       document.documentElement.setAttribute('data-theme', s.theme);
       syncThemeToggle();
       applyTermTheme();
       sftpCtrl.setShowHidden(s.showHiddenFiles);
+      currentMcpPolicy = normalizeMcpPolicy(s.mcpPolicy);
+      renderMcpPolicyPill(currentMcpPolicy);
       for (const tab of tabs.values()) tab.term.options.fontSize = fontSize;
       fitVisibleTabs();
       setDlg.close();
+      showToast('工作台设置已应用');
     } catch (err) {
       showToast(err instanceof Error ? err.message : '设置没有保存', 'error');
     }
@@ -1733,6 +1739,58 @@ void document.fonts?.ready.then(() => {
   if (isTerminalViewActive()) fitVisibleTabs();
 });
 
+let currentMcpPolicy: McpPolicy = 'full';
+let mcpPolicyBusy = false;
+
+function normalizeMcpPolicy(value?: string): McpPolicy {
+  if (value === 'readonly' || value === 'paused') return value;
+  return 'full';
+}
+
+function renderMcpPolicyPill(policy: McpPolicy, loading = false): void {
+  const btn = document.getElementById('mcp-policy-btn') as HTMLButtonElement | null;
+  const label = document.getElementById('mcp-policy-label');
+  if (!btn || !label) return;
+  btn.classList.remove('policy-full', 'policy-readonly', 'policy-paused');
+  btn.classList.add(`policy-${policy}`);
+  btn.disabled = loading;
+  if (loading) {
+    label.textContent = 'AI: 切换中…';
+    return;
+  }
+  const meta: Record<McpPolicy, { text: string; title: string }> = {
+    full: { text: 'AI: 完整', title: 'AI MCP 完整托管模式（点击切换至只读保护）' },
+    readonly: { text: 'AI: 只读', title: 'AI MCP 只读保护模式（拦截执行与写入；点击切换至急停暂停）' },
+    paused: { text: 'AI: 已暂停', title: 'AI MCP 已急停暂停（拦截全部远端操作；点击恢复完整模式）' },
+  };
+  label.textContent = meta[policy].text;
+  btn.title = meta[policy].title;
+}
+
+async function cycleMcpPolicy(): Promise<void> {
+  if (mcpPolicyBusy) return;
+  const next: McpPolicy = currentMcpPolicy === 'full' ? 'readonly' : currentMcpPolicy === 'readonly' ? 'paused' : 'full';
+  mcpPolicyBusy = true;
+  renderMcpPolicyPill(currentMcpPolicy, true);
+  try {
+    const saved = await webApi.updateSettings({ mcpPolicy: next });
+    currentMcpPolicy = normalizeMcpPolicy(saved.mcpPolicy);
+    const select = document.getElementById('set-mcp-policy') as HTMLSelectElement | null;
+    if (select) select.value = currentMcpPolicy;
+    const notice: Record<McpPolicy, string> = {
+      full: 'MCP 已恢复「完整托管」模式',
+      readonly: 'MCP 已切换「只读保护」模式（仅放行查看、搜索与下载）',
+      paused: 'MCP 已「急停暂停」，所有远端操作均已拦截',
+    };
+    showToast(notice[currentMcpPolicy]);
+  } catch (err) {
+    showToast(err instanceof Error ? err.message : '切换 MCP 策略失败', 'error');
+  } finally {
+    mcpPolicyBusy = false;
+    renderMcpPolicyPill(currentMcpPolicy, false);
+  }
+}
+
 async function applySettings(): Promise<void> {
   const s = await webApi.getSettings();
   fontSize = s.fontSize;
@@ -1740,20 +1798,26 @@ async function applySettings(): Promise<void> {
   syncThemeToggle();
   applyTermTheme();
   sftpCtrl.setShowHidden(s.showHiddenFiles);
+  currentMcpPolicy = normalizeMcpPolicy(s.mcpPolicy);
+  renderMcpPolicyPill(currentMcpPolicy);
   const theme = document.getElementById('set-theme') as HTMLSelectElement | null;
   const font = document.getElementById('set-font') as HTMLInputElement | null;
   const interval = document.getElementById('set-interval') as HTMLInputElement | null;
   const hidden = document.getElementById('set-hidden') as HTMLInputElement | null;
+  const policySel = document.getElementById('set-mcp-policy') as HTMLSelectElement | null;
+  const dangerChk = document.getElementById('set-mcp-block-dangerous') as HTMLInputElement | null;
   if (theme) theme.value = s.theme;
   if (font) font.value = String(s.fontSize);
   if (interval) interval.value = String(s.monitorIntervalMs);
   if (hidden) hidden.checked = s.showHiddenFiles;
+  if (policySel) policySel.value = currentMcpPolicy;
+  if (dangerChk) dangerChk.checked = s.mcpBlockDangerous !== false;
   for (const tab of tabs.values()) tab.term.options.fontSize = fontSize;
   for (const tab of tabs.values()) tab.lastResize = null;
   fitVisibleTabs();
 }
 
-function mcpConfigs(url: string, token: string): { cursor: string; claude: string } {
+function mcpConfigs(url: string, token: string): { cursor: string; claude: string; codex: string } {
   const cursor = {
     mcpServers: {
       tianshell: {
@@ -1771,7 +1835,9 @@ function mcpConfigs(url: string, token: string): { cursor: string; claude: strin
       },
     },
   };
-  return { cursor: JSON.stringify(cursor, null, 2), claude: JSON.stringify(claude, null, 2) };
+  const esc = (s: string) => s.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+  const codex = `[mcp_servers.tianshell]\nurl = "${esc(url)}"\nhttp_headers = { Authorization = "Bearer ${esc(token)}" }\n`;
+  return { cursor: JSON.stringify(cursor, null, 2), claude: JSON.stringify(claude, null, 2), codex };
 }
 
 async function copyText(text: string, ok: string): Promise<void> {
@@ -1783,25 +1849,69 @@ async function copyText(text: string, ok: string): Promise<void> {
   }
 }
 
+function renderMcpSyncResults(items: McpClientSyncItem[]): void {
+  const box = document.getElementById('mcp-sync-results');
+  if (!box) return;
+  box.textContent = '';
+  box.classList.remove('hidden');
+  if (!items.length) {
+    const empty = document.createElement('div');
+    empty.className = 'mcp-sync-path';
+    empty.textContent = '未在本机检测到 ~/.tiancode、~/.cursor、~/.claude 或 ~/.codex 目录，可手动复制下方配置。';
+    box.appendChild(empty);
+    return;
+  }
+  const labels: Record<string, string> = {
+    created: '已创建',
+    updated: '已更新',
+    unchanged: '已是最新',
+    error: '失败',
+  };
+  for (const item of items) {
+    const row = document.createElement('div');
+    row.className = `mcp-sync-row ${item.action === 'error' ? 'err' : 'ok'}`;
+    const left = document.createElement('span');
+    left.className = 'mcp-sync-path mono';
+    left.textContent = `${item.client} · ${item.path}`;
+    left.title = item.path;
+    const badge = document.createElement('span');
+    badge.className = 'mcp-sync-badge';
+    badge.textContent = item.action === 'error' ? `失败：${item.error || '未知错误'}` : (labels[item.action] ?? item.action);
+    row.append(left, badge);
+    box.appendChild(row);
+  }
+}
+
 async function writeCursorMcp(): Promise<void> {
+  const btn = document.getElementById('write-cursor-mcp') as HTMLButtonElement | null;
+  const origLabel = btn?.textContent ?? '一键同步全部已安装 AI 客户端';
   try {
     const ok = await confirmAction(
-      '一键同步 AI 客户端 MCP 配置？',
-      '将自动检测并同步更新用户目录下的 TianCode (~/.tiancode/mcp.json) 与 Cursor (~/.cursor/mcp.json) 配置。其他 MCP 服务保持原样，写入后仅当前用户可读。',
+      '一键同步全部已安装的 AI 客户端 MCP 配置？',
+      '将自动检测并原子更新本机 TianCode、Cursor、Claude Code (~/.claude.json) 与 Codex (~/.codex/config.toml) 中的 tianshell 配置，其余配置与注释保持原样。',
       '立即同步',
     );
     if (!ok) return;
-    const result = await webApi.writeCursorMcp();
-    const synced = (result as { synced?: Array<{ client: string; action: string }> }).synced;
-    if (synced && synced.length > 0) {
-      const summary = synced.map((s) => `${s.client}: ${s.action === 'unchanged' ? '最新' : '已同步'}`).join('，');
-      showToast(`已完成 AI 客户端同步 (${summary})`);
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = '同步中…';
+    }
+    const { synced } = await webApi.syncAllMcp();
+    renderMcpSyncResults(synced);
+    if (!synced.length) {
+      showToast('未检测到已安装的 AI 客户端目录，可手动复制配置');
       return;
     }
-    const verb = result.action === 'created' ? '已创建' : result.action === 'updated' ? '已更新' : '已是最新';
-    showToast(`${verb} ${result.path}`);
+    const failed = synced.filter((s) => s.action === 'error');
+    const summary = synced.map((s) => `${s.client}: ${s.action === 'error' ? '失败' : s.action === 'unchanged' ? '最新' : '已同步'}`).join('，');
+    showToast(`同步完成 (${summary})`, failed.length ? 'error' : 'info');
   } catch (err) {
-    showToast(err instanceof Error ? err.message : '写入 MCP 配置失败', 'error');
+    showToast(err instanceof Error ? err.message : '同步 MCP 配置失败', 'error');
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = origLabel;
+    }
   }
 }
 
@@ -1814,6 +1924,9 @@ async function showMcpDialog(): Promise<void> {
   (document.getElementById('mcp-token') as HTMLInputElement).value = token;
   (document.getElementById('mcp-cursor') as HTMLTextAreaElement).value = configs.cursor;
   (document.getElementById('mcp-claude') as HTMLTextAreaElement).value = configs.claude;
+  const codexEl = document.getElementById('mcp-codex') as HTMLTextAreaElement | null;
+  if (codexEl) codexEl.value = configs.codex;
+  document.getElementById('mcp-sync-results')?.classList.add('hidden');
   const status = document.getElementById('mcp-status');
   if (status) status.textContent = info.url.replace(/^https?:\/\//, '');
   dlg.showModal();
@@ -1848,6 +1961,9 @@ async function boot(): Promise<void> {
   });
   document.getElementById('copy-claude')?.addEventListener('click', () => {
     void copyText((document.getElementById('mcp-claude') as HTMLTextAreaElement).value, '已复制 Claude Code 配置');
+  });
+  document.getElementById('copy-codex')?.addEventListener('click', () => {
+    void copyText((document.getElementById('mcp-codex') as HTMLTextAreaElement).value, '已复制 Codex TOML 配置');
   });
   try {
     const info = await webApi.mcpInfo();

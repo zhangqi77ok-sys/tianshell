@@ -81,10 +81,21 @@
             </div>
           </div>
           <!-- AI 协同实时感知指示胶囊 (AI Activity Pill) -->
-          <div id="ai-activity-pill" class="ai-activity-pill hidden" title="外部 AI 智能体 (TianCode / Cursor) 正在通过 MCP 执行操作">
+          <div id="ai-activity-pill" class="ai-activity-pill hidden" title="外部 AI 智能体 (TianCode / Cursor / Claude Code / Codex) 正在通过 MCP 执行操作">
             <span class="ai-pill-dot"></span>
             <span id="ai-activity-text" class="ai-activity-text">AI 操作中</span>
           </div>
+          <!-- 常驻 MCP 权限状态与急停切换胶囊 -->
+          <button
+            id="mcp-policy-btn"
+            class="mcp-policy-pill policy-full"
+            type="button"
+            title="当前 AI MCP 权限模式，点击在「完整 / 只读 / 已暂停(急停)」之间切换"
+            aria-label="切换 AI MCP 安全策略"
+          >
+            <span class="mcp-policy-dot" aria-hidden="true"></span>
+            <span id="mcp-policy-label">AI: 完整</span>
+          </button>
           <div class="split-controls term-only" id="split-controls">
             <button id="split-single" class="btn-split active" type="button" title="单屏展示">单屏</button>
             <button id="split-horizontal" class="btn-split" type="button" title="左右双终端同屏分屏">左右</button>
@@ -127,7 +138,7 @@
           </div>
           <div id="host-tree" class="host-tree"></div>
           <div class="mcp-strip">
-            <button id="open-mcp" type="button" title="把 Cursor、Claude Code 接到这个工作台">连接 MCP</button>
+            <button id="open-mcp" type="button" title="把 TianCode、Cursor、Claude Code、Codex 接到这个工作台">连接 MCP</button>
             <span id="mcp-status" class="mcp-status">正在读取本机 MCP 地址…</span>
           </div>
           <div class="side-footer">
@@ -312,7 +323,7 @@
           <textarea id="field-key" spellcheck="false" placeholder="粘贴 OpenSSH ed25519、PKCS#8 或 PEM 私钥。加密私钥请填写下面的口令"></textarea>
           <label>私钥口令 (可空)<input id="field-passphrase" type="password" autocomplete="off" /></label>
         </div>
-        <label>标签 (逗号分隔)<input id="field-tags" placeholder="prod, nginx" /></label>
+        <label>标签 (逗号分隔，支持 ai:readonly / ai:deny 隔离)<input id="field-tags" placeholder="prod, nginx, ai:readonly" /></label>
         <label>备注<input id="field-notes" /></label>
         <label class="check hidden" id="clear-fp-row"><input id="field-clear-fp" type="checkbox" />清除已记住主机指纹</label>
         <p id="form-error" class="form-error"></p>
@@ -386,8 +397,8 @@
 
     <dialog id="mcp-dialog" class="wide-dialog">
       <header class="dialog-head">
-        <h2>把 TianShell 接到 TianCode / Cursor / Claude Code</h2>
-        <p>工作台已经在本机提供 MCP 服务。保持这个进程开着，智能体即可直接连接并无缝协同。令牌只在这台电脑的界面里显示。</p>
+        <h2>把 TianShell 接到 TianCode / Cursor / Claude Code / Codex</h2>
+        <p>工作台已在本机提供 Streamable HTTP MCP 服务（44 个运维/传输/探索工具）。保持进程开启即可协同，令牌仅在本机显示。</p>
       </header>
       <label>Streamable HTTP<input id="mcp-url" class="mono" readonly /></label>
       <label>本机令牌
@@ -397,13 +408,16 @@
           <button type="button" id="mcp-token-copy">复制</button>
         </span>
       </label>
-      <p class="panel-note">编码工具应先看已打开的标签，再往这个终端里打字。文件读写另开一条 SSH，避免堵住正在输入的会话。命令历史记在本机数据目录里。一键同步时将自动更新 TianCode (~/.tiancode/mcp.json) 与 Cursor (~/.cursor/mcp.json) 中的配置。</p>
-      <label>Cursor（<span class="mono">~/.cursor/mcp.json</span> 或项目 <span class="mono">.cursor/mcp.json</span>）<textarea id="mcp-cursor" class="mono mcp-config" readonly></textarea></label>
-      <label>Claude Code（<span class="mono">.mcp.json</span>，必须带 type）<textarea id="mcp-claude" class="mono mcp-config" readonly></textarea></label>
+      <p class="panel-note">一键同步会自动检测并更新已安装的 TianCode (<span class="mono">~/.tiancode/mcp.json</span>)、Cursor (<span class="mono">~/.cursor/mcp.json</span>)、Claude Code (<span class="mono">~/.claude.json</span>) 与 Codex (<span class="mono">~/.codex/config.toml</span>)，其余配置保持原样。</p>
+      <div id="mcp-sync-results" class="mcp-sync-results hidden" aria-live="polite"></div>
+      <label>Cursor / TianCode（<span class="mono">~/.cursor/mcp.json</span>）<textarea id="mcp-cursor" class="mono mcp-config" readonly></textarea></label>
+      <label>Claude Code（<span class="mono">~/.claude.json</span> 或 <span class="mono">.mcp.json</span>）<textarea id="mcp-claude" class="mono mcp-config" readonly></textarea></label>
+      <label>Codex（<span class="mono">~/.codex/config.toml</span>）<textarea id="mcp-codex" class="mono mcp-config" readonly></textarea></label>
       <div class="dialog-actions">
-        <button type="button" id="write-cursor-mcp" class="primary">一键同步 AI 客户端 (TianCode / Cursor)</button>
-        <button type="button" id="copy-cursor">复制 Cursor 配置</button>
-        <button type="button" id="copy-claude">复制 Claude Code 配置</button>
+        <button type="button" id="write-cursor-mcp" class="primary">一键同步全部已安装 AI 客户端</button>
+        <button type="button" id="copy-cursor">复制 Cursor</button>
+        <button type="button" id="copy-claude">复制 Claude Code</button>
+        <button type="button" id="copy-codex">复制 Codex</button>
         <button type="button" id="close-mcp">关闭</button>
       </div>
     </dialog>
@@ -415,6 +429,17 @@
         <label>终端字号 (px)<input id="set-font" type="number" min="11" max="22" value="14" /></label>
         <label>监控采样间隔 (ms)<input id="set-interval" type="number" min="1000" max="10000" step="500" value="2500" /></label>
         <label class="check"><input id="set-hidden" type="checkbox" />SFTP 显示隐藏文件</label>
+        <fieldset class="settings-security">
+          <legend>AI MCP 安全护栏</legend>
+          <label>MCP 权限策略
+            <select id="set-mcp-policy">
+              <option value="full">完整托管 (full · 允许执行、编辑与传输)</option>
+              <option value="readonly">只读保护 (readonly · 仅允许查看/检索/下载/监控)</option>
+              <option value="paused">急停暂停 (paused · 暂停全部远端操作)</option>
+            </select>
+          </label>
+          <label class="check"><input id="set-mcp-block-dangerous" type="checkbox" checked />拦截高危毁灭命令（rm -rf /、mkfs、dd /dev/*、Fork 炸弹）</label>
+        </fieldset>
         <div class="dialog-actions"><button type="button" id="cancel-settings">取消</button><button type="submit" class="primary">应用</button></div>
       </form>
     </dialog>

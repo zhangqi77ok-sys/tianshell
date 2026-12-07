@@ -6211,6 +6211,10 @@ WARNING: This link could potentially be dangerous`)) {
       method: "POST",
       body: JSON.stringify({ confirm: true })
     }),
+    syncAllMcp: () => apiRequest("/api/mcp/sync", {
+      method: "POST",
+      body: JSON.stringify({})
+    }),
     sftpUploadFile: async (sid, targetPath, file) => apiRequest(
       `/api/sessions/${encodeURIComponent(sid)}/sftp/upload?path=${encodeURIComponent(targetPath)}&total=${file.size}`,
       { method: "POST", body: file }
@@ -6302,18 +6306,30 @@ WARNING: This link could potentially be dangerous`)) {
         });
         hdr.appendChild(toggle);
         if (bucket.id) {
+          const groupId = bucket.id;
+          const currentName = bucket.title;
+          const groupOps = document.createElement("span");
+          groupOps.className = "group-ops";
           const rename = document.createElement("button");
           rename.type = "button";
           rename.className = "group-rename";
           rename.textContent = "\u91CD\u547D\u540D";
           rename.setAttribute("aria-label", `\u91CD\u547D\u540D\u5206\u7EC4 ${bucket.title}`);
-          const groupId = bucket.id;
-          const currentName = bucket.title;
           rename.addEventListener("click", (event) => {
             event.stopPropagation();
             void this.renameGroup(groupId, currentName);
           });
-          hdr.appendChild(rename);
+          const delGroup = document.createElement("button");
+          delGroup.type = "button";
+          delGroup.className = "group-delete danger";
+          delGroup.textContent = "\u5220\u9664";
+          delGroup.setAttribute("aria-label", `\u5220\u9664\u5206\u7EC4 ${bucket.title}`);
+          delGroup.addEventListener("click", (event) => {
+            event.stopPropagation();
+            void this.deleteGroup(groupId, currentName, bucket.list.length);
+          });
+          groupOps.append(rename, delGroup);
+          hdr.appendChild(groupOps);
         }
         tree.appendChild(hdr);
         if (this.collapsed.has(key)) continue;
@@ -6342,6 +6358,14 @@ WARNING: This link could potentially be dangerous`)) {
       }
       const aliasText = document.createTextNode(`${h.jumpHostId ? "\u{1F500} " : ""}${h.alias}`);
       alias.appendChild(aliasText);
+      const aiBadge = resolveHostAiBadge(h.tags);
+      if (aiBadge) {
+        const badge = document.createElement("span");
+        badge.className = `host-ai-badge ${aiBadge.cls}`;
+        badge.textContent = aiBadge.label;
+        badge.title = aiBadge.title;
+        alias.appendChild(badge);
+      }
       const meta = document.createElement("div");
       meta.className = "host-meta mono";
       meta.textContent = `${h.username}@${h.host}:${h.port}`;
@@ -6502,6 +6526,18 @@ WARNING: This link could potentially be dangerous`)) {
         this.deps.toast(err instanceof Error ? err.message : "\u91CD\u547D\u540D\u5206\u7EC4\u5931\u8D25", "error");
       }
     }
+    async deleteGroup(groupId, name, hostCount) {
+      const detail = hostCount > 0 ? `\u5206\u7EC4\u4E0B\u4ECD\u6709 ${hostCount} \u53F0\u4E3B\u673A\uFF0C\u5220\u9664\u5206\u7EC4\u540E\u8FD9\u4E9B\u4E3B\u673A\u5C06\u81EA\u52A8\u79FB\u56DE\u300C\u672A\u5206\u7EC4\u4E3B\u673A\u300D\uFF0C\u51ED\u636E\u4E0D\u53D7\u5F71\u54CD\u3002` : "\u5220\u9664\u540E\u8BE5\u7A7A\u5206\u7EC4\u5C06\u4ECE\u5DE6\u4FA7\u5217\u8868\u79FB\u9664\u3002";
+      const ok = await this.deps.confirm(`\u5220\u9664\u5206\u7EC4\u300C${name}\u300D\uFF1F`, detail);
+      if (!ok) return;
+      try {
+        await webApi.deleteGroup(groupId);
+        await this.refresh();
+        this.deps.toast(`\u5DF2\u5220\u9664\u5206\u7EC4\u300C${name}\u300D`);
+      } catch (err) {
+        this.deps.toast(err instanceof Error ? err.message : "\u5220\u9664\u5206\u7EC4\u5931\u8D25", "error");
+      }
+    }
     bindEvents() {
       document.getElementById("filter")?.addEventListener("input", () => this.render());
       document.getElementById("add-host")?.addEventListener("click", () => this.openModal(null));
@@ -6552,6 +6588,16 @@ WARNING: This link could potentially be dangerous`)) {
       });
     }
   };
+  function resolveHostAiBadge(tags) {
+    if (!tags?.length) return null;
+    if (tags.some((t) => t.toLowerCase() === "ai:deny")) {
+      return { label: "AI \u7981\u7528", cls: "deny", title: "\u4E3B\u673A\u5E26\u6709 ai:deny \u6807\u7B7E\uFF0C\u5DF2\u7981\u6B62\u6240\u6709 AI MCP \u5DE5\u5177\u8BBF\u95EE" };
+    }
+    if (tags.some((t) => t.toLowerCase() === "ai:readonly")) {
+      return { label: "AI \u53EA\u8BFB", cls: "readonly", title: "\u4E3B\u673A\u5E26\u6709 ai:readonly \u6807\u7B7E\uFF0C\u4EC5\u5141\u8BB8 AI \u6267\u884C\u53EA\u8BFB\u67E5\u8BE2" };
+    }
+    return null;
+  }
 
   // src/renderer/session-logic.ts
   function seedBroadcastChecks(tabs2) {
@@ -8138,10 +8184,34 @@ WARNING: This link could potentially be dangerous`)) {
       for (const r of runtimes) {
         const row = document.createElement("div");
         row.className = "tunnel-row";
-        const info = document.createElement("div");
-        info.className = "mono";
+        const infoWrap = document.createElement("div");
+        infoWrap.className = "tunnel-info-wrap";
+        const mainLine = document.createElement("div");
+        mainLine.className = "tunnel-main-line mono";
         const dst = r.mode === "socks5" ? "SOCKS5 \u52A8\u6001\u4EE3\u7406" : `${r.remoteHost}:${r.remotePort}`;
-        info.textContent = `${r.active ? "\u{1F7E2}" : "\u26AA"} [${r.mode}] ${r.name} \xB7 ${r.localHost}:${r.localPort} \u2192 ${dst}`;
+        const label = document.createElement("span");
+        label.textContent = `${r.active ? "\u{1F7E2}" : "\u26AA"} [${r.mode}] ${r.name} \xB7 ${r.localHost}:${r.localPort} \u2192 ${dst}`;
+        mainLine.appendChild(label);
+        if (r.ephemeral) {
+          const badge = document.createElement("span");
+          badge.className = "tunnel-badge-ephemeral";
+          badge.textContent = "AI \u4E34\u65F6";
+          badge.title = "\u7531 MCP open_ephemeral_tunnel \u5EFA\u7ACB\uFF0C\u8FDB\u7A0B\u9000\u51FA\u65F6\u81EA\u52A8\u5173\u95ED\uFF0C\u4E0D\u5199\u5165\u6301\u4E45\u5316\u89C4\u5219";
+          mainLine.appendChild(badge);
+        }
+        if (r.active) {
+          const conns = document.createElement("span");
+          conns.className = "tunnel-conn-count";
+          conns.textContent = `${r.connections ?? 0} \u4E2A\u8FDE\u63A5`;
+          mainLine.appendChild(conns);
+        }
+        infoWrap.appendChild(mainLine);
+        if (r.error) {
+          const errLine = document.createElement("div");
+          errLine.className = "tunnel-error-line";
+          errLine.textContent = `\u5F02\u5E38\uFF1A${r.error}`;
+          infoWrap.appendChild(errLine);
+        }
         const ops = document.createElement("div");
         ops.style.display = "flex";
         ops.style.gap = "6px";
@@ -8157,24 +8227,27 @@ WARNING: This link could potentially be dangerous`)) {
             this.deps.toast(err instanceof Error ? err.message : "\u96A7\u9053\u64CD\u4F5C\u5931\u8D25", "error");
           }
         });
-        const del = document.createElement("button");
-        del.type = "button";
-        del.textContent = "\u5220\u9664";
-        del.addEventListener("click", async () => {
-          const ok = await this.deps.confirm(
-            `\u5220\u9664\u96A7\u9053\u300C${r.name}\u300D\uFF1F`,
-            r.active ? "\u8FD9\u6761\u8F6C\u53D1\u8FD8\u5728\u8FD0\u884C\uFF0C\u5220\u9664\u540E\u4F1A\u505C\u6389\u3002" : "\u8FD9\u6761\u8F6C\u53D1\u89C4\u5219\u4F1A\u4ECE\u672C\u673A\u79FB\u9664\u3002"
-          );
-          if (!ok) return;
-          try {
-            await webApi.deleteTunnel(r.id);
-            await this.renderTunnels();
-          } catch (err) {
-            this.deps.toast(err instanceof Error ? err.message : "\u5220\u9664\u96A7\u9053\u5931\u8D25", "error");
-          }
-        });
-        ops.append(toggle, del);
-        row.append(info, ops);
+        ops.append(toggle);
+        if (!r.ephemeral) {
+          const del = document.createElement("button");
+          del.type = "button";
+          del.textContent = "\u5220\u9664";
+          del.addEventListener("click", async () => {
+            const ok = await this.deps.confirm(
+              `\u5220\u9664\u96A7\u9053\u300C${r.name}\u300D\uFF1F`,
+              r.active ? "\u8FD9\u6761\u8F6C\u53D1\u8FD8\u5728\u8FD0\u884C\uFF0C\u5220\u9664\u540E\u4F1A\u505C\u6389\u3002" : "\u8FD9\u6761\u8F6C\u53D1\u89C4\u5219\u4F1A\u4ECE\u672C\u673A\u79FB\u9664\u3002"
+            );
+            if (!ok) return;
+            try {
+              await webApi.deleteTunnel(r.id);
+              await this.renderTunnels();
+            } catch (err) {
+              this.deps.toast(err instanceof Error ? err.message : "\u5220\u9664\u96A7\u9053\u5931\u8D25", "error");
+            }
+          });
+          ops.append(del);
+        }
+        row.append(infoWrap, ops);
         rowsEl.appendChild(row);
       }
     }
@@ -9669,6 +9742,7 @@ ${op.command}`;
       moreWrap?.classList.remove("open");
     });
     document.getElementById("cancel-settings")?.addEventListener("click", () => setDlg.close());
+    document.getElementById("mcp-policy-btn")?.addEventListener("click", () => void cycleMcpPolicy());
     document.getElementById("settings-form")?.addEventListener("submit", async (e) => {
       e.preventDefault();
       try {
@@ -9676,16 +9750,21 @@ ${op.command}`;
           theme: document.getElementById("set-theme").value,
           fontSize: Number(document.getElementById("set-font").value),
           monitorIntervalMs: Number(document.getElementById("set-interval").value),
-          showHiddenFiles: document.getElementById("set-hidden").checked
+          showHiddenFiles: document.getElementById("set-hidden").checked,
+          mcpPolicy: document.getElementById("set-mcp-policy").value,
+          mcpBlockDangerous: document.getElementById("set-mcp-block-dangerous").checked
         });
         fontSize = s.fontSize;
         document.documentElement.setAttribute("data-theme", s.theme);
         syncThemeToggle();
         applyTermTheme();
         sftpCtrl.setShowHidden(s.showHiddenFiles);
+        currentMcpPolicy = normalizeMcpPolicy(s.mcpPolicy);
+        renderMcpPolicyPill(currentMcpPolicy);
         for (const tab of tabs.values()) tab.term.options.fontSize = fontSize;
         fitVisibleTabs();
         setDlg.close();
+        showToast("\u5DE5\u4F5C\u53F0\u8BBE\u7F6E\u5DF2\u5E94\u7528");
       } catch (err) {
         showToast(err instanceof Error ? err.message : "\u8BBE\u7F6E\u6CA1\u6709\u4FDD\u5B58", "error");
       }
@@ -9767,6 +9846,54 @@ ${op.command}`;
   void document.fonts?.ready.then(() => {
     if (isTerminalViewActive()) fitVisibleTabs();
   });
+  var currentMcpPolicy = "full";
+  var mcpPolicyBusy = false;
+  function normalizeMcpPolicy(value) {
+    if (value === "readonly" || value === "paused") return value;
+    return "full";
+  }
+  function renderMcpPolicyPill(policy, loading = false) {
+    const btn = document.getElementById("mcp-policy-btn");
+    const label = document.getElementById("mcp-policy-label");
+    if (!btn || !label) return;
+    btn.classList.remove("policy-full", "policy-readonly", "policy-paused");
+    btn.classList.add(`policy-${policy}`);
+    btn.disabled = loading;
+    if (loading) {
+      label.textContent = "AI: \u5207\u6362\u4E2D\u2026";
+      return;
+    }
+    const meta = {
+      full: { text: "AI: \u5B8C\u6574", title: "AI MCP \u5B8C\u6574\u6258\u7BA1\u6A21\u5F0F\uFF08\u70B9\u51FB\u5207\u6362\u81F3\u53EA\u8BFB\u4FDD\u62A4\uFF09" },
+      readonly: { text: "AI: \u53EA\u8BFB", title: "AI MCP \u53EA\u8BFB\u4FDD\u62A4\u6A21\u5F0F\uFF08\u62E6\u622A\u6267\u884C\u4E0E\u5199\u5165\uFF1B\u70B9\u51FB\u5207\u6362\u81F3\u6025\u505C\u6682\u505C\uFF09" },
+      paused: { text: "AI: \u5DF2\u6682\u505C", title: "AI MCP \u5DF2\u6025\u505C\u6682\u505C\uFF08\u62E6\u622A\u5168\u90E8\u8FDC\u7AEF\u64CD\u4F5C\uFF1B\u70B9\u51FB\u6062\u590D\u5B8C\u6574\u6A21\u5F0F\uFF09" }
+    };
+    label.textContent = meta[policy].text;
+    btn.title = meta[policy].title;
+  }
+  async function cycleMcpPolicy() {
+    if (mcpPolicyBusy) return;
+    const next = currentMcpPolicy === "full" ? "readonly" : currentMcpPolicy === "readonly" ? "paused" : "full";
+    mcpPolicyBusy = true;
+    renderMcpPolicyPill(currentMcpPolicy, true);
+    try {
+      const saved = await webApi.updateSettings({ mcpPolicy: next });
+      currentMcpPolicy = normalizeMcpPolicy(saved.mcpPolicy);
+      const select = document.getElementById("set-mcp-policy");
+      if (select) select.value = currentMcpPolicy;
+      const notice = {
+        full: "MCP \u5DF2\u6062\u590D\u300C\u5B8C\u6574\u6258\u7BA1\u300D\u6A21\u5F0F",
+        readonly: "MCP \u5DF2\u5207\u6362\u300C\u53EA\u8BFB\u4FDD\u62A4\u300D\u6A21\u5F0F\uFF08\u4EC5\u653E\u884C\u67E5\u770B\u3001\u641C\u7D22\u4E0E\u4E0B\u8F7D\uFF09",
+        paused: "MCP \u5DF2\u300C\u6025\u505C\u6682\u505C\u300D\uFF0C\u6240\u6709\u8FDC\u7AEF\u64CD\u4F5C\u5747\u5DF2\u62E6\u622A"
+      };
+      showToast(notice[currentMcpPolicy]);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "\u5207\u6362 MCP \u7B56\u7565\u5931\u8D25", "error");
+    } finally {
+      mcpPolicyBusy = false;
+      renderMcpPolicyPill(currentMcpPolicy, false);
+    }
+  }
   async function applySettings() {
     const s = await webApi.getSettings();
     fontSize = s.fontSize;
@@ -9774,14 +9901,20 @@ ${op.command}`;
     syncThemeToggle();
     applyTermTheme();
     sftpCtrl.setShowHidden(s.showHiddenFiles);
+    currentMcpPolicy = normalizeMcpPolicy(s.mcpPolicy);
+    renderMcpPolicyPill(currentMcpPolicy);
     const theme = document.getElementById("set-theme");
     const font = document.getElementById("set-font");
     const interval = document.getElementById("set-interval");
     const hidden = document.getElementById("set-hidden");
+    const policySel = document.getElementById("set-mcp-policy");
+    const dangerChk = document.getElementById("set-mcp-block-dangerous");
     if (theme) theme.value = s.theme;
     if (font) font.value = String(s.fontSize);
     if (interval) interval.value = String(s.monitorIntervalMs);
     if (hidden) hidden.checked = s.showHiddenFiles;
+    if (policySel) policySel.value = currentMcpPolicy;
+    if (dangerChk) dangerChk.checked = s.mcpBlockDangerous !== false;
     for (const tab of tabs.values()) tab.term.options.fontSize = fontSize;
     for (const tab of tabs.values()) tab.lastResize = null;
     fitVisibleTabs();
@@ -9804,7 +9937,12 @@ ${op.command}`;
         }
       }
     };
-    return { cursor: JSON.stringify(cursor, null, 2), claude: JSON.stringify(claude, null, 2) };
+    const esc = (s) => s.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+    const codex = `[mcp_servers.tianshell]
+url = "${esc(url)}"
+http_headers = { Authorization = "Bearer ${esc(token)}" }
+`;
+    return { cursor: JSON.stringify(cursor, null, 2), claude: JSON.stringify(claude, null, 2), codex };
   }
   async function copyText(text, ok) {
     try {
@@ -9814,25 +9952,68 @@ ${op.command}`;
       showToast("\u590D\u5236\u5931\u8D25\uFF0C\u8BF7\u5728\u5BF9\u8BDD\u6846\u91CC\u624B\u52A8\u9009\u62E9", "error");
     }
   }
+  function renderMcpSyncResults(items) {
+    const box = document.getElementById("mcp-sync-results");
+    if (!box) return;
+    box.textContent = "";
+    box.classList.remove("hidden");
+    if (!items.length) {
+      const empty = document.createElement("div");
+      empty.className = "mcp-sync-path";
+      empty.textContent = "\u672A\u5728\u672C\u673A\u68C0\u6D4B\u5230 ~/.tiancode\u3001~/.cursor\u3001~/.claude \u6216 ~/.codex \u76EE\u5F55\uFF0C\u53EF\u624B\u52A8\u590D\u5236\u4E0B\u65B9\u914D\u7F6E\u3002";
+      box.appendChild(empty);
+      return;
+    }
+    const labels = {
+      created: "\u5DF2\u521B\u5EFA",
+      updated: "\u5DF2\u66F4\u65B0",
+      unchanged: "\u5DF2\u662F\u6700\u65B0",
+      error: "\u5931\u8D25"
+    };
+    for (const item of items) {
+      const row = document.createElement("div");
+      row.className = `mcp-sync-row ${item.action === "error" ? "err" : "ok"}`;
+      const left = document.createElement("span");
+      left.className = "mcp-sync-path mono";
+      left.textContent = `${item.client} \xB7 ${item.path}`;
+      left.title = item.path;
+      const badge = document.createElement("span");
+      badge.className = "mcp-sync-badge";
+      badge.textContent = item.action === "error" ? `\u5931\u8D25\uFF1A${item.error || "\u672A\u77E5\u9519\u8BEF"}` : labels[item.action] ?? item.action;
+      row.append(left, badge);
+      box.appendChild(row);
+    }
+  }
   async function writeCursorMcp() {
+    const btn = document.getElementById("write-cursor-mcp");
+    const origLabel = btn?.textContent ?? "\u4E00\u952E\u540C\u6B65\u5168\u90E8\u5DF2\u5B89\u88C5 AI \u5BA2\u6237\u7AEF";
     try {
       const ok = await confirmAction(
-        "\u4E00\u952E\u540C\u6B65 AI \u5BA2\u6237\u7AEF MCP \u914D\u7F6E\uFF1F",
-        "\u5C06\u81EA\u52A8\u68C0\u6D4B\u5E76\u540C\u6B65\u66F4\u65B0\u7528\u6237\u76EE\u5F55\u4E0B\u7684 TianCode (~/.tiancode/mcp.json) \u4E0E Cursor (~/.cursor/mcp.json) \u914D\u7F6E\u3002\u5176\u4ED6 MCP \u670D\u52A1\u4FDD\u6301\u539F\u6837\uFF0C\u5199\u5165\u540E\u4EC5\u5F53\u524D\u7528\u6237\u53EF\u8BFB\u3002",
+        "\u4E00\u952E\u540C\u6B65\u5168\u90E8\u5DF2\u5B89\u88C5\u7684 AI \u5BA2\u6237\u7AEF MCP \u914D\u7F6E\uFF1F",
+        "\u5C06\u81EA\u52A8\u68C0\u6D4B\u5E76\u539F\u5B50\u66F4\u65B0\u672C\u673A TianCode\u3001Cursor\u3001Claude Code (~/.claude.json) \u4E0E Codex (~/.codex/config.toml) \u4E2D\u7684 tianshell \u914D\u7F6E\uFF0C\u5176\u4F59\u914D\u7F6E\u4E0E\u6CE8\u91CA\u4FDD\u6301\u539F\u6837\u3002",
         "\u7ACB\u5373\u540C\u6B65"
       );
       if (!ok) return;
-      const result = await webApi.writeCursorMcp();
-      const synced = result.synced;
-      if (synced && synced.length > 0) {
-        const summary = synced.map((s) => `${s.client}: ${s.action === "unchanged" ? "\u6700\u65B0" : "\u5DF2\u540C\u6B65"}`).join("\uFF0C");
-        showToast(`\u5DF2\u5B8C\u6210 AI \u5BA2\u6237\u7AEF\u540C\u6B65 (${summary})`);
+      if (btn) {
+        btn.disabled = true;
+        btn.textContent = "\u540C\u6B65\u4E2D\u2026";
+      }
+      const { synced } = await webApi.syncAllMcp();
+      renderMcpSyncResults(synced);
+      if (!synced.length) {
+        showToast("\u672A\u68C0\u6D4B\u5230\u5DF2\u5B89\u88C5\u7684 AI \u5BA2\u6237\u7AEF\u76EE\u5F55\uFF0C\u53EF\u624B\u52A8\u590D\u5236\u914D\u7F6E");
         return;
       }
-      const verb = result.action === "created" ? "\u5DF2\u521B\u5EFA" : result.action === "updated" ? "\u5DF2\u66F4\u65B0" : "\u5DF2\u662F\u6700\u65B0";
-      showToast(`${verb} ${result.path}`);
+      const failed = synced.filter((s) => s.action === "error");
+      const summary = synced.map((s) => `${s.client}: ${s.action === "error" ? "\u5931\u8D25" : s.action === "unchanged" ? "\u6700\u65B0" : "\u5DF2\u540C\u6B65"}`).join("\uFF0C");
+      showToast(`\u540C\u6B65\u5B8C\u6210 (${summary})`, failed.length ? "error" : "info");
     } catch (err) {
-      showToast(err instanceof Error ? err.message : "\u5199\u5165 MCP \u914D\u7F6E\u5931\u8D25", "error");
+      showToast(err instanceof Error ? err.message : "\u540C\u6B65 MCP \u914D\u7F6E\u5931\u8D25", "error");
+    } finally {
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = origLabel;
+      }
     }
   }
   async function showMcpDialog() {
@@ -9844,6 +10025,9 @@ ${op.command}`;
     document.getElementById("mcp-token").value = token;
     document.getElementById("mcp-cursor").value = configs.cursor;
     document.getElementById("mcp-claude").value = configs.claude;
+    const codexEl = document.getElementById("mcp-codex");
+    if (codexEl) codexEl.value = configs.codex;
+    document.getElementById("mcp-sync-results")?.classList.add("hidden");
     const status = document.getElementById("mcp-status");
     if (status) status.textContent = info.url.replace(/^https?:\/\//, "");
     dlg.showModal();
@@ -9877,6 +10061,9 @@ ${op.command}`;
     });
     document.getElementById("copy-claude")?.addEventListener("click", () => {
       void copyText(document.getElementById("mcp-claude").value, "\u5DF2\u590D\u5236 Claude Code \u914D\u7F6E");
+    });
+    document.getElementById("copy-codex")?.addEventListener("click", () => {
+      void copyText(document.getElementById("mcp-codex").value, "\u5DF2\u590D\u5236 Codex TOML \u914D\u7F6E");
     });
     try {
       const info = await webApi.mcpInfo();

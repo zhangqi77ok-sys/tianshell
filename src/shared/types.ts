@@ -148,6 +148,7 @@ export interface TunnelRuntime extends TunnelRule {
   active: boolean;
   connections: number;
   error?: string;
+  ephemeral?: boolean;
 }
 
 export interface CommandSnippet {
@@ -158,11 +159,22 @@ export interface CommandSnippet {
   description?: string;
 }
 
+export type McpPolicy = 'full' | 'readonly' | 'paused';
+
+export interface McpClientSyncItem {
+  client: string;
+  path: string;
+  action: 'created' | 'updated' | 'unchanged' | 'error' | string;
+  error?: string;
+}
+
 export interface AppSettings {
   theme: 'dark' | 'light';
   fontSize: number;
   showHiddenFiles: boolean;
   monitorIntervalMs: number;
+  mcpPolicy?: McpPolicy;
+  mcpBlockDangerous?: boolean;
 }
 
 export type IpcResult<T> = { ok: true; data: T } | { ok: false; error: string };

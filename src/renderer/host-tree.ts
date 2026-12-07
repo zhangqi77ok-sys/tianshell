@@ -72,18 +72,33 @@ export class HostTreeController {
       });
       hdr.appendChild(toggle);
       if (bucket.id) {
+        const groupId = bucket.id;
+        const currentName = bucket.title;
+        const groupOps = document.createElement('span');
+        groupOps.className = 'group-ops';
+
         const rename = document.createElement('button');
         rename.type = 'button';
         rename.className = 'group-rename';
         rename.textContent = '重命名';
         rename.setAttribute('aria-label', `重命名分组 ${bucket.title}`);
-        const groupId = bucket.id;
-        const currentName = bucket.title;
         rename.addEventListener('click', (event) => {
           event.stopPropagation();
           void this.renameGroup(groupId, currentName);
         });
-        hdr.appendChild(rename);
+
+        const delGroup = document.createElement('button');
+        delGroup.type = 'button';
+        delGroup.className = 'group-delete danger';
+        delGroup.textContent = '删除';
+        delGroup.setAttribute('aria-label', `删除分组 ${bucket.title}`);
+        delGroup.addEventListener('click', (event) => {
+          event.stopPropagation();
+          void this.deleteGroup(groupId, currentName, bucket.list.length);
+        });
+
+        groupOps.append(rename, delGroup);
+        hdr.appendChild(groupOps);
       }
       tree.appendChild(hdr);
       if (this.collapsed.has(key)) continue;
@@ -113,6 +128,14 @@ export class HostTreeController {
     }
     const aliasText = document.createTextNode(`${h.jumpHostId ? '🔀 ' : ''}${h.alias}`);
     alias.appendChild(aliasText);
+    const aiBadge = resolveHostAiBadge(h.tags);
+    if (aiBadge) {
+      const badge = document.createElement('span');
+      badge.className = `host-ai-badge ${aiBadge.cls}`;
+      badge.textContent = aiBadge.label;
+      badge.title = aiBadge.title;
+      alias.appendChild(badge);
+    }
     const meta = document.createElement('div');
     meta.className = 'host-meta mono';
     meta.textContent = `${h.username}@${h.host}:${h.port}`;
@@ -278,6 +301,21 @@ export class HostTreeController {
     }
   }
 
+  private async deleteGroup(groupId: string, name: string, hostCount: number): Promise<void> {
+    const detail = hostCount > 0
+      ? `分组下仍有 ${hostCount} 台主机，删除分组后这些主机将自动移回「未分组主机」，凭据不受影响。`
+      : '删除后该空分组将从左侧列表移除。';
+    const ok = await this.deps.confirm(`删除分组「${name}」？`, detail);
+    if (!ok) return;
+    try {
+      await webApi.deleteGroup(groupId);
+      await this.refresh();
+      this.deps.toast(`已删除分组「${name}」`);
+    } catch (err) {
+      this.deps.toast(err instanceof Error ? err.message : '删除分组失败', 'error');
+    }
+  }
+
   private bindEvents(): void {
     document.getElementById('filter')?.addEventListener('input', () => this.render());
     document.getElementById('add-host')?.addEventListener('click', () => this.openModal(null));
@@ -327,4 +365,15 @@ export class HostTreeController {
       }
     });
   }
+}
+
+function resolveHostAiBadge(tags?: string[]): { label: string; cls: string; title: string } | null {
+  if (!tags?.length) return null;
+  if (tags.some((t) => t.toLowerCase() === 'ai:deny')) {
+    return { label: 'AI 禁用', cls: 'deny', title: '主机带有 ai:deny 标签，已禁止所有 AI MCP 工具访问' };
+  }
+  if (tags.some((t) => t.toLowerCase() === 'ai:readonly')) {
+    return { label: 'AI 只读', cls: 'readonly', title: '主机带有 ai:readonly 标签，仅允许 AI 执行只读查询' };
+  }
+  return null;
 }

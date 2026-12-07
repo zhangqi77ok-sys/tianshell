@@ -282,6 +282,8 @@ async fn dispatch_one(state: &AppState, value: Value, session_header: Option<Str
         }
     }
     if request.id.is_none() {
+        let mcp = state.mcp.clone();
+        let _ = tokio::task::spawn_blocking(move || mcp.handle_notification(&request)).await;
         return DispatchOutcome::Accepted(session_header);
     }
     let mcp = state.mcp.clone();

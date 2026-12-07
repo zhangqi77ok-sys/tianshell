@@ -168,11 +168,37 @@ fn parse_mem(lines: &[&str]) -> (u64, u64, u64, u64) {
     (total, total.saturating_sub(avail), swap_total, swap_total.saturating_sub(swap_free))
 }
 
+fn is_ignored_disk_mount(fs: &str, mount: &str) -> bool {
+    const IGNORED_FS: [&str; 9] = [
+        "tmpfs",
+        "devtmpfs",
+        "udev",
+        "overlay",
+        "squashfs",
+        "efivarfs",
+        "devfs",
+        "none",
+        "cgroup",
+    ];
+    if IGNORED_FS.iter().any(|prefix| fs.eq_ignore_ascii_case(prefix) || fs.starts_with(prefix)) {
+        return true;
+    }
+    if fs.starts_with("/dev/loop") {
+        return true;
+    }
+    mount == "/dev"
+        || mount.starts_with("/dev/")
+        || mount.starts_with("/snap/")
+        || mount.starts_with("/run/")
+        || mount.starts_with("/sys/")
+        || mount.starts_with("/proc/")
+}
+
 fn parse_df(lines: &[&str]) -> Vec<DiskStat> {
     let mut out = Vec::new();
     for line in lines.iter().skip(1) {
         let cols: Vec<&str> = line.split_whitespace().collect();
-        if cols.len() >= 6 && !cols[0].starts_with("tmpfs") {
+        if cols.len() >= 6 && !is_ignored_disk_mount(cols[0], cols[5]) {
             out.push(DiskStat {
                 filesystem: cols[0].to_string(),
                 mount: cols[5].to_string(),
@@ -183,6 +209,8 @@ fn parse_df(lines: &[&str]) -> Vec<DiskStat> {
             });
         }
     }
+    // 保证根分区 `/` 排在首位，其余按原挂载顺序保留，避免次要分区把根分区挤出面板。
+    out.sort_by_key(|d| if d.mount == "/" { 0u8 } else { 1u8 });
     out
 }
 
@@ -471,5 +499,23 @@ PID USER %CPU %MEM COMMAND
         assert!((second.disk_io.read_iops - 100.0).abs() < 0.1, "read iops {}", second.disk_io.read_iops);
         assert!((second.disk_io.write_iops - 100.0).abs() < 0.1, "write iops {}", second.disk_io.write_iops);
         assert!(started.elapsed() < Duration::from_millis(50), "probe fold slept: {:?}", started.elapsed());
+    }
+
+    #[test]
+    fn parse_df_filters_virtual_and_snap_mounts_and_prioritizes_root() {
+        let lines = vec![
+            "Filesystem     1024-blocks     Used Available Capacity Mounted on",
+            "tmpfs               102400      120    102280       1% /run",
+            "devtmpfs           4096000        0   4096000       0% /dev",
+            "/dev/loop0           65536    65536         0     100% /snap/core22/1380",
+            "squashfs             51200    51200         0     100% /snap/snapd/21759",
+            "overlay           50000000 10000000  40000000      20% /var/lib/docker/overlay2/abc/merged",
+            "/dev/sdb1         20000000  5000000  15000000      25% /data",
+            "/dev/sda1         50000000 20000000  30000000      40% /",
+        ];
+        let disks = parse_df(&lines);
+        assert_eq!(disks.len(), 2, "unexpected disks: {disks:?}");
+        assert_eq!(disks[0].mount, "/", "root mount must come first");
+        assert_eq!(disks[1].mount, "/data");
     }
 }

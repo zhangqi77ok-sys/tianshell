@@ -493,9 +493,29 @@ async fn delete_snippet(_auth: Authed, State(state): State<AppState>, IdPath(id)
     }
 }
 
+fn format_ephemeral_tunnel(eph: &crate::tunnel::EphemeralTunnelInfo) -> Value {
+    json!({
+        "id": eph.id,
+        "name": format!("AI 临时 · {}", eph.alias),
+        "hostId": eph.host_id,
+        "mode": "local",
+        "localHost": eph.local_host,
+        "localPort": eph.local_port,
+        "remoteHost": eph.remote_host,
+        "remotePort": eph.remote_port,
+        "active": eph.active,
+        "connections": eph.connections,
+        "ephemeral": true
+    })
+}
+
 async fn list_tunnels(_auth: Authed, State(state): State<AppState>) -> Response {
     let rules = lock(&state.tunnel_rules).list().to_vec();
-    json_ok(json!(state.tunnels.runtimes(&rules)))
+    let mut rows = state.tunnels.runtimes(&rules);
+    for eph in state.tunnels.list_ephemeral() {
+        rows.push(format_ephemeral_tunnel(&eph));
+    }
+    json_ok(json!(rows))
 }
 
 async fn save_tunnel(_auth: Authed, State(state): State<AppState>, Json(body): Json<Value>) -> Response {
@@ -551,7 +571,11 @@ async fn start_tunnel(_auth: Authed, State(state): State<AppState>, Json(body): 
 
 async fn stop_tunnel(_auth: Authed, State(state): State<AppState>, Json(body): Json<Value>) -> Response {
     if let Some(id) = body.get("id").and_then(|v| v.as_str()) {
-        state.tunnels.stop(id);
+        if id.starts_with("eph-") {
+            let _ = state.tunnels.stop_ephemeral(id);
+        } else {
+            state.tunnels.stop(id);
+        }
         notify_catalog(&state, "tunnels");
     }
     json_ok(json!(true))
@@ -1472,5 +1496,27 @@ mod tests {
         assert!(html.contains("<form"));
         assert!(html.contains("name=\"token\""));
         assert!(!html.contains("__TIANSHELL_TOKEN__"));
+    }
+
+    #[test]
+    fn format_ephemeral_tunnel_marks_ephemeral_and_local_mode() {
+        let info = crate::tunnel::EphemeralTunnelInfo {
+            id: "eph-123".into(),
+            host_id: "h1".into(),
+            alias: "prod-db".into(),
+            local_host: "127.0.0.1".into(),
+            local_port: 54321,
+            remote_host: "127.0.0.1".into(),
+            remote_port: 5432,
+            active: true,
+            connections: 2,
+            created_at: "2026-12-07T00:00:00Z".into(),
+        };
+        let row = format_ephemeral_tunnel(&info);
+        assert_eq!(row["id"], "eph-123");
+        assert_eq!(row["ephemeral"], true);
+        assert_eq!(row["mode"], "local");
+        assert_eq!(row["localPort"], 54321);
+        assert_eq!(row["connections"], 2);
     }
 }

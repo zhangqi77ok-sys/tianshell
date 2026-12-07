@@ -282,10 +282,35 @@ export class MonitorAndToolsController {
     for (const r of runtimes) {
       const row = document.createElement('div');
       row.className = 'tunnel-row';
-      const info = document.createElement('div');
-      info.className = 'mono';
+      const infoWrap = document.createElement('div');
+      infoWrap.className = 'tunnel-info-wrap';
+      const mainLine = document.createElement('div');
+      mainLine.className = 'tunnel-main-line mono';
       const dst = r.mode === 'socks5' ? 'SOCKS5 动态代理' : `${r.remoteHost}:${r.remotePort}`;
-      info.textContent = `${r.active ? '🟢' : '⚪'} [${r.mode}] ${r.name} · ${r.localHost}:${r.localPort} → ${dst}`;
+      const label = document.createElement('span');
+      label.textContent = `${r.active ? '🟢' : '⚪'} [${r.mode}] ${r.name} · ${r.localHost}:${r.localPort} → ${dst}`;
+      mainLine.appendChild(label);
+      if (r.ephemeral) {
+        const badge = document.createElement('span');
+        badge.className = 'tunnel-badge-ephemeral';
+        badge.textContent = 'AI 临时';
+        badge.title = '由 MCP open_ephemeral_tunnel 建立，进程退出时自动关闭，不写入持久化规则';
+        mainLine.appendChild(badge);
+      }
+      if (r.active) {
+        const conns = document.createElement('span');
+        conns.className = 'tunnel-conn-count';
+        conns.textContent = `${r.connections ?? 0} 个连接`;
+        mainLine.appendChild(conns);
+      }
+      infoWrap.appendChild(mainLine);
+      if (r.error) {
+        const errLine = document.createElement('div');
+        errLine.className = 'tunnel-error-line';
+        errLine.textContent = `异常：${r.error}`;
+        infoWrap.appendChild(errLine);
+      }
+
       const ops = document.createElement('div');
       ops.style.display = 'flex';
       ops.style.gap = '6px';
@@ -301,24 +326,28 @@ export class MonitorAndToolsController {
           this.deps.toast(err instanceof Error ? err.message : '隧道操作失败', 'error');
         }
       });
-      const del = document.createElement('button');
-      del.type = 'button';
-      del.textContent = '删除';
-      del.addEventListener('click', async () => {
-        const ok = await this.deps.confirm(
-          `删除隧道「${r.name}」？`,
-          r.active ? '这条转发还在运行，删除后会停掉。' : '这条转发规则会从本机移除。',
-        );
-        if (!ok) return;
-        try {
-          await webApi.deleteTunnel(r.id);
-          await this.renderTunnels();
-        } catch (err) {
-          this.deps.toast(err instanceof Error ? err.message : '删除隧道失败', 'error');
-        }
-      });
-      ops.append(toggle, del);
-      row.append(info, ops);
+      ops.append(toggle);
+      // 临时隧道不属于持久化规则，仅提供「停止」，避免用户误以为在删除持久化配置。
+      if (!r.ephemeral) {
+        const del = document.createElement('button');
+        del.type = 'button';
+        del.textContent = '删除';
+        del.addEventListener('click', async () => {
+          const ok = await this.deps.confirm(
+            `删除隧道「${r.name}」？`,
+            r.active ? '这条转发还在运行，删除后会停掉。' : '这条转发规则会从本机移除。',
+          );
+          if (!ok) return;
+          try {
+            await webApi.deleteTunnel(r.id);
+            await this.renderTunnels();
+          } catch (err) {
+            this.deps.toast(err instanceof Error ? err.message : '删除隧道失败', 'error');
+          }
+        });
+        ops.append(del);
+      }
+      row.append(infoWrap, ops);
       rowsEl.appendChild(row);
     }
   }
