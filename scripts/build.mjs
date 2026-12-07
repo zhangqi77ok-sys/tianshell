@@ -1,5 +1,5 @@
 import * as esbuild from 'esbuild';
-import { copyFileSync, mkdirSync } from 'node:fs';
+import { copyFileSync, mkdirSync, realpathSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -30,7 +30,16 @@ export async function build(options = { quiet: false }) {
   }
 }
 
-const invokedDirectly = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+const normalizeEntry = (p) => {
+  let resolved;
+  try {
+    resolved = realpathSync(p);
+  } catch {
+    resolved = path.resolve(p);
+  }
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+};
+const invokedDirectly = Boolean(process.argv[1]) && normalizeEntry(process.argv[1]) === normalizeEntry(fileURLToPath(import.meta.url));
 if (invokedDirectly) {
   await build();
 }

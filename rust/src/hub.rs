@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::Read;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -110,6 +110,50 @@ fn looks_like_secret_prompt(screen_tail: &str) -> bool {
     KEYWORDS.iter().any(|kw| lower.contains(kw))
 }
 
+/// 严格按插入顺序 FIFO 淘汰的有界映射，防止 HashMap 随机迭代误删最新或活跃的 job_id。
+pub struct BoundedMap<V> {
+    map: HashMap<String, V>,
+    order: VecDeque<String>,
+    cap: usize,
+}
+
+impl<V> BoundedMap<V> {
+    pub fn new(cap: usize) -> Self {
+        Self {
+            map: HashMap::new(),
+            order: VecDeque::new(),
+            cap: cap.max(1),
+        }
+    }
+
+    pub fn insert(&mut self, key: String, val: V) {
+        if let std::collections::hash_map::Entry::Occupied(mut entry) = self.map.entry(key.clone()) {
+            entry.insert(val);
+            return;
+        }
+        while self.map.len() >= self.cap {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            self.map.remove(&oldest);
+        }
+        self.order.push_back(key.clone());
+        self.map.insert(key, val);
+    }
+
+    pub fn get(&self, key: &str) -> Option<&V> {
+        self.map.get(key)
+    }
+
+    pub fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.map.is_empty()
+    }
+}
+
 pub fn insert_finished_bounded(map: &mut HashMap<String, JobView>, key: String, val: JobView) {
     if map.len() >= MAX_FINISHED_JOBS && !map.contains_key(&key) {
         if let Some(old_key) = map.keys().next().cloned() {
@@ -150,8 +194,8 @@ pub struct JobView {
 pub struct SessionHub {
     tabs: Mutex<HashMap<String, Tab>>,
     screens: Arc<Mutex<HashMap<String, Arc<Mutex<TabMind>>>>>,
-    job_index: Arc<Mutex<HashMap<String, String>>>,
-    finished: Arc<Mutex<HashMap<String, JobView>>>,
+    job_index: Arc<Mutex<BoundedMap<String>>>,
+    finished: Arc<Mutex<BoundedMap<JobView>>>,
     history: Arc<Mutex<Option<Arc<CommandHistory>>>>,
     events: broadcast::Sender<String>,
     interval: Arc<AtomicU64>,
@@ -162,7 +206,7 @@ impl SessionHub {
         let (events, _) = broadcast::channel::<String>(crate::shared_ssh::EVENT_BUS_CAPACITY);
         let screens = Arc::new(Mutex::new(HashMap::new()));
         let history = Arc::new(Mutex::new(None));
-        let finished = Arc::new(Mutex::new(HashMap::new()));
+        let finished = Arc::new(Mutex::new(BoundedMap::new(MAX_FINISHED_JOBS)));
         let pump_screens = screens.clone();
         let pump_history = history.clone();
         let pump_finished = finished.clone();
@@ -183,7 +227,7 @@ impl SessionHub {
         Arc::new(Self {
             tabs: Mutex::new(HashMap::new()),
             screens,
-            job_index: Arc::new(Mutex::new(HashMap::new())),
+            job_index: Arc::new(Mutex::new(BoundedMap::new(MAX_JOB_INDEX))),
             finished,
             history,
             events,
@@ -359,7 +403,7 @@ impl SessionHub {
                 }
             }
             if let Some(view) = snapshot(session_id, &mind) {
-                insert_finished_bounded(&mut lock(&self.finished), view.job_id.clone(), view);
+                lock(&self.finished).insert(view.job_id.clone(), view);
             }
         }
         tab.stop.store(true, Ordering::Relaxed);
@@ -550,7 +594,7 @@ impl SessionHub {
                 return Err("这个终端还有一条命令在跑。先 poll_command，或 interrupt_terminal。".into());
             }
             if let Some(view) = snapshot(session_id, &mind) {
-                insert_finished_bounded(&mut lock(&self.finished), view.job_id.clone(), view);
+                lock(&self.finished).insert(view.job_id.clone(), view);
             }
             let mark = mind.screen.mark();
             mind.job = Some(LiveJob {
@@ -565,8 +609,14 @@ impl SessionHub {
                 cwd: None,
             });
         }
-        insert_job_index_bounded(&mut lock(&self.job_index), job_id.clone(), session_id.to_string());
-        let payload = format!("{command}\r{}\r", shell.trailer(&nonce));
+        lock(&self.job_index).insert(job_id.clone(), session_id.to_string());
+        // 先发送清行前缀避免拼接未提交脏输入，并在 PowerShell 下清零 LASTEXITCODE 再下发命令。
+        let payload = format!(
+            "{}{}\r{}\r",
+            shell.clear_line_prefix(),
+            shell.prepare_command(command),
+            shell.trailer(&nonce)
+        );
         if let Err(err) = self.write_raw(session_id, &payload) {
             let mut mind = lock(&mind);
             if let Some(job) = mind.job.as_mut() {
@@ -609,7 +659,7 @@ impl SessionHub {
             let mut mind = lock(&mind);
             let finish = observe_job(&mut mind);
             if let Some(view) = snapshot(&session_id, &mind).filter(|view| view.job_id == job_id) {
-                insert_finished_bounded(&mut lock(&self.finished), view.job_id.clone(), view);
+                lock(&self.finished).insert(view.job_id.clone(), view);
             }
             finish
         };
@@ -642,7 +692,7 @@ impl SessionHub {
                     None
                 };
                 if let Some(view) = snapshot(&session_id, &mind).filter(|view| view.job_id == job_id) {
-                    insert_finished_bounded(&mut lock(&self.finished), view.job_id.clone(), view);
+                    lock(&self.finished).insert(view.job_id.clone(), view);
                 }
                 finish
             };
@@ -669,7 +719,7 @@ impl SessionHub {
                     None
                 };
                 if let Some(view) = snapshot(session_id, &mind) {
-                    insert_finished_bounded(&mut lock(&self.finished), view.job_id.clone(), view);
+                    lock(&self.finished).insert(view.job_id.clone(), view);
                 }
                 finish
             };
@@ -769,6 +819,15 @@ impl SessionHub {
         self.remote(session_id)?.side.call(op)?
     }
 
+    /// 供流式大文件传输/目录打包使用，不受短请求 30 秒超时限制。
+    pub fn with_ssh_unbounded<T: Send + 'static>(
+        &self,
+        session_id: &str,
+        op: impl FnOnce(&Session) -> Result<T, String> + Send + 'static,
+    ) -> Result<T, String> {
+        self.remote(session_id)?.side.call_unbounded(op)?
+    }
+
     pub fn sample_metrics(&self, session_id: &str) -> Result<crate::monitor::ServerMetrics, String> {
         let remote = self.remote(session_id)?;
         let side = remote.side.clone();
@@ -858,7 +917,7 @@ fn apply_terminal_output(
     raw: &str,
     screens: &Mutex<HashMap<String, Arc<Mutex<TabMind>>>>,
     history: &Mutex<Option<Arc<CommandHistory>>>,
-    finished: &Mutex<HashMap<String, JobView>>,
+    finished: &Mutex<BoundedMap<JobView>>,
     events: &broadcast::Sender<String>,
 ) {
     let Ok(msg) = serde_json::from_str::<Value>(raw) else { return };
@@ -877,7 +936,7 @@ fn apply_terminal_output(
         (finish, view)
     };
     if let Some(view) = view {
-        insert_finished_bounded(&mut lock(finished), view.job_id.clone(), view);
+        lock(finished).insert(view.job_id.clone(), view);
     }
     if let Some(finish) = finish {
         if let Some(history) = lock(history).clone() {
@@ -1053,5 +1112,19 @@ mod tests {
             history.search(None, None, 10).is_empty(),
             "password typed at secret prompt must not be saved in command history"
         );
+    }
+
+    #[test]
+    fn bounded_map_evicts_oldest_fifo_and_keeps_newest() {
+        let mut map = BoundedMap::new(3);
+        for i in 0..10 {
+            map.insert(format!("job_{i}"), i);
+        }
+        assert_eq!(map.len(), 3);
+        assert!(map.get("job_0").is_none());
+        assert!(map.get("job_6").is_none());
+        assert_eq!(map.get("job_7"), Some(&7));
+        assert_eq!(map.get("job_8"), Some(&8));
+        assert_eq!(map.get("job_9"), Some(&9));
     }
 }

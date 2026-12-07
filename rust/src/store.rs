@@ -516,6 +516,12 @@ impl SettingsStore {
         if let Some(hidden) = patch.get("showHiddenFiles").and_then(|v| v.as_bool()) {
             next.show_hidden_files = hidden;
         }
+        if let Some(policy) = patch.get("mcpPolicy").and_then(|v| v.as_str()) {
+            next.mcp_policy = policy.to_string();
+        }
+        if let Some(block_dangerous) = patch.get("mcpBlockDangerous").and_then(|v| v.as_bool()) {
+            next.mcp_block_dangerous = block_dangerous;
+        }
         self.update(next)
     }
 }
@@ -609,6 +615,9 @@ fn normalize_settings(mut settings: AppSettings) -> AppSettings {
     }
     if !(1000..=10_000).contains(&settings.monitor_interval_ms) {
         settings.monitor_interval_ms = 2500;
+    }
+    if !matches!(settings.mcp_policy.as_str(), "full" | "readonly" | "paused") {
+        settings.mcp_policy = "full".into();
     }
     settings
 }

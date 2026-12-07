@@ -2,6 +2,7 @@ use std::ffi::{c_char, c_int, CString};
 use std::io::{Read, Write};
 use std::path::Path;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use ssh2::Session;
 use thiserror::Error;
 
@@ -204,8 +205,104 @@ pub fn read_bytes_limited(sess: &Session, file_path: &str, max_bytes: usize) -> 
 
 fn looks_like_private_key(buf: &[u8]) -> bool {
     let head = &buf[..buf.len().min(4096)];
-    let text = String::from_utf8_lossy(head);
-    text.contains("PRIVATE KEY") || text.contains("-----BEGIN")
+    let text = String::from_utf8_lossy(head).to_ascii_uppercase();
+    text.contains("PRIVATE KEY")
+}
+
+const MAX_PATCH_BYTES: usize = 524_288;
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PatchResult {
+    pub path: String,
+    pub replacements: usize,
+    pub before_sha256: String,
+    pub after_sha256: String,
+    pub bytes: usize,
+}
+
+/// 计算字节切片的 64 位小写 SHA-256 十六进制摘要，用于局部补丁乐观锁。
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for b in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    hex
+}
+
+/// 纯函数局部文本补丁：校验乐观锁、唯一性或全部替换，不触及文件内其余行。
+pub fn apply_text_patch(
+    original: &str,
+    old_text: &str,
+    new_text: &str,
+    replace_all: bool,
+    expected_sha256: Option<&str>,
+) -> Result<(String, usize), SftpError> {
+    if old_text.is_empty() {
+        return Err(SftpError::Rejected("old_text 不能为空".into()));
+    }
+    if let Some(expected) = expected_sha256.map(str::trim).filter(|s| !s.is_empty()) {
+        let actual = sha256_hex(original.as_bytes());
+        if !actual.eq_ignore_ascii_case(expected) {
+            return Err(SftpError::Rejected(format!(
+                "远端文件已变更（期望 sha256={expected}，实际={actual}），请重新读取后再补丁"
+            )));
+        }
+    }
+    let count = original.matches(old_text).count();
+    if count == 0 {
+        return Err(SftpError::Rejected("未在目标文件中找到匹配的 old_text".into()));
+    }
+    if count > 1 && !replace_all {
+        return Err(SftpError::Rejected(format!(
+            "old_text 在文件中命中 {count} 处，请提供更长上下文以唯一匹配，或显式设置 replace_all=true"
+        )));
+    }
+    let updated = if replace_all {
+        original.replace(old_text, new_text)
+    } else {
+        original.replacen(old_text, new_text, 1)
+    };
+    Ok((updated, if replace_all { count } else { 1 }))
+}
+
+/// 通过 SFTP 对远端 UTF-8 文本文件执行局部补丁并原子写回，保留文件内其它配置与密钥不被误改。
+pub fn patch_text(
+    sess: &Session,
+    file_path: &str,
+    old_text: &str,
+    new_text: &str,
+    replace_all: bool,
+    expected_sha256: Option<&str>,
+) -> Result<PatchResult, SftpError> {
+    let remote = read_text_limited(sess, file_path, MAX_PATCH_BYTES)?;
+    if remote.truncated {
+        return Err(SftpError::Rejected(
+            "目标文件超过 512KB 局部补丁上限，已中止修改".into(),
+        ));
+    }
+    let before_sha256 = sha256_hex(remote.content.as_bytes());
+    let (updated, replacements) = apply_text_patch(
+        &remote.content,
+        old_text,
+        new_text,
+        replace_all,
+        expected_sha256,
+    )?;
+    if updated.len() > MAX_PATCH_BYTES {
+        return Err(SftpError::Rejected("补丁后内容超过 512KB 上限，已中止写入".into()));
+    }
+    write_text(sess, file_path, &updated)?;
+    let after_sha256 = sha256_hex(updated.as_bytes());
+    Ok(PatchResult {
+        path: file_path.to_string(),
+        replacements,
+        before_sha256,
+        after_sha256,
+        bytes: updated.len(),
+    })
 }
 
 pub fn trim_leading_continuation_bytes(buf: &[u8]) -> usize {
@@ -1548,5 +1645,39 @@ mod tests {
         // 整字符边界起始，不跳过任何字节
         assert_eq!(trim_leading_continuation_bytes(full), 0);
         assert_eq!(trim_leading_continuation_bytes(&full[3..]), 0);
+    }
+
+    #[test]
+    fn certificate_and_public_key_are_allowed_while_private_key_is_blocked() {
+        let cert = b"-----BEGIN CERTIFICATE-----\nMIIBIjAN\n-----END CERTIFICATE-----\n";
+        let preview = remote_text_preview(cert, 4096).expect("TLS certificate must be readable");
+        assert!(preview.content.contains("BEGIN CERTIFICATE"));
+
+        let pubkey = b"-----BEGIN PUBLIC KEY-----\nMFkwEwYH\n-----END PUBLIC KEY-----\n";
+        let preview = remote_text_preview(pubkey, 4096).expect("public key must be readable");
+        assert!(preview.content.contains("BEGIN PUBLIC KEY"));
+
+        let rsa_key = b"-----BEGIN RSA PRIVATE KEY-----\nMIIEowIB\n-----END RSA PRIVATE KEY-----\n";
+        assert!(remote_text_preview(rsa_key, 4096).is_err());
+    }
+
+    #[test]
+    fn apply_text_patch_enforces_optimistic_lock_and_uniqueness() {
+        let original = "DB_PASS=keep_real_secret\nPORT=8080\nMODE=dev\nMODE=dev\n";
+        let sha = sha256_hex(original.as_bytes());
+
+        // 乐观锁不匹配必须拒绝
+        assert!(apply_text_patch(original, "PORT=8080", "PORT=9090", false, Some("deadbeef")).is_err());
+        // 多命中且未开启 replace_all 必须拒绝
+        assert!(apply_text_patch(original, "MODE=dev", "MODE=prod", false, Some(&sha)).is_err());
+        // 唯一命中成功且保留其它行中的真实密钥
+        let (updated, count) = apply_text_patch(original, "PORT=8080", "PORT=9090", false, Some(&sha)).unwrap();
+        assert_eq!(count, 1);
+        assert!(updated.contains("DB_PASS=keep_real_secret"));
+        assert!(updated.contains("PORT=9090"));
+        // replace_all 生效
+        let (all_updated, all_count) = apply_text_patch(original, "MODE=dev", "MODE=prod", true, None).unwrap();
+        assert_eq!(all_count, 2);
+        assert!(!all_updated.contains("MODE=dev"));
     }
 }

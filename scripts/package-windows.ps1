@@ -4,8 +4,26 @@ $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
 Set-Location $root
 
+if ((Test-Path (Join-Path $root "node_modules")) -and (Get-Command npm -ErrorAction SilentlyContinue)) {
+    npm run build
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+}
+
 cargo build --release --locked --bin tianshell --bin tianshell-mcp
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+$loaderDll = Join-Path $root "target\release\WebView2Loader.dll"
+if (-not (Test-Path $loaderDll)) {
+    $dllMatch = Get-ChildItem -Path (Join-Path $root "target\release\build") -Filter "WebView2Loader.dll" -Recurse -ErrorAction SilentlyContinue |
+        Where-Object { $_.FullName -like "*webview2-com-sys*\x64\*" -or $_.FullName -like "*webview2-com-sys*\out\x64\*" } |
+        Select-Object -First 1
+    if ($dllMatch) {
+        $loaderDll = $dllMatch.FullName
+    }
+}
+if (-not (Test-Path $loaderDll)) {
+    throw "Packaging failed: WebView2Loader.dll not found under target\release."
+}
 
 $stage = Join-Path $root "dist\windows\TianShell"
 if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
@@ -13,6 +31,7 @@ New-Item -ItemType Directory -Force -Path $stage | Out-Null
 
 Copy-Item (Join-Path $root "target\release\tianshell.exe") $stage
 Copy-Item (Join-Path $root "target\release\tianshell-mcp.exe") $stage
+Copy-Item $loaderDll (Join-Path $stage "WebView2Loader.dll")
 Copy-Item (Join-Path $root "scripts\windows\install.ps1") $stage
 Copy-Item (Join-Path $root "scripts\windows\README.txt") $stage
 

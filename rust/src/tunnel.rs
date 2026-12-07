@@ -122,8 +122,24 @@ impl TunnelManager {
     }
 
     pub fn runtimes(&self, rules: &[TunnelRule]) -> Vec<Value> {
-        let active = lock(&self.active);
-        let errors = lock(&self.errors);
+        let mut active = lock(&self.active);
+        let mut errors = lock(&self.errors);
+        // 清理已异常退出的僵尸隧道线程，避免界面永久显示「假在线」。
+        let finished_ids: Vec<(String, bool)> = active
+            .iter()
+            .filter(|(_, item)| item.join.as_ref().is_some_and(JoinHandle::is_finished))
+            .map(|(id, item)| (id.clone(), item.stop.load(Ordering::Relaxed)))
+            .collect();
+        for (id, was_stopped) in finished_ids {
+            if let Some(mut stale) = active.remove(&id) {
+                if let Some(handle) = stale.join.take() {
+                    let _ = handle.join();
+                }
+            }
+            if !was_stopped {
+                errors.entry(id).or_insert_with(|| "隧道连接已断开".into());
+            }
+        }
         rules
             .iter()
             .map(|rule| {
@@ -173,9 +189,12 @@ fn local_loop(
     };
     let _ = ready.send(Ok(port));
     let mut pairs: Vec<(TcpStream, Channel)> = Vec::new();
+    let mut last_ka = std::time::Instant::now();
     while !stop.load(Ordering::Relaxed) {
+        let mut active = false;
         match listener.accept() {
             Ok((mut stream, _)) => {
+                active = true;
                 let _ = stream.set_nodelay(true);
                 let opened = if socks {
                     socks_accept(&session, &mut stream)
@@ -200,8 +219,16 @@ fn local_loop(
             Err(err) if retry_io(&err) => {}
             Err(_) => break,
         }
-        sweep(&session, &mut pairs, &conns);
-        thread::sleep(Duration::from_millis(8));
+        if sweep(&session, &mut pairs, &conns) {
+            active = true;
+        }
+        if last_ka.elapsed() >= Duration::from_secs(20) {
+            let _ = session.keepalive_send();
+            last_ka = std::time::Instant::now();
+        }
+        if !active {
+            thread::sleep(Duration::from_millis(5));
+        }
     }
 }
 
@@ -227,9 +254,12 @@ fn remote_loop(
     let _ = ready.send(Ok(port));
     session.set_blocking(false);
     let mut pairs: Vec<(TcpStream, Channel)> = Vec::new();
+    let mut last_ka = std::time::Instant::now();
     while !stop.load(Ordering::Relaxed) {
+        let mut active = false;
         match listener.accept() {
             Ok(mut channel) => {
+                active = true;
                 if let Some(addr) = (dst_host.as_str(), dst_port).to_socket_addrs().ok().and_then(|mut it| it.next()) {
                     if let Ok(stream) = TcpStream::connect_timeout(&addr, Duration::from_secs(8)) {
                         let _ = stream.set_nonblocking(true);
@@ -245,8 +275,16 @@ fn remote_loop(
             Err(err) if ssh_retry(&err) => {}
             Err(_) => break,
         }
-        sweep(&session, &mut pairs, &conns);
-        thread::sleep(Duration::from_millis(8));
+        if sweep(&session, &mut pairs, &conns) {
+            active = true;
+        }
+        if last_ka.elapsed() >= Duration::from_secs(20) {
+            let _ = session.keepalive_send();
+            last_ka = std::time::Instant::now();
+        }
+        if !active {
+            thread::sleep(Duration::from_millis(5));
+        }
     }
 }
 
@@ -320,45 +358,52 @@ fn read_socks_target(stream: &mut TcpStream, atyp: u8) -> Option<(String, u16)> 
     }
 }
 
-fn sweep(session: &Session, pairs: &mut Vec<(TcpStream, Channel)>, conns: &AtomicUsize) {
+fn sweep(session: &Session, pairs: &mut Vec<(TcpStream, Channel)>, conns: &AtomicUsize) -> bool {
     let mut index = 0;
+    let mut did_work = false;
     while index < pairs.len() {
         let pair = &mut pairs[index];
-        if pump(session, &mut pair.0, &mut pair.1) {
+        let (alive, moved) = pump(session, &mut pair.0, &mut pair.1);
+        did_work |= moved;
+        if alive {
             index += 1;
         } else {
             conns.fetch_sub(1, Ordering::Relaxed);
             pairs.remove(index);
         }
     }
+    did_work
 }
 
-fn pump(session: &Session, stream: &mut TcpStream, channel: &mut Channel) -> bool {
-    let mut buf = [0u8; 8192];
+fn pump(session: &Session, stream: &mut TcpStream, channel: &mut Channel) -> (bool, bool) {
+    let mut buf = [0u8; 16_384];
+    let mut did_work = false;
     match stream.read(&mut buf) {
-        Ok(0) => return false,
+        Ok(0) => return (false, did_work),
         Ok(n) => {
+            did_work = true;
             session.set_blocking(true);
             let ok = channel.write_all(&buf[..n]).is_ok();
             session.set_blocking(false);
             if !ok {
-                return false;
+                return (false, did_work);
             }
         }
         Err(err) if retry_io(&err) => {}
-        Err(_) => return false,
+        Err(_) => return (false, did_work),
     }
     match channel.read(&mut buf) {
-        Ok(0) => return false,
+        Ok(0) => return (false, did_work),
         Ok(n) => {
+            did_work = true;
             if !write_nonblocking_all(stream, &buf[..n], Duration::from_secs(5)) {
-                return false;
+                return (false, did_work);
             }
         }
         Err(err) if retry_io(&err) => {}
-        Err(_) => return false,
+        Err(_) => return (false, did_work),
     }
-    true
+    (true, did_work)
 }
 
 /// 在非阻塞 socket 上完整写入数据，遇到 WouldBlock/Interrupted 或部分写时持续推进直到完成或超时。
@@ -431,5 +476,36 @@ mod tests {
         let payload = b"hello-tunnel-payload";
         assert!(write_nonblocking_all(&mut writer, payload, Duration::from_secs(1)));
         assert_eq!(writer.written, payload);
+    }
+
+    #[test]
+    fn runtimes_reaps_finished_tunnel_threads_instead_of_reporting_stale_active() {
+        let manager = TunnelManager::new();
+        let handle = thread::spawn(|| {});
+        while !handle.is_finished() {
+            thread::sleep(Duration::from_millis(1));
+        }
+        lock(&manager.active).insert(
+            "t1".into(),
+            ActiveTunnel {
+                port: 18080,
+                conns: Arc::new(AtomicUsize::new(0)),
+                stop: Arc::new(AtomicBool::new(false)),
+                join: Some(handle),
+            },
+        );
+        let rule = TunnelRule {
+            id: "t1".into(),
+            name: "demo".into(),
+            host_id: "h1".into(),
+            mode: "local".into(),
+            local_host: "127.0.0.1".into(),
+            local_port: 18080,
+            remote_host: Some("127.0.0.1".into()),
+            remote_port: Some(80),
+        };
+        let list = manager.runtimes(&[rule]);
+        assert_eq!(list[0]["active"], json!(false), "finished tunnel must not report active=true");
+        assert!(lock(&manager.active).is_empty(), "finished tunnel handle must be reaped");
     }
 }

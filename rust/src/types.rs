@@ -128,6 +128,14 @@ pub struct TunnelRule {
     pub remote_port: Option<u16>,
 }
 
+fn default_mcp_policy() -> String {
+    "full".to_string()
+}
+
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppSettings {
     #[serde(rename = "monitorIntervalMs")]
@@ -137,6 +145,10 @@ pub struct AppSettings {
     pub font_size: u8,
     #[serde(default, rename = "showHiddenFiles")]
     pub show_hidden_files: bool,
+    #[serde(default = "default_mcp_policy", rename = "mcpPolicy")]
+    pub mcp_policy: String,
+    #[serde(default = "default_true", rename = "mcpBlockDangerous")]
+    pub mcp_block_dangerous: bool,
 }
 
 impl Default for AppSettings {
@@ -146,6 +158,8 @@ impl Default for AppSettings {
             theme: "dark".to_string(),
             font_size: 14,
             show_hidden_files: false,
+            mcp_policy: default_mcp_policy(),
+            mcp_block_dangerous: true,
         }
     }
 }

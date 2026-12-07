@@ -60,6 +60,7 @@ function getFileMeta(name: string, kind: 'dir' | 'file' | 'symlink'): { icon: st
 export class SftpController {
   private currentDir = '/';
   private boundSession: string | null = null;
+  private readonly sessionDirMap = new Map<string, string>();
   private showHidden = false;
   private lastSig = '';
   private loadTicket = 0;
@@ -175,11 +176,12 @@ export class SftpController {
       return;
     }
     if (switched) {
-      this.currentDir = '/';
+      const remembered = this.sessionDirMap.get(sid) || '/';
+      this.currentDir = remembered;
       this.listedNames = [];
       this.haveListing = false;
-      this.showListingMessage(`正在读取 ${hostState.badgeText} 的目录 / …`, true);
-      this.deps.onDirChange?.('/');
+      this.showListingMessage(`正在读取 ${hostState.badgeText} 的目录 ${remembered} …`, true);
+      this.deps.onDirChange?.(remembered);
     }
     void this.load(this.currentDir);
   }
@@ -264,6 +266,7 @@ export class SftpController {
 
     if (cached && (now - cached.timestamp < SftpController.CACHE_TTL_MS)) {
       this.currentDir = requested;
+      this.sessionDirMap.set(sid, this.currentDir);
       this.pathInput.value = this.currentDir;
       this.renderBreadcrumbs(this.currentDir);
       this.haveListing = true;
@@ -291,6 +294,7 @@ export class SftpController {
       }
       this.dirCache.set(cacheKey, { list, timestamp: Date.now() });
       this.currentDir = requested;
+      this.sessionDirMap.set(sid, this.currentDir);
       this.pathInput.value = this.currentDir;
       this.renderBreadcrumbs(this.currentDir);
       this.haveListing = true;
@@ -790,8 +794,22 @@ export class SftpController {
     for (const t of list) {
       const pill = document.createElement('span');
       pill.className = 'tx-pill mono';
-      const pct = t.total > 0 ? Math.min(100, Math.round((t.transferred / t.total) * 100)) : 100;
-      pill.textContent = `${t.direction === 'upload' ? '↑' : '↓'} ${t.filename} · ${t.status === 'done' ? '完成' : t.status === 'running' ? `${pct}%` : t.status}`;
+      let statusText: string;
+      if (t.status === 'done') {
+        statusText = '完成';
+      } else if (t.status === 'cancelled') {
+        statusText = '已取消';
+      } else if (t.status === 'error') {
+        statusText = t.error ? `失败: ${t.error.slice(0, 32)}` : '失败';
+        if (t.error) pill.title = t.error;
+      } else if (t.total > 0) {
+        const pct = Math.min(100, Math.round((t.transferred / t.total) * 100));
+        statusText = `${pct}%`;
+      } else {
+        // 未知总大小（如流式 .tar.gz 打包）显示已传输体积，不再误报 100%
+        statusText = formatBytes(t.transferred || 0);
+      }
+      pill.textContent = `${t.direction === 'upload' ? '↑' : '↓'} ${t.filename} · ${statusText}`;
       if (t.status === 'running') {
         const cancel = document.createElement('button');
         cancel.type = 'button';

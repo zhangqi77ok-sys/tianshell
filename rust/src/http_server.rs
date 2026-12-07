@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use axum::body::Body;
-use axum::extract::{DefaultBodyLimit, FromRequestParts, Path as IdPath, Query, State};
+use axum::extract::{DefaultBodyLimit, FromRequestParts, Path as IdPath, Query, RawQuery, State};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderValue, Request, StatusCode};
 use axum::middleware::{from_fn, Next};
@@ -18,7 +18,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio_stream::wrappers::ReceiverStream;
 use uuid::Uuid;
-use crate::auth::{authorize, host_is_local, origin_ok};
+use crate::auth::{authorize, host_is_local, origin_ok, token_matches};
 use crate::bindings::BindingStore;
 use crate::download_grant::{archive_failure, archive_request, DownloadGrants, DownloadKind};
 use crate::mcp_config::{cursor_user_mcp_path, sync_detected_mcp_clients, write_cursor_mcp_file};
@@ -313,7 +313,25 @@ async fn health() -> Response {
     Json(json!({"ok": true, "service": "tianshell", "mcp": true})).into_response()
 }
 
-async fn index(_authed: Authed, State(state): State<AppState>) -> Response {
+async fn index(State(state): State<AppState>, headers: HeaderMap, RawQuery(query): RawQuery) -> Response {
+    if !host_is_local(&headers) {
+        return json_err(StatusCode::FORBIDDEN, "仅允许本机访问");
+    }
+    if !origin_ok(&headers) {
+        return json_err(StatusCode::FORBIDDEN, "拒绝跨站来源");
+    }
+    if !token_matches(&headers, query.as_deref(), &state.token) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            [
+                ("content-type", "text/html; charset=utf-8"),
+                ("cache-control", "no-store"),
+                ("content-security-policy", "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'"),
+            ],
+            render_unlock_page(),
+        )
+            .into_response();
+    }
     (
         [("content-type", "text/html; charset=utf-8"), ("cache-control", "no-store")],
         render_index(&state.token),
@@ -678,7 +696,7 @@ async fn stream_file_download(state: AppState, id: String, remote: String) -> Re
     let tid = Uuid::new_v4().to_string();
     let cancel = Arc::new(AtomicBool::new(false));
     lock(&state.transfers).insert(tid.clone(), cancel.clone());
-    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<Result<Option<u64>, String>>();
     let ready_slot = Arc::new(std::sync::Mutex::new(Some(ready_tx)));
     let (chunk_tx, chunk_rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(8);
     let hub = state.hub.clone();
@@ -695,21 +713,24 @@ async fn stream_file_download(state: AppState, id: String, remote: String) -> Re
         let remote_job = remote_path.clone();
         let fname_job = fname.clone();
         let tid_job = tid_progress.clone();
-        let outcome = with_ssh(&state_for_task, &session_id, move |session| {
+        let chunk_tx_err = chunk_tx.clone();
+        let outcome = with_ssh_unbounded(&state_for_task, &session_id, move |session| {
             let sftp = session.sftp().map_err(|err| err.to_string())?;
             let stat = sftp.stat(Path::new(&remote_job)).map_err(|err| err.to_string())?;
             if let Some(message) = crate::download_grant::file_download_rejected(DownloadKind::File, crate::sftp::read_node(stat.perm)) {
                 return Err(message.to_string());
             }
+            let total_size = stat.size.unwrap_or(0);
             let mut file = sftp.open(Path::new(&remote_job)).map_err(|err| err.to_string())?;
             if let Some(sender) = lock(&slot_job).take() {
-                let _ = sender.send(Ok(()));
+                let _ = sender.send(Ok(stat.size));
             }
             let mut buf = [0u8; 32_768];
             let mut sent = 0u64;
             loop {
                 if cancel.load(Ordering::Relaxed) {
-                    hub_job.broadcast(json!({"type": "transfer:progress", "task": transfer_task(&tid_job, &session_job, "download", &fname_job, &remote_job, sent, sent, "cancelled", None)}));
+                    abort_download_stream(&chunk_tx, "用户已取消下载");
+                    hub_job.broadcast(json!({"type": "transfer:progress", "task": transfer_task(&tid_job, &session_job, "download", &fname_job, &remote_job, sent, total_size.max(sent), "cancelled", None)}));
                     return Ok(());
                 }
                 let n = file.read(&mut buf).map_err(|err| err.to_string())?;
@@ -720,26 +741,33 @@ async fn stream_file_download(state: AppState, id: String, remote: String) -> Re
                 if chunk_tx.blocking_send(Ok(Bytes::copy_from_slice(&buf[..n]))).is_err() {
                     return Ok(());
                 }
-                hub_job.broadcast(json!({"type": "transfer:progress", "task": transfer_task(&tid_job, &session_job, "download", &fname_job, &remote_job, sent, 0, "running", None)}));
+                hub_job.broadcast(json!({"type": "transfer:progress", "task": transfer_task(&tid_job, &session_job, "download", &fname_job, &remote_job, sent, total_size, "running", None)}));
             }
-            hub_job.broadcast(json!({"type": "transfer:progress", "task": transfer_task(&tid_job, &session_job, "download", &fname_job, &remote_job, sent, sent.max(1), "done", None)}));
+            hub_job.broadcast(json!({"type": "transfer:progress", "task": transfer_task(&tid_job, &session_job, "download", &fname_job, &remote_job, sent, total_size.max(sent).max(1), "done", None)}));
             Ok(())
         });
         if let Err(err) = outcome {
             if let Some(sender) = lock(&slot).take() {
                 let _ = sender.send(Err(err.clone()));
+            } else {
+                // HTTP 200 流已开始，注入流错误防止浏览器把截断文件当已完成落盘
+                abort_download_stream(&chunk_tx_err, &err);
             }
             hub.broadcast(json!({"type": "transfer:progress", "task": transfer_task(&tid_progress, &session_id, "download", &fname, &remote_path, 0, 0, "error", Some(err))}));
         }
         lock(&state_for_task.transfers).remove(&tid_progress);
     });
     match ready_rx.await {
-        Ok(Ok(())) => {
+        Ok(Ok(size)) => {
             let body = Body::from_stream(ReceiverStream::new(chunk_rx));
-            Response::builder()
+            let mut builder = Response::builder()
                 .status(StatusCode::OK)
                 .header("content-type", "application/octet-stream")
-                .header("content-disposition", format!("attachment; filename*=UTF-8''{}", encode_filename(&filename)))
+                .header("content-disposition", format!("attachment; filename*=UTF-8''{}", encode_filename(&filename)));
+            if let Some(len) = size {
+                builder = builder.header("content-length", len.to_string());
+            }
+            builder
                 .body(body)
                 .unwrap_or_else(|_| json_err(StatusCode::INTERNAL_SERVER_ERROR, "无法开始下载"))
         }
@@ -788,7 +816,8 @@ async fn stream_archive_download(state: AppState, id: String, remote: String) ->
         let remote_job = remote_path.clone();
         let fname_job = fname.clone();
         let tid_job = tid_progress.clone();
-        let outcome = with_ssh(&state_for_task, &session_id, move |session| {
+        let chunk_tx_err = chunk_tx.clone();
+        let outcome = with_ssh_unbounded(&state_for_task, &session_id, move |session| {
             // 用户看到的路径可能是指向目录的符号链接。按原路径打包只会收进链接本身。
             let source = crate::sftp::archive_tree(session, &remote_job).map_err(|err| err.to_string())?;
             let command = archive_request(&source).map_err(|message| message.to_string())?.command;
@@ -804,6 +833,9 @@ async fn stream_archive_download(state: AppState, id: String, remote: String) ->
             loop {
                 if cancel.load(Ordering::Relaxed) {
                     session.set_blocking(true);
+                    if started {
+                        abort_download_stream(&chunk_tx, "用户已取消打包下载");
+                    }
                     hub_job.broadcast(json!({
                         "type": "transfer:progress",
                         "task": transfer_task(&tid_job, &session_job, "download", &fname_job, &remote_job, sent, sent, "cancelled", None)
@@ -869,6 +901,7 @@ async fn stream_archive_download(state: AppState, id: String, remote: String) ->
                 if !started {
                     return Err(message);
                 }
+                abort_download_stream(&chunk_tx, &message);
                 hub_job.broadcast(json!({
                     "type": "transfer:progress",
                     "task": transfer_task(&tid_job, &session_job, "download", &fname_job, &remote_job, sent, sent, "error", Some(message))
@@ -889,6 +922,8 @@ async fn stream_archive_download(state: AppState, id: String, remote: String) ->
         if let Err(err) = outcome {
             if let Some(sender) = lock(&slot).take() {
                 let _ = sender.send(Err(err.clone()));
+            } else {
+                abort_download_stream(&chunk_tx_err, &err);
             }
             hub.broadcast(json!({
                 "type": "transfer:progress",
@@ -949,7 +984,7 @@ async fn sftp_upload(
         let remote_job = remote_path.clone();
         let fname_job = fname.clone();
         let tid_job = tid_progress.clone();
-        let outcome = with_ssh(&state_for_task, &session_id, move |session| {
+        let outcome = with_ssh_unbounded(&state_for_task, &session_id, move |session| {
             write_bytes(session, &remote_job, &bytes, |sent, total| {
                 if cancel.load(Ordering::Relaxed) {
                     return false;
@@ -1002,6 +1037,24 @@ fn with_ssh<T: Send + 'static>(
     op: impl FnOnce(&ssh2::Session) -> Result<T, String> + Send + 'static,
 ) -> Result<T, String> {
     state.hub.with_ssh(session_id, op)
+}
+
+fn with_ssh_unbounded<T: Send + 'static>(
+    state: &AppState,
+    session_id: &str,
+    op: impl FnOnce(&ssh2::Session) -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    state.hub.with_ssh_unbounded(session_id, op)
+}
+
+/// 向正在输出的 HTTP 下载流注入 IO 中断错误，防止浏览器把取消或断流后的残缺字节当作完整文件保存。
+fn abort_download_stream(chunk_tx: &tokio::sync::mpsc::Sender<Result<Bytes, std::io::Error>>, reason: &str) {
+    let err = std::io::Error::new(ErrorKind::Interrupted, reason.to_string());
+    if tokio::runtime::Handle::try_current().is_ok() {
+        let _ = chunk_tx.try_send(Err(err));
+    } else {
+        let _ = chunk_tx.blocking_send(Err(err));
+    }
 }
 
 async fn block<T: Send + 'static>(op: impl FnOnce() -> Result<T, String> + Send + 'static) -> Result<T, String> {
@@ -1230,24 +1283,51 @@ fn render_index(token: &str) -> String {
     }
 }
 
+/// 未携带有效本地令牌访问首页时返回的极简本地解锁页（绝不含任何敏感令牌信息）。
+fn render_unlock_page() -> &'static str {
+    r#"<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>TianShell · 本地访问验证</title>
+<style>
+  body{margin:0;min-height:100vh;display:grid;place-items:center;background:#0f1117;color:#e5e7eb;font-family:system-ui,-apple-system,"Segoe UI",sans-serif}
+  .card{width:min(420px,90vw);padding:28px;border-radius:14px;background:#171a23;border:1px solid rgba(255,255,255,.08);box-shadow:0 20px 50px rgba(0,0,0,.45)}
+  h1{margin:0 0 8px;font-size:18px;font-weight:600}
+  p{margin:0 0 18px;font-size:13px;line-height:1.6;color:#9ca3af}
+  form{display:flex;gap:8px}
+  input{flex:1;padding:10px 12px;border-radius:8px;border:1px solid rgba(255,255,255,.14);background:#0f1117;color:#f3f4f6;font-size:13px;outline:none}
+  input:focus{border-color:#3b82f6}
+  button{padding:10px 16px;border:0;border-radius:8px;background:#3b82f6;color:#fff;font-size:13px;font-weight:500;cursor:pointer}
+  button:hover{background:#2563eb}
+  .tip{margin-top:14px;font-size:12px;color:#6b7280}
+</style>
+</head>
+<body>
+  <main class="card">
+    <h1>TianShell 本地访问验证</h1>
+    <p>为防止跨站与本地未授权访问，请粘贴本机访问令牌（可在数据目录 <code>runtime.json</code> 查看），或直接通过桌面托盘菜单「在浏览器中打开」免输进入。</p>
+    <form method="GET" action="/">
+      <input type="password" name="token" placeholder="粘贴本地访问令牌..." autocomplete="off" required />
+      <button type="submit">解锁进入</button>
+    </form>
+    <div class="tip">HTTP 401 · 仅允许本机回环地址访问</div>
+  </main>
+</body>
+</html>"#
+}
+
+/// 仅在显式配置 `TIANSHELL_UI` 时才从磁盘覆盖前端静态资源，避免在含 `dist/` 的业务目录启动时被劫持。
+fn ui_override_dir(env_value: Option<&str>) -> Option<PathBuf> {
+    env_value
+        .map(str::trim)
+        .filter(|dir| !dir.is_empty())
+        .map(PathBuf::from)
+}
+
 fn read_ui(name: &str) -> String {
-    let mut dirs = Vec::new();
-    if let Ok(dir) = std::env::var("TIANSHELL_UI") {
-        if !dir.trim().is_empty() {
-            dirs.push(PathBuf::from(dir.trim()));
-        }
-    }
-    if let Ok(cwd) = std::env::current_dir() {
-        dirs.push(cwd.join("ui"));
-        dirs.push(cwd.join("dist"));
-    }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(parent) = exe.parent() {
-            dirs.push(parent.join("ui"));
-            dirs.push(parent.join("dist"));
-        }
-    }
-    for dir in dirs {
+    if let Some(dir) = ui_override_dir(std::env::var("TIANSHELL_UI").ok().as_deref()) {
         if let Ok(text) = std::fs::read_to_string(dir.join(name)) {
             if !text.is_empty() {
                 return text;
@@ -1264,23 +1344,7 @@ fn read_ui(name: &str) -> String {
 }
 
 fn read_ui_bytes(name: &str) -> Vec<u8> {
-    let mut dirs = Vec::new();
-    if let Ok(dir) = std::env::var("TIANSHELL_UI") {
-        if !dir.trim().is_empty() {
-            dirs.push(PathBuf::from(dir.trim()));
-        }
-    }
-    if let Ok(cwd) = std::env::current_dir() {
-        dirs.push(cwd.join("ui"));
-        dirs.push(cwd.join("dist"));
-    }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(parent) = exe.parent() {
-            dirs.push(parent.join("ui"));
-            dirs.push(parent.join("dist"));
-        }
-    }
-    for dir in dirs {
+    if let Some(dir) = ui_override_dir(std::env::var("TIANSHELL_UI").ok().as_deref()) {
         if let Ok(bytes) = std::fs::read(dir.join(name)) {
             if !bytes.is_empty() {
                 return bytes;
@@ -1381,5 +1445,32 @@ mod tests {
         let ok = (StatusCode::OK, Json(json!({"ok": true}))).into_response();
         let kept = rewrite_upload_limit(false, ok);
         assert_eq!(kept.status(), StatusCode::OK);
+    }
+
+    #[test]
+    fn ui_override_dir_only_uses_explicit_env() {
+        assert!(ui_override_dir(None).is_none());
+        assert!(ui_override_dir(Some("   ")).is_none());
+        assert_eq!(
+            ui_override_dir(Some(" /tmp/custom-ui ")),
+            Some(PathBuf::from("/tmp/custom-ui"))
+        );
+    }
+
+    #[tokio::test]
+    async fn abort_download_stream_emits_interrupted_error() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(2);
+        abort_download_stream(&tx, "用户已取消下载");
+        let item = rx.recv().await.expect("must emit an error chunk rather than silent EOF");
+        let err = item.expect_err("cancelled download must yield Err");
+        assert_eq!(err.kind(), ErrorKind::Interrupted);
+    }
+
+    #[test]
+    fn unlock_page_contains_token_form_without_leaking_secret() {
+        let html = render_unlock_page();
+        assert!(html.contains("<form"));
+        assert!(html.contains("name=\"token\""));
+        assert!(!html.contains("__TIANSHELL_TOKEN__"));
     }
 }

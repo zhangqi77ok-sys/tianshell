@@ -6900,6 +6900,7 @@ WARNING: This link could potentially be dangerous`)) {
   var SftpController = class _SftpController {
     currentDir = "/";
     boundSession = null;
+    sessionDirMap = /* @__PURE__ */ new Map();
     showHidden = false;
     lastSig = "";
     loadTicket = 0;
@@ -7005,11 +7006,12 @@ WARNING: This link could potentially be dangerous`)) {
         return;
       }
       if (switched) {
-        this.currentDir = "/";
+        const remembered = this.sessionDirMap.get(sid) || "/";
+        this.currentDir = remembered;
         this.listedNames = [];
         this.haveListing = false;
-        this.showListingMessage(`\u6B63\u5728\u8BFB\u53D6 ${hostState.badgeText} \u7684\u76EE\u5F55 / \u2026`, true);
-        this.deps.onDirChange?.("/");
+        this.showListingMessage(`\u6B63\u5728\u8BFB\u53D6 ${hostState.badgeText} \u7684\u76EE\u5F55 ${remembered} \u2026`, true);
+        this.deps.onDirChange?.(remembered);
       }
       void this.load(this.currentDir);
     }
@@ -7085,6 +7087,7 @@ WARNING: This link could potentially be dangerous`)) {
       const cached = !force ? this.dirCache.get(cacheKey) : void 0;
       if (cached && now - cached.timestamp < _SftpController.CACHE_TTL_MS) {
         this.currentDir = requested;
+        this.sessionDirMap.set(sid, this.currentDir);
         this.pathInput.value = this.currentDir;
         this.renderBreadcrumbs(this.currentDir);
         this.haveListing = true;
@@ -7111,6 +7114,7 @@ WARNING: This link could potentially be dangerous`)) {
         }
         this.dirCache.set(cacheKey, { list, timestamp: Date.now() });
         this.currentDir = requested;
+        this.sessionDirMap.set(sid, this.currentDir);
         this.pathInput.value = this.currentDir;
         this.renderBreadcrumbs(this.currentDir);
         this.haveListing = true;
@@ -7572,8 +7576,21 @@ WARNING: This link could potentially be dangerous`)) {
       for (const t of list) {
         const pill = document.createElement("span");
         pill.className = "tx-pill mono";
-        const pct = t.total > 0 ? Math.min(100, Math.round(t.transferred / t.total * 100)) : 100;
-        pill.textContent = `${t.direction === "upload" ? "\u2191" : "\u2193"} ${t.filename} \xB7 ${t.status === "done" ? "\u5B8C\u6210" : t.status === "running" ? `${pct}%` : t.status}`;
+        let statusText;
+        if (t.status === "done") {
+          statusText = "\u5B8C\u6210";
+        } else if (t.status === "cancelled") {
+          statusText = "\u5DF2\u53D6\u6D88";
+        } else if (t.status === "error") {
+          statusText = t.error ? `\u5931\u8D25: ${t.error.slice(0, 32)}` : "\u5931\u8D25";
+          if (t.error) pill.title = t.error;
+        } else if (t.total > 0) {
+          const pct = Math.min(100, Math.round(t.transferred / t.total * 100));
+          statusText = `${pct}%`;
+        } else {
+          statusText = formatBytes(t.transferred || 0);
+        }
+        pill.textContent = `${t.direction === "upload" ? "\u2191" : "\u2193"} ${t.filename} \xB7 ${statusText}`;
         if (t.status === "running") {
           const cancel = document.createElement("button");
           cancel.type = "button";
@@ -8453,7 +8470,7 @@ WARNING: This link could potentially be dangerous`)) {
         if (tabs.size === 0) showIdleEmpty();
         return;
       }
-      if (info.sessionId) createTermInstance(info);
+      if (info.sessionId) createTermInstance(info, false);
     } else if (type === "metrics:update" && typeof msg.sessionId === "string") {
       const tab = tabs.get(msg.sessionId);
       if (!tab || tab.closed) return;
@@ -8487,19 +8504,32 @@ WARNING: This link could potentially be dangerous`)) {
         aiPillTimer = null;
       }, 3500);
     }
-    if (sessionId) {
-      const tabElem = document.querySelector(`.tab[data-id="${sessionId}"]`);
+    let targetSessionId = sessionId;
+    if (!targetSessionId && host) {
+      const needle = host.toLowerCase();
+      for (const [id, tab] of tabs) {
+        if (!tab.closed && (tab.info.hostId === host || tab.info.alias.toLowerCase() === needle)) {
+          targetSessionId = id;
+          break;
+        }
+      }
+    }
+    if (targetSessionId) {
+      const tabElem = Array.from(document.querySelectorAll(".tab-chip")).find(
+        (el) => el.dataset.id === targetSessionId
+      );
       if (tabElem) {
         tabElem.classList.add("ai-active");
-        const existingTimer = aiTabTimerMap.get(sessionId);
+        const existingTimer = aiTabTimerMap.get(targetSessionId);
         if (existingTimer !== void 0) {
           window.clearTimeout(existingTimer);
         }
+        const idForTimer = targetSessionId;
         const timer = window.setTimeout(() => {
           tabElem.classList.remove("ai-active");
-          aiTabTimerMap.delete(sessionId);
+          aiTabTimerMap.delete(idForTimer);
         }, 3500);
-        aiTabTimerMap.set(sessionId, timer);
+        aiTabTimerMap.set(targetSessionId, timer);
       }
     }
   }
@@ -8737,9 +8767,11 @@ ${op.command}`;
     sendInput(text);
     tab.term.focus();
   }
-  function createTermInstance(info) {
+  function createTermInstance(info, focusIfExisting = true) {
     if (tabs.has(info.sessionId)) {
-      selectTab(info.sessionId);
+      if (focusIfExisting) {
+        selectTab(info.sessionId);
+      }
       return;
     }
     const stage2 = document.getElementById("terminal-stage");
@@ -9121,6 +9153,7 @@ ${op.command}`;
       const isSecondary = currentSplitMode !== "single" && id === secondaryId;
       const chip = document.createElement("div");
       chip.className = `tab-chip${isPrimary ? " active" : ""}${tab.closed ? " closed" : ""}`;
+      chip.dataset.id = id;
       chip.setAttribute("role", "tab");
       chip.setAttribute("aria-selected", isPrimary ? "true" : "false");
       if (broadcastOn() && !tab.closed) {
@@ -9545,6 +9578,9 @@ ${op.command}`;
         navOpsMenu.classList.add("hidden");
       }
     });
+    if (!window.ipc) {
+      document.querySelector(".window-controls")?.classList.add("hidden");
+    }
     document.getElementById("win-min")?.addEventListener("click", () => {
       window.ipc?.postMessage("min");
     });

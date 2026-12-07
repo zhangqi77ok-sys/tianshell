@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
-use crate::util::{iso_now, restrict_user_file};
+use crate::util::{iso_now, write_private_atomic};
 
 pub const MCP_PROTOCOL: &str = "2025-03-26";
 
@@ -26,14 +26,10 @@ pub fn runtime_path(data_dir: &Path) -> PathBuf {
 }
 
 pub fn write_runtime(data_dir: &Path, info: &RuntimeInfo) -> std::io::Result<()> {
-    if let Some(parent) = runtime_path(data_dir).parent() {
-        std::fs::create_dir_all(parent)?;
-    }
     let path = runtime_path(data_dir);
-    let body = serde_json::to_string_pretty(info).map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
-    std::fs::write(&path, body)?;
-    restrict_user_file(&path);
-    Ok(())
+    let body = serde_json::to_string_pretty(info)
+        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+    write_private_atomic(&path, body.as_bytes())
 }
 
 pub fn read_runtime(data_dir: &Path) -> Option<RuntimeInfo> {
@@ -47,6 +43,34 @@ pub fn remove_runtime(data_dir: &Path, pid: u32) {
         if info.pid == pid {
             let _ = std::fs::remove_file(path);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn write_runtime_replaces_atomically_without_leaving_temp_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let info1 = RuntimeInfo {
+            pid: 1001,
+            port: 53921,
+            workbench_url: "http://127.0.0.1:53921/".into(),
+            mcp_url: "http://127.0.0.1:53921/mcp".into(),
+            sse_url: "http://127.0.0.1:53921/sse".into(),
+            token: "tok1".into(),
+            protocol_version: MCP_PROTOCOL.into(),
+            started_at: iso_now(),
+        };
+        let info2 = RuntimeInfo { port: 53922, token: "tok2".into(), ..info1.clone() };
+        write_runtime(dir.path(), &info1).unwrap();
+        write_runtime(dir.path(), &info2).unwrap();
+        let loaded = read_runtime(dir.path()).unwrap();
+        assert_eq!(loaded.port, 53922);
+        assert_eq!(loaded.token, "tok2");
+        let entries: Vec<_> = std::fs::read_dir(dir.path()).unwrap().filter_map(|e| e.ok()).collect();
+        assert_eq!(entries.len(), 1, "no stale temp files should remain");
     }
 }
 

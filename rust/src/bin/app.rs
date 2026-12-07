@@ -5,17 +5,76 @@ use std::time::Duration;
 use tianshell_core::http_server::{start_workbench, ServerOptions};
 use tianshell_core::VERSION;
 
+const MAX_DEBUG_LOG_BYTES: u64 = 2 * 1024 * 1024;
+
+/// 优先遵循 TIANSHELL_HOME，否则回退到 APPDATA/tianshell。
+fn resolve_debug_log_dir(home_override: Option<&str>, appdata: Option<&str>) -> Option<std::path::PathBuf> {
+    if let Some(dir) = home_override.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(std::path::PathBuf::from(dir));
+    }
+    appdata
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|dir| std::path::PathBuf::from(dir).join("tianshell"))
+}
+
+/// 当 debug.log 超过上限时轮转为 debug.log.old，防止长期运行日志无限膨胀。
+fn rotate_log_if_oversized(log_path: &std::path::Path, max_bytes: u64) {
+    if let Ok(meta) = std::fs::metadata(log_path) {
+        if meta.len() >= max_bytes {
+            let backup = log_path.with_extension("log.old");
+            let _ = std::fs::remove_file(&backup);
+            let _ = std::fs::rename(log_path, &backup);
+        }
+    }
+}
+
+fn resolve_webview_data_dir(
+    home_override: Option<&str>,
+    local_appdata: Option<&str>,
+    appdata: Option<&str>,
+) -> Option<std::path::PathBuf> {
+    if let Some(dir) = home_override.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(std::path::PathBuf::from(dir).join("WebView2"));
+    }
+    if let Some(dir) = local_appdata.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(std::path::PathBuf::from(dir).join("TianShell").join("WebView2"));
+    }
+    appdata
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|dir| std::path::PathBuf::from(dir).join("tianshell").join("WebView2"))
+}
+
 fn log_debug(msg: &str) {
-    if let Ok(appdata) = std::env::var("APPDATA") {
-        let dir = std::path::PathBuf::from(appdata).join("tianshell");
+    let home_override = std::env::var("TIANSHELL_HOME").ok();
+    let appdata = std::env::var("APPDATA").ok();
+    if let Some(dir) = resolve_debug_log_dir(home_override.as_deref(), appdata.as_deref()) {
         let _ = std::fs::create_dir_all(&dir);
         let log_path = dir.join("debug.log");
+        rotate_log_if_oversized(&log_path, MAX_DEBUG_LOG_BYTES);
         use std::io::Write;
         if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(log_path) {
             let _ = writeln!(file, "[{}] {}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0), msg);
         }
     }
 }
+
+#[cfg(target_os = "windows")]
+fn show_error_dialog(title: &str, message: &str) {
+    extern "system" {
+        fn MessageBoxW(hwnd: isize, text: *const u16, caption: *const u16, utype: u32) -> i32;
+    }
+    let text_w: Vec<u16> = message.encode_utf16().chain(std::iter::once(0)).collect();
+    let title_w: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        // MB_OK (0x0) | MB_ICONERROR (0x10)
+        MessageBoxW(0, text_w.as_ptr(), title_w.as_ptr(), 0x10);
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn show_error_dialog(_title: &str, _message: &str) {}
 
 /// 对 URL 中的 token 查询参数做脱敏，防止本地调试日志泄露明文访问令牌。
 fn redact_url_token(url: &str) -> String {
@@ -86,6 +145,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         Err(err) => {
             log_debug(&format!("start_workbench FAILED: {}", err));
+            if !serve_only {
+                show_error_dialog(
+                    "TianShell 启动失败",
+                    &format!("工作台无法启动：{err}\n\n如因端口被占用，请关闭冲突程序或通过 --port 指定端口。"),
+                );
+            }
             return Err(err.into());
         }
     };
@@ -138,7 +203,7 @@ TianShell {version}
 
 fn banner(running: &tianshell_core::http_server::RunningServer) -> String {
     format!(
-        "TianShell {version} 工作台已启动（Rust，不需要 Node.js）\n界面  http://127.0.0.1:{port}/\nMCP   {mcp}   Streamable HTTP，随工作台自动启动\nSSE   {sse}   旧版 HTTP+SSE\n数据  {data}\n连接  打开界面后点左下角「连接 MCP」。令牌不写在这行日志里。\n说明  docs/mcp.md",
+        "TianShell {version} 工作台已启动（Rust，不需要 Node.js）\n界面  http://127.0.0.1:{port}/ （直接打开时需输入本地令牌，或通过托盘「在浏览器中打开」免输进入）\nMCP   {mcp}   Streamable HTTP，随工作台自动启动\nSSE   {sse}   旧版 HTTP+SSE\n数据  {data}\n连接  打开界面后点左下角「连接 MCP」。令牌保存在数据目录 runtime.json，不写在这行日志里。\n说明  docs/mcp.md",
         version = VERSION,
         port = running.port,
         mcp = running.mcp_url,
@@ -332,7 +397,16 @@ fn run_window(url: &str) -> Result<(), Box<dyn std::error::Error>> {
     }
 
     log_debug("run_window: calling WebViewBuilder.build");
-    let _webview = match WebViewBuilder::new()
+    let webview_dir = resolve_webview_data_dir(
+        std::env::var("TIANSHELL_HOME").ok().as_deref(),
+        std::env::var("LOCALAPPDATA").ok().as_deref(),
+        std::env::var("APPDATA").ok().as_deref(),
+    );
+    if let Some(dir) = &webview_dir {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let mut web_context = wry::WebContext::new(webview_dir);
+    let _webview = match WebViewBuilder::with_web_context(&mut web_context)
         .with_url(url)
         .with_ipc_handler(move |req| {
             let msg = req.body().trim();
@@ -987,7 +1061,7 @@ unsafe fn get_or_create_app_icon(hwnd: isize) -> isize {
 
 #[cfg(test)]
 mod tests {
-    use super::redact_url_token;
+    use super::*;
 
     #[test]
     fn redact_url_token_masks_only_exact_token_query_param() {
@@ -1003,5 +1077,26 @@ mod tests {
             redact_url_token("http://127.0.0.1:8080/health"),
             "http://127.0.0.1:8080/health"
         );
+    }
+
+    #[test]
+    fn debug_log_dir_and_rotation_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let chosen = resolve_debug_log_dir(Some(dir.path().to_str().unwrap()), Some("C:\\ignored"));
+        assert_eq!(chosen, Some(dir.path().to_path_buf()));
+        assert_eq!(
+            resolve_webview_data_dir(Some("D:\\portable"), Some("C:\\Local"), Some("C:\\App")),
+            Some(std::path::PathBuf::from("D:\\portable").join("WebView2"))
+        );
+        assert_eq!(
+            resolve_webview_data_dir(None, Some("C:\\Local"), Some("C:\\App")),
+            Some(std::path::PathBuf::from("C:\\Local").join("TianShell").join("WebView2"))
+        );
+
+        let log_path = dir.path().join("debug.log");
+        std::fs::write(&log_path, vec![b'x'; 64]).unwrap();
+        rotate_log_if_oversized(&log_path, 32);
+        assert!(!log_path.exists(), "oversized debug.log should be rotated");
+        assert!(dir.path().join("debug.log.old").exists(), "rotated backup should exist");
     }
 }

@@ -288,7 +288,7 @@ function handleWsEvent(msg: Record<string, unknown>): void {
       if (tabs.size === 0) showIdleEmpty();
       return;
     }
-    if (info.sessionId) createTermInstance(info);
+    if (info.sessionId) createTermInstance(info, false);
   } else if (type === 'metrics:update' && typeof msg.sessionId === 'string') {
     const tab = tabs.get(msg.sessionId);
     if (!tab || tab.closed) return;
@@ -324,19 +324,32 @@ function handleMcpActivity(msg: Record<string, unknown>): void {
       aiPillTimer = null;
     }, 3500);
   }
-  if (sessionId) {
-    const tabElem = document.querySelector(`.tab[data-id="${sessionId}"]`);
+  let targetSessionId = sessionId;
+  if (!targetSessionId && host) {
+    const needle = host.toLowerCase();
+    for (const [id, tab] of tabs) {
+      if (!tab.closed && (tab.info.hostId === host || tab.info.alias.toLowerCase() === needle)) {
+        targetSessionId = id;
+        break;
+      }
+    }
+  }
+  if (targetSessionId) {
+    const tabElem = Array.from(document.querySelectorAll<HTMLElement>('.tab-chip')).find(
+      (el) => el.dataset.id === targetSessionId
+    );
     if (tabElem) {
       tabElem.classList.add('ai-active');
-      const existingTimer = aiTabTimerMap.get(sessionId);
+      const existingTimer = aiTabTimerMap.get(targetSessionId);
       if (existingTimer !== undefined) {
         window.clearTimeout(existingTimer);
       }
+      const idForTimer = targetSessionId;
       const timer = window.setTimeout(() => {
         tabElem.classList.remove('ai-active');
-        aiTabTimerMap.delete(sessionId);
+        aiTabTimerMap.delete(idForTimer);
       }, 3500);
-      aiTabTimerMap.set(sessionId, timer);
+      aiTabTimerMap.set(targetSessionId, timer);
     }
   }
 }
@@ -607,9 +620,11 @@ async function handleTerminalPaste(sessionId: string): Promise<void> {
   tab.term.focus();
 }
 
-function createTermInstance(info: ConnectInfo): void {
+function createTermInstance(info: ConnectInfo, focusIfExisting = true): void {
   if (tabs.has(info.sessionId)) {
-    selectTab(info.sessionId);
+    if (focusIfExisting) {
+      selectTab(info.sessionId);
+    }
     return;
   }
   const stage = document.getElementById('terminal-stage') as HTMLElement;
@@ -1044,6 +1059,7 @@ function renderTabs(): void {
     const isSecondary = currentSplitMode !== 'single' && id === secondaryId;
     const chip = document.createElement('div');
     chip.className = `tab-chip${isPrimary ? ' active' : ''}${tab.closed ? ' closed' : ''}`;
+    chip.dataset.id = id;
     chip.setAttribute('role', 'tab');
     chip.setAttribute('aria-selected', isPrimary ? 'true' : 'false');
     if (broadcastOn() && !tab.closed) {
@@ -1506,7 +1522,10 @@ function bindGlobalUi(): void {
     }
   });
 
-  // 沉浸式窗口三钮与顶栏拖拽 (Wry IPC 桥接)
+  // 沉浸式窗口三钮与顶栏拖拽 (仅在桌面 Wry WebView 中展示；普通浏览器模式下隐藏避免死按钮)
+  if (!(window as any).ipc) {
+    document.querySelector('.window-controls')?.classList.add('hidden');
+  }
   document.getElementById('win-min')?.addEventListener('click', () => {
     (window as any).ipc?.postMessage('min');
   });

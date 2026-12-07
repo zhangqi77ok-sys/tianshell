@@ -219,33 +219,21 @@ pub fn connect_chain(chain: &[SshTarget]) -> Result<(Session, Vec<(String, Strin
         return Ok((current, learned));
     }
     for next in &chain[1..] {
-        let (next_sess, next_fp) = connect_through(&current, next)?;
+        let (next_sess, next_fp) = connect_through(current, next)?;
         learned.push((next.id.clone(), next_fp));
         current = next_sess;
     }
     Ok((current, learned))
 }
 
-fn connect_through(current: &Session, next: &SshTarget) -> Result<(Session, String), SshError> {
+fn connect_through(current: Session, next: &SshTarget) -> Result<(Session, String), SshError> {
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let local_port = listener.local_addr()?.port();
     let target_host = next.host.clone();
     let target_port = next.port;
     let channel = current.channel_direct_tcpip(&target_host, target_port, None)?;
-    std::thread::spawn(move || {
-        if let Ok((mut client_stream, _)) = listener.accept() {
-            let client_clone = client_stream.try_clone().ok();
-            let mut channel_stream = channel.stream(0);
-            let mut channel_clone = channel.stream(0);
-            let copy = std::thread::spawn(move || {
-                let _ = std::io::copy(&mut channel_stream, &mut client_stream);
-            });
-            if let Some(mut cloned) = client_clone {
-                let _ = std::io::copy(&mut cloned, &mut channel_clone);
-            }
-            let _ = copy.join();
-        }
-    });
+    // 单线程持有跳板机 Session 与 Channel，遵守 libssh2 非线程安全约束并周期驱动 keepalive。
+    std::thread::spawn(move || jump_forward_loop(current, channel, listener));
     let tcp = TcpStream::connect(("127.0.0.1", local_port))?;
     let _ = tcp.set_nodelay(true);
     let mut next_sess = Session::new()?;
@@ -258,24 +246,155 @@ fn connect_through(current: &Session, next: &SshTarget) -> Result<(Session, Stri
     Ok((next_sess, fingerprint))
 }
 
-pub fn exec_command(sess: &Session, command: &str) -> Result<ExecResult, SshError> {
-    let mut channel = sess.channel_session()?;
-    channel.exec(command)?;
-    let mut stdout = String::new();
-    channel.read_to_string(&mut stdout)?;
-    let mut stderr = String::new();
-    channel.stderr().read_to_string(&mut stderr)?;
-    channel.wait_close()?;
-    let exit_code = channel.exit_status()?;
-    Ok(ExecResult { exit_code, stdout, stderr })
+fn accept_with_timeout(listener: &TcpListener, timeout: Duration) -> Option<TcpStream> {
+    let _ = listener.set_nonblocking(true);
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match listener.accept() {
+            Ok((stream, _)) => return Some(stream),
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                if std::time::Instant::now() >= deadline {
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(_) => return None,
+        }
+    }
 }
 
+fn jump_forward_loop(session: Session, mut channel: ssh2::Channel, listener: TcpListener) {
+    let Some(mut client) = accept_with_timeout(&listener, Duration::from_secs(15)) else {
+        return;
+    };
+    let _ = client.set_nodelay(true);
+    let _ = client.set_nonblocking(true);
+    session.set_blocking(false);
+    let mut buf = [0u8; 16_384];
+    let mut last_ka = std::time::Instant::now();
+    loop {
+        let mut active = false;
+        match client.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) if write_all_retry(&mut channel, &buf[..n]) => active = true,
+            Ok(_) => break,
+            Err(err) if is_retry_io(&err) => {}
+            Err(_) => break,
+        }
+        match channel.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) if write_all_retry(&mut client, &buf[..n]) => active = true,
+            Ok(_) => break,
+            Err(err) if is_retry_io(&err) => {}
+            Err(_) => break,
+        }
+        if last_ka.elapsed() >= Duration::from_secs(20) {
+            let _ = session.keepalive_send();
+            last_ka = std::time::Instant::now();
+        }
+        if !active {
+            if channel.eof() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+    session.set_blocking(true);
+    let _ = channel.close();
+}
+
+fn is_retry_io(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut | std::io::ErrorKind::Interrupted
+    )
+}
+
+fn write_all_retry(writer: &mut impl Write, data: &[u8]) -> bool {
+    let mut offset = 0;
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while offset < data.len() {
+        match writer.write(&data[offset..]) {
+            Ok(0) => return false,
+            Ok(n) => offset += n,
+            Err(err) if is_retry_io(&err) => {
+                if std::time::Instant::now() >= deadline {
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Err(_) => return false,
+        }
+    }
+    true
+}
+
+fn read_nonblocking_once(reader: &mut impl Read, out: &mut Vec<u8>, chunk: &mut [u8]) -> Result<bool, std::io::Error> {
+    match reader.read(chunk) {
+        Ok(0) => Ok(false),
+        Ok(n) => {
+            out.extend_from_slice(&chunk[..n]);
+            Ok(true)
+        }
+        Err(err) if is_retry_io(&err) => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
+/// 非阻塞并发 drain stdout 与 stderr，防止大量 stderr 填满 SSH 窗口导致经典双流互锁。
+pub fn exec_command(sess: &Session, command: &str) -> Result<ExecResult, SshError> {
+    let was_blocking = sess.is_blocking();
+    sess.set_blocking(true);
+    let mut channel = sess.channel_session()?;
+    channel.exec(command)?;
+    sess.set_blocking(false);
+
+    let mut stdout_buf = Vec::new();
+    let mut stderr_buf = Vec::new();
+    let mut chunk = [0u8; 8192];
+    let drain_res: Result<(), std::io::Error> = loop {
+        let got_out = match read_nonblocking_once(&mut channel, &mut stdout_buf, &mut chunk) {
+            Ok(v) => v,
+            Err(e) => break Err(e),
+        };
+        let got_err = match read_nonblocking_once(&mut channel.stderr(), &mut stderr_buf, &mut chunk) {
+            Ok(v) => v,
+            Err(e) => break Err(e),
+        };
+        if !got_out && !got_err {
+            if channel.eof() {
+                break Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    sess.set_blocking(true);
+    if let Err(err) = drain_res {
+        sess.set_blocking(was_blocking);
+        return Err(err.into());
+    }
+    channel.wait_close()?;
+    let exit_code = channel.exit_status()?;
+    sess.set_blocking(was_blocking);
+    Ok(ExecResult {
+        exit_code,
+        stdout: String::from_utf8_lossy(&stdout_buf).into_owned(),
+        stderr: String::from_utf8_lossy(&stderr_buf).into_owned(),
+    })
+}
+
+/// 截断过长输出时保留前 25% 头部与后 75% 尾部（保留最关键的末尾报错堆栈与摘要）。
 pub fn truncate_output(text: String, max_chars: usize) -> (String, bool) {
-    if text.chars().count() <= max_chars {
+    let total = text.chars().count();
+    if total <= max_chars {
         return (text, false);
     }
-    let trimmed: String = text.chars().take(max_chars).collect();
-    (format!("{trimmed}\n…（输出已截断）"), true)
+    let head_len = max_chars / 4;
+    let tail_len = max_chars.saturating_sub(head_len);
+    let head: String = text.chars().take(head_len).collect();
+    let tail: String = text.chars().skip(total.saturating_sub(tail_len)).collect();
+    let omitted = total.saturating_sub(head_len + tail_len);
+    (format!("{head}\n…（已省略中间 {omitted} 字符）…\n{tail}"), true)
 }
 
 #[cfg(test)]
@@ -304,5 +423,14 @@ mod tests {
             !msg.contains("invalid socket address"),
             "hostname must be DNS-resolved instead of failing SocketAddr::parse: {msg}"
         );
+    }
+
+    #[test]
+    fn truncate_output_keeps_head_and_tail_error_context() {
+        let body = format!("HEAD_START\n{}\nTAIL_FATAL_ERROR", "x".repeat(500));
+        let (out, truncated) = truncate_output(body, 120);
+        assert!(truncated);
+        assert!(out.contains("HEAD_START"), "must keep head: {out}");
+        assert!(out.contains("TAIL_FATAL_ERROR"), "must keep tail error: {out}");
     }
 }

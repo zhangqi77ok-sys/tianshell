@@ -16,6 +16,19 @@ const SECRET_NAME_PARTS: &[&str] = &[
     "CLIENT_SECRET",
 ];
 
+const NON_SECRET_NAMES: &[&str] = &[
+    "MAX_TOKENS",
+    "TOKEN_LIMIT",
+    "TOKEN_COUNT",
+    "TOKEN_EXPIRY",
+    "TOKEN_TTL",
+    "TOKEN_TIMEOUT",
+    "TOKEN_TYPE",
+    "PASSWORD_MIN_LENGTH",
+    "PASSWORD_MAX_LENGTH",
+    "PASSWORD_POLICY",
+];
+
 const SECRET_FLAGS: &[&str] = &[
     "--password",
     "--passwd",
@@ -52,10 +65,49 @@ pub fn contains_secret(input: &str) -> bool {
     if trimmed.is_empty() {
         return false;
     }
-    if trimmed.contains("PRIVATE KEY") || trimmed.contains("-----BEGIN") {
+    if has_private_key_header(trimmed) {
         return true;
     }
     redact_secrets(trimmed, &[]) != trimmed
+}
+
+/// 递归对 JSON 树中的字符串叶子节点执行脱敏，绝不直接改写 JSON 语法字符（引号/逗号/大括号）。
+pub fn redact_json_value(value: &mut serde_json::Value, extra: &[&str]) -> bool {
+    match value {
+        serde_json::Value::String(text) => {
+            let clean = redact_secrets(text, extra);
+            if clean != *text {
+                *text = clean;
+                true
+            } else {
+                false
+            }
+        }
+        serde_json::Value::Array(items) => {
+            let mut changed = false;
+            for item in items {
+                changed |= redact_json_value(item, extra);
+            }
+            changed
+        }
+        serde_json::Value::Object(map) => {
+            let mut changed = false;
+            for (_, item) in map.iter_mut() {
+                changed |= redact_json_value(item, extra);
+            }
+            changed
+        }
+        _ => false,
+    }
+}
+
+fn has_private_key_header(text: &str) -> bool {
+    text.to_ascii_uppercase().contains("PRIVATE KEY")
+}
+
+fn is_private_key_begin_line(after_begin: &str) -> bool {
+    let header_line = after_begin.lines().next().unwrap_or("");
+    header_line.to_ascii_uppercase().contains("PRIVATE KEY")
 }
 
 fn redact_pem(input: &str) -> String {
@@ -64,6 +116,13 @@ fn redact_pem(input: &str) -> String {
     while let Some(start) = rest.find("-----BEGIN") {
         out.push_str(&rest[..start]);
         let after = &rest[start..];
+        if !is_private_key_begin_line(after) {
+            // 放行 CERTIFICATE / PUBLIC KEY 等非私钥 PEM 块
+            let advance = "-----BEGIN".len();
+            out.push_str(&after[..advance]);
+            rest = &after[advance..];
+            continue;
+        }
         if let Some(end_rel) = after.find("-----END") {
             let tail = &after[end_rel..];
             if let Some(line_end) = tail.find('\n') {
@@ -250,6 +309,9 @@ fn redact_sshpass(input: &str) -> String {
 
 fn name_is_secret(name: &str) -> bool {
     let upper = name.to_ascii_uppercase();
+    if NON_SECRET_NAMES.contains(&upper.as_str()) {
+        return false;
+    }
     SECRET_NAME_PARTS.iter().any(|part| upper.contains(part))
 }
 
@@ -266,6 +328,9 @@ fn end_of_token(text: &str, start: usize) -> usize {
     if rest.is_empty() {
         return start;
     }
+    if rest.starts_with("[redacted]") {
+        return start + "[redacted]".len();
+    }
     let bytes = rest.as_bytes();
     if bytes[0] == b'\'' || bytes[0] == b'"' {
         let quote = bytes[0];
@@ -279,7 +344,9 @@ fn end_of_token(text: &str, start: usize) -> usize {
         return start + rest.len();
     }
     let len = rest
-        .find(|c: char| c.is_whitespace() || matches!(c, ';' | '&' | '|' | '\n' | '\r'))
+        .find(|c: char| {
+            c.is_whitespace() || matches!(c, ';' | '&' | '|' | '\n' | '\r' | '\'' | '"' | ',' | '}' | ']' | ')')
+        })
         .unwrap_or(rest.len());
     start + len
 }
@@ -287,6 +354,10 @@ fn end_of_token(text: &str, start: usize) -> usize {
 fn end_of_assignment_value(chars: &[char], start: usize) -> usize {
     if start >= chars.len() {
         return start;
+    }
+    const PLACEHOLDER: [char; 10] = ['[', 'r', 'e', 'd', 'a', 'c', 't', 'e', 'd', ']'];
+    if chars.len() >= start + PLACEHOLDER.len() && chars[start..start + PLACEHOLDER.len()] == PLACEHOLDER {
+        return start + PLACEHOLDER.len();
     }
     if chars[start] == '\'' || chars[start] == '"' {
         let quote = chars[start];
@@ -300,7 +371,10 @@ fn end_of_assignment_value(chars: &[char], start: usize) -> usize {
         return chars.len();
     }
     let mut i = start;
-    while i < chars.len() && !chars[i].is_whitespace() && !matches!(chars[i], ';' | '&' | '|') {
+    while i < chars.len()
+        && !chars[i].is_whitespace()
+        && !matches!(chars[i], ';' | '&' | '|' | '\n' | '\r' | '\'' | '"' | ',' | '}' | ']' | ')')
+    {
         i += 1;
     }
     i
@@ -334,7 +408,7 @@ mod tests {
         );
         assert_eq!(
             redact_secrets("curl -H 'Authorization: Bearer abc.def.ghi'", &[]),
-            "curl -H 'Authorization: Bearer [redacted]"
+            "curl -H 'Authorization: Bearer [redacted]'"
         );
         assert_eq!(
             redact_secrets("sshpass -p hunter2 ssh host", &[]),
@@ -354,5 +428,29 @@ mod tests {
             redact_secrets("see mcp-token-value now", &["mcp-token-value"]),
             "see [redacted] now"
         );
+    }
+
+    #[test]
+    fn redacts_json_values_without_breaking_quotes_and_keeps_certs_and_non_secret_counts() {
+        let cert = "-----BEGIN CERTIFICATE-----\nMIIBIjAN\n-----END CERTIFICATE-----\n";
+        assert_eq!(redact_secrets(cert, &[]), cert);
+        assert!(!contains_secret(cert));
+        assert_eq!(redact_secrets("MAX_TOKENS=4096 TOKEN_EXPIRY=3600", &[]), "MAX_TOKENS=4096 TOKEN_EXPIRY=3600");
+
+        let mut payload = serde_json::json!({
+            "stdout": "Authorization: Bearer secret123\nAPI_KEY=xyz",
+            "cert": cert,
+            "key": "-----BEGIN PRIVATE KEY-----\nabc\n-----END PRIVATE KEY-----\n"
+        });
+        let changed = redact_json_value(&mut payload, &[]);
+        assert!(changed);
+        let serialized = serde_json::to_string(&payload).unwrap();
+        let reparsed: serde_json::Value = serde_json::from_str(&serialized).unwrap();
+        assert_eq!(reparsed["stdout"], "Authorization: Bearer [redacted]\nAPI_KEY=[redacted]");
+        assert_eq!(reparsed["cert"], cert);
+        assert_eq!(reparsed["key"], "[redacted]");
+        // 幂等性：对已脱敏的 JSON 再次脱敏不应产生 [redacted]]
+        assert!(!redact_json_value(&mut payload, &[]));
+        assert_eq!(payload["stdout"], "Authorization: Bearer [redacted]\nAPI_KEY=[redacted]");
     }
 }

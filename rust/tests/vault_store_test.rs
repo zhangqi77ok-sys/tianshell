@@ -121,6 +121,7 @@ fn test_snippet_and_settings_store() {
             theme: "light".to_string(),
             font_size: 16,
             show_hidden_files: false,
+            ..AppSettings::default()
         })
         .unwrap();
     assert_eq!(settings.get().theme, "light");

@@ -27,6 +27,41 @@ pub struct TokenQuery {
     pub session_id: Option<String>,
 }
 
+const MAX_MCP_SESSIONS: usize = 256;
+const STDIO_READ_TIMEOUT_SECS: u64 = 180;
+
+enum DispatchOutcome {
+    Reply(Value, Option<String>),
+    Accepted(Option<String>),
+    SessionNotFound(Value),
+}
+
+async fn handle_mcp_batch(state: &AppState, items: &[Value], mut session_id: Option<String>) -> Response {
+    let mut responses = Vec::new();
+    for item in items {
+        match dispatch_one(state, item.clone(), session_id.clone()).await {
+            DispatchOutcome::SessionNotFound(err_body) => {
+                return (StatusCode::NOT_FOUND, Json(err_body)).into_response();
+            }
+            DispatchOutcome::Reply(resp, next_session) => {
+                if next_session.is_some() {
+                    session_id = next_session;
+                }
+                responses.push(resp);
+            }
+            DispatchOutcome::Accepted(next_session) => {
+                if next_session.is_some() {
+                    session_id = next_session;
+                }
+            }
+        }
+    }
+    if responses.is_empty() {
+        return with_session(StatusCode::ACCEPTED.into_response(), session_id.as_deref());
+    }
+    with_session(Json(Value::Array(responses)).into_response(), session_id.as_deref())
+}
+
 pub async fn post_mcp(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -39,32 +74,24 @@ pub async fn post_mcp(
     let parsed: Value = match serde_json::from_slice(&body) {
         Ok(value) => value,
         Err(err) => {
-            return Json(serde_json::json!({
-                "jsonrpc": "2.0",
-                "id": null,
-                "error": {"code": -32700, "message": format!("无法解析 JSON-RPC: {err}")}
-            }))
-            .into_response();
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": null,
+                    "error": {"code": -32700, "message": format!("无法解析 JSON-RPC: {err}")}
+                })),
+            )
+                .into_response();
         }
     };
     if let Some(items) = parsed.as_array() {
-        let mut responses = Vec::new();
-        let mut session_id = session_header(&headers);
-        for item in items {
-            let (response, next_session) = dispatch_one(&state, item.clone(), session_id.clone()).await;
-            if let Some(next) = next_session {
-                session_id = Some(next);
-            }
-            if let Some(response) = response {
-                responses.push(response);
-            }
-        }
-        return with_session(Json(Value::Array(responses)).into_response(), session_id.as_deref());
+        return handle_mcp_batch(&state, items, session_header(&headers)).await;
     }
-    let (response, session_id) = dispatch_one(&state, parsed, session_header(&headers)).await;
-    match response {
-        Some(body) => with_session(Json(body).into_response(), session_id.as_deref()),
-        None => StatusCode::ACCEPTED.into_response(),
+    match dispatch_one(&state, parsed, session_header(&headers)).await {
+        DispatchOutcome::SessionNotFound(err_body) => (StatusCode::NOT_FOUND, Json(err_body)).into_response(),
+        DispatchOutcome::Reply(body, session_id) => with_session(Json(body).into_response(), session_id.as_deref()),
+        DispatchOutcome::Accepted(session_id) => with_session(StatusCode::ACCEPTED.into_response(), session_id.as_deref()),
     }
 }
 
@@ -153,29 +180,52 @@ pub async fn post_message(
         return StatusCode::BAD_REQUEST.into_response();
     };
     let mcp = state.mcp.clone();
-    let response = match tokio::task::spawn_blocking(move || mcp.handle_request(request)).await {
-        Ok(response) => response,
-        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
-    };
-    if let Some(response) = response {
-        if !state.sse.send(&session_id, response.to_string()) {
-            return StatusCode::NOT_FOUND.into_response();
+    let sse = state.sse.clone();
+    // 旧版 SSE 规范要求 POST /message 立即返 202 Accepted，在后台完成工具调用后推入 SSE 通道。
+    tokio::spawn(async move {
+        if let Ok(Some(response)) = tokio::task::spawn_blocking(move || mcp.handle_request(request)).await {
+            let _ = sse.send(&session_id, response.to_string());
         }
-    }
+    });
     StatusCode::ACCEPTED.into_response()
+}
+
+fn jsonrpc_bridge_error(line: &str, code: i32, message: &str) -> String {
+    let id = serde_json::from_str::<Value>(line)
+        .ok()
+        .and_then(|v| v.get("id").cloned())
+        .unwrap_or(Value::Null);
+    serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": {"code": code, "message": message}
+    })
+    .to_string()
+}
+
+fn post_with_hot_reload(
+    data_dir: &std::path::Path,
+    info: &mut crate::runtime::RuntimeInfo,
+    mcp_session: &mut Option<String>,
+    payload: &str,
+) -> Result<(u16, HashMap<String, String>, String), String> {
+    match http_post(&info.mcp_url, &info.token, mcp_session.as_deref(), payload) {
+        Ok((404, _, _)) | Err(_) => {
+            if let Some(fresh) = read_runtime(data_dir) {
+                *info = fresh;
+            }
+            *mcp_session = None;
+            http_post(&info.mcp_url, &info.token, None, payload)
+        }
+        other => other,
+    }
 }
 
 pub fn run_stdio_attach() -> Result<(), Box<dyn std::error::Error>> {
     let data_dir = resolve_data_dir();
-    let info = read_runtime(&data_dir).ok_or(
-        "TianShell 工作台没有在运行。先执行 `cargo run --bin tianshell -- serve`，MCP 会随工作台一起启动。",
+    let mut info = read_runtime(&data_dir).ok_or(
+        "TianShell 工作台没有在运行。请先启动 TianShell 桌面端或执行 `tianshell serve`，MCP 会随工作台自动启动。",
     )?;
-    let probe = format!("127.0.0.1:{}", info.port);
-    TcpStream::connect_timeout(
-        &probe.parse().map_err(|err| format!("地址无效: {err}"))?,
-        Duration::from_secs(2),
-    )
-    .map_err(|_| format!("工作台端口 {} 没有响应。请重新启动 TianShell。", info.port))?;
     let stdin = std::io::stdin();
     let mut stdout = std::io::stdout();
     let mut mcp_session = None;
@@ -185,45 +235,54 @@ pub fn run_stdio_attach() -> Result<(), Box<dyn std::error::Error>> {
         if trimmed.is_empty() {
             continue;
         }
-        let (status, headers, body) = http_post(&info.mcp_url, &info.token, mcp_session.as_deref(), trimmed)?;
-        if let Some(session_id) = headers.get("mcp-session-id") {
-            mcp_session = Some(session_id.clone());
+        let outcome = post_with_hot_reload(&data_dir, &mut info, &mut mcp_session, trimmed);
+        match outcome {
+            Ok((status, headers, body)) => {
+                if let Some(session_id) = headers.get("mcp-session-id") {
+                    mcp_session = Some(session_id.clone());
+                }
+                if status == 202 || body.trim().is_empty() {
+                    continue;
+                }
+                if (200..300).contains(&status) || body.trim_start().starts_with('{') {
+                    writeln!(stdout, "{}", body.trim())?;
+                } else {
+                    writeln!(stdout, "{}", jsonrpc_bridge_error(trimmed, -32000, &format!("工作台返回 HTTP {status}: {}", body.trim())))?;
+                }
+                stdout.flush()?;
+            }
+            Err(err) => {
+                writeln!(stdout, "{}", jsonrpc_bridge_error(trimmed, -32000, &format!("连接 TianShell 工作台失败: {err}")))?;
+                stdout.flush()?;
+            }
         }
-        if status == 202 || body.trim().is_empty() {
-            continue;
-        }
-        writeln!(stdout, "{}", body.trim())?;
-        stdout.flush()?;
     }
     Ok(())
 }
 
-async fn dispatch_one(state: &AppState, value: Value, session_header: Option<String>) -> (Option<Value>, Option<String>) {
+async fn dispatch_one(state: &AppState, value: Value, session_header: Option<String>) -> DispatchOutcome {
     let Ok(request) = serde_json::from_value::<JsonRpcRequest>(value) else {
-        return (
-            Some(serde_json::json!({
+        return DispatchOutcome::Reply(
+            serde_json::json!({
                 "jsonrpc": "2.0",
                 "id": null,
                 "error": {"code": -32600, "message": "无效的 JSON-RPC 请求"}
-            })),
+            }),
             session_header,
         );
     };
     let is_initialize = request.method == "initialize";
     if let Some(session_id) = &session_header {
         if !is_initialize && !lock(&state.mcp_sessions).contains(session_id) {
-            return (
-                Some(serde_json::json!({
-                    "jsonrpc": "2.0",
-                    "id": request.id,
-                    "error": {"code": -32001, "message": "MCP 会话不存在或已结束"}
-                })),
-                None,
-            );
+            return DispatchOutcome::SessionNotFound(serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": request.id,
+                "error": {"code": -32001, "message": "MCP 会话不存在或已结束，请重新 initialize"}
+            }));
         }
     }
     if request.id.is_none() {
-        return (None, session_header);
+        return DispatchOutcome::Accepted(session_header);
     }
     let mcp = state.mcp.clone();
     let response = match tokio::task::spawn_blocking(move || mcp.handle_request(request)).await {
@@ -236,10 +295,20 @@ async fn dispatch_one(state: &AppState, value: Value, session_header: Option<Str
     };
     if is_initialize {
         let session_id = Uuid::new_v4().to_string();
-        lock(&state.mcp_sessions).insert(session_id.clone());
-        return (response, Some(session_id));
+        let mut sessions = lock(&state.mcp_sessions);
+        if sessions.len() >= MAX_MCP_SESSIONS {
+            sessions.clear();
+        }
+        sessions.insert(session_id.clone());
+        return match response {
+            Some(body) => DispatchOutcome::Reply(body, Some(session_id)),
+            None => DispatchOutcome::Accepted(Some(session_id)),
+        };
     }
-    (response, session_header)
+    match response {
+        Some(body) => DispatchOutcome::Reply(body, session_header),
+        None => DispatchOutcome::Accepted(session_header),
+    }
 }
 
 fn with_session(mut response: Response, session_id: Option<&str>) -> Response {
@@ -273,7 +342,7 @@ fn http_post(url: &str, token: &str, session: Option<&str>, body: &str) -> Resul
         .next()
         .ok_or_else(|| "无法解析本机 MCP 地址".to_string())?;
     let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(10)).map_err(|err| err.to_string())?;
-    stream.set_read_timeout(Some(Duration::from_secs(120))).ok();
+    stream.set_read_timeout(Some(Duration::from_secs(STDIO_READ_TIMEOUT_SECS))).ok();
     let mut request = format!(
         "POST {path} HTTP/1.1\r\nHost: {host}:{port}\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nAuthorization: Bearer {token}\r\nContent-Length: {}\r\nConnection: close\r\n",
         body.len()
@@ -317,11 +386,68 @@ fn parse_http_response(raw: &[u8]) -> Result<(u16, HashMap<String, String>, Stri
             headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_string());
         }
     }
-    let mut body = &raw[split + 4..];
+    let raw_body = &raw[split + 4..];
+    let is_chunked = headers
+        .get("transfer-encoding")
+        .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"));
+    if is_chunked {
+        let decoded = decode_chunked(raw_body)?;
+        return Ok((status, headers, String::from_utf8_lossy(&decoded).trim().to_string()));
+    }
+    let mut body = raw_body;
     if let Some(len) = headers.get("content-length").and_then(|value| value.parse::<usize>().ok()) {
         if body.len() > len {
             body = &body[..len];
         }
     }
     Ok((status, headers, String::from_utf8_lossy(body).trim().to_string()))
+}
+
+fn decode_chunked(raw: &[u8]) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    let mut pos = 0;
+    while pos < raw.len() {
+        let Some(rel) = raw[pos..].windows(2).position(|w| w == b"\r\n") else {
+            break;
+        };
+        let size_line = std::str::from_utf8(&raw[pos..pos + rel])
+            .map_err(|_| "chunked 长度不是 UTF-8".to_string())?;
+        let hex = size_line.split(';').next().unwrap_or("").trim();
+        let size = usize::from_str_radix(hex, 16).map_err(|_| "chunked 长度非法".to_string())?;
+        pos += rel + 2;
+        if size == 0 {
+            break;
+        }
+        if pos + size > raw.len() {
+            return Err("chunked 响应体被截断".to_string());
+        }
+        out.extend_from_slice(&raw[pos..pos + size]);
+        pos += size;
+        if raw.get(pos..pos + 2) == Some(b"\r\n") {
+            pos += 2;
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_http_response_decodes_chunked_transfer_encoding() {
+        let raw = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n8\r\n{\"ok\":tr\r\n5\r\nue}\r\n\r\n0\r\n\r\n";
+        let (status, _, body) = parse_http_response(raw).expect("chunked response must parse");
+        assert_eq!(status, 200);
+        assert_eq!(body, "{\"ok\":true}");
+    }
+
+    #[test]
+    fn jsonrpc_bridge_error_preserves_request_id() {
+        let line = r#"{"jsonrpc":"2.0","id":42,"method":"tools/list"}"#;
+        let out: Value = serde_json::from_str(&jsonrpc_bridge_error(line, -32000, "down")).unwrap();
+        assert_eq!(out["id"], 42);
+        assert_eq!(out["error"]["code"], -32000);
+        assert_eq!(out["error"]["message"], "down");
+    }
 }

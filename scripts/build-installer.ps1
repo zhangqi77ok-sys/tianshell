@@ -10,9 +10,20 @@ Write-Host "=========================================" -ForegroundColor Cyan
 Write-Host " Building TianShell Release & Installer " -ForegroundColor Cyan
 Write-Host "=========================================" -ForegroundColor Cyan
 
-# 1. 编译 Release 二进制文件
+# 1. 同步构建前端并编译 Release 二进制文件
+if ((Test-Path (Join-Path $ProjectRoot "node_modules")) -and (Get-Command npm -ErrorAction SilentlyContinue)) {
+    Write-Host "[0/3] Rebuilding frontend UI assets via npm run build..." -ForegroundColor Yellow
+    npm run build
+    if ($LASTEXITCODE -ne 0) {
+        throw "Frontend build failed with exit code $LASTEXITCODE"
+    }
+}
+
 Write-Host "[1/3] Compiling release binaries via cargo..." -ForegroundColor Yellow
-cargo build --release
+cargo build --release --locked
+if ($LASTEXITCODE -ne 0) {
+    throw "Cargo release build failed with exit code $LASTEXITCODE"
+}
 
 $AppExe = Join-Path $ProjectRoot "target\release\tianshell.exe"
 $McpExe = Join-Path $ProjectRoot "target\release\tianshell-mcp.exe"
@@ -27,8 +38,9 @@ if (-not (Test-Path $McpExe)) {
 
 # 确保 WebView2Loader.dll 存在于 release 目录
 if (-not (Test-Path $LoaderDll)) {
-    $DllCandidates = Get-ChildItem -Path (Join-Path $ProjectRoot "target\release\build\webview2-com-sys") -Filter "WebView2Loader.dll" -Recurse | Where-Object { $_.FullName -like "*\x64\*" }
-    if ($DllCandidates) {
+    $DllCandidates = @(Get-ChildItem -Path (Join-Path $ProjectRoot "target\release\build") -Filter "WebView2Loader.dll" -Recurse -ErrorAction SilentlyContinue |
+        Where-Object { $_.FullName -like "*webview2-com-sys*\x64\*" -or $_.FullName -like "*webview2-com-sys*\out\x64\*" })
+    if ($DllCandidates.Count -gt 0) {
         Copy-Item $DllCandidates[0].FullName $LoaderDll -Force
     } else {
         $DebugDll = Join-Path $ProjectRoot "target\debug\WebView2Loader.dll"
@@ -50,10 +62,10 @@ Write-Host "  -> WebView2Loader.dll size: $((Get-Item $LoaderDll).Length / 1KB |
 Write-Host "[2/3] Locating NSIS compiler (makensis.exe)..." -ForegroundColor Yellow
 $NsisCandidates = @(
     "makensis",
-    "C:\Users\Admin\AppData\Local\NSIS\makensis.exe",
+    $(if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA "NSIS\makensis.exe" }),
     "C:\Program Files (x86)\NSIS\makensis.exe",
     "C:\Program Files\NSIS\makensis.exe"
-)
+) | Where-Object { $_ }
 
 $Makensis = $null
 foreach ($c in $NsisCandidates) {
@@ -76,6 +88,9 @@ Write-Host "  -> Found makensis at: $Makensis" -ForegroundColor Green
 Write-Host "[3/3] Compiling installer..." -ForegroundColor Yellow
 $NsiPath = Join-Path $ProjectRoot "installer\tianshell.nsi"
 & $Makensis /INPUTCHARSET UTF8 $NsiPath
+if ($LASTEXITCODE -ne 0) {
+    throw "NSIS packaging failed with exit code $LASTEXITCODE"
+}
 
 $CargoToml = Get-Content (Join-Path $ProjectRoot "Cargo.toml") -Raw
 if ($CargoToml -match 'version\s*=\s*"([^"]+)"') {

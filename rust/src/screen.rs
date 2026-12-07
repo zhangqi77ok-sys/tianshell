@@ -45,13 +45,29 @@ impl ShellKind {
         }
     }
 
+    /// 发送用户命令前的清行前缀，避免拼接到终端里尚未提交的脏输入。
+    pub fn clear_line_prefix(self) -> &'static str {
+        match self {
+            Self::PowerShell => "\u{1b}[1;5H\u{1b}[1;5F",
+            Self::Posix | Self::Fish => "\u{5}\u{15}",
+        }
+    }
+
+    /// 针对特定 Shell 对命令做前置清理：PowerShell 执行前清零 LASTEXITCODE，避免旧 exe 退出码污染本次 cmdlet 结果。
+    pub fn prepare_command(self, command: &str) -> String {
+        match self {
+            Self::PowerShell => format!("$global:LASTEXITCODE = $null; {command}"),
+            Self::Posix | Self::Fish => command.to_string(),
+        }
+    }
+
     pub fn trailer(self, nonce: &str) -> String {
         match self {
             Self::Posix => format!(
                 "__ts_ec=$?; printf '\\n__TS_END_{nonce}__ ec=%s cwd=%s\\n' \"$__ts_ec\" \"$PWD\""
             ),
             Self::PowerShell => format!(
-                "$global:__ts_ec = if ($null -ne $LASTEXITCODE) {{ $LASTEXITCODE }} elseif ($?) {{ 0 }} else {{ 1 }}; Write-Output \"__TS_END_{nonce}__ ec=$global:__ts_ec cwd=$((Get-Location).Path)\""
+                "$global:__ts_ok = $?; $global:__ts_ec = if ($null -ne $LASTEXITCODE) {{ $LASTEXITCODE }} elseif ($global:__ts_ok) {{ 0 }} else {{ 1 }}; Write-Output \"__TS_END_{nonce}__ ec=$global:__ts_ec cwd=$((Get-Location).Path)\""
             ),
             Self::Fish => format!(
                 "printf '\\n__TS_END_{nonce}__ ec=%s cwd=%s\\n' \"$status\" \"$PWD\""
@@ -79,6 +95,9 @@ enum EscMode {
     Esc,
     Csi,
     Osc,
+    OscEsc,
+    StringBody,
+    StringEsc,
 }
 
 impl Screen {
@@ -181,6 +200,7 @@ impl Screen {
             EscMode::Esc => match byte {
                 b'[' => self.mode = EscMode::Csi,
                 b']' => self.mode = EscMode::Osc,
+                b'P' | b'_' | b'^' | b'X' => self.mode = EscMode::StringBody,
                 _ => self.mode = EscMode::Normal,
             },
             EscMode::Csi => {
@@ -198,9 +218,24 @@ impl Screen {
                 }
             }
             EscMode::Osc => {
-                if byte == 0x07 || byte == 0x1b {
+                if byte == 0x07 {
                     self.mode = EscMode::Normal;
                     self.esc.clear();
+                } else if byte == 0x1b {
+                    self.mode = EscMode::OscEsc;
+                }
+            }
+            EscMode::OscEsc | EscMode::StringEsc => {
+                // 吞掉 ST (ESC \) 的尾部反斜杠，避免泄漏到可见文本；遇到其他字节则安全退出。
+                self.mode = EscMode::Normal;
+                self.esc.clear();
+                if byte != b'\\' {
+                    self.push_byte(byte);
+                }
+            }
+            EscMode::StringBody => {
+                if byte == 0x1b {
+                    self.mode = EscMode::StringEsc;
                 }
             }
         }
@@ -335,6 +370,8 @@ impl Screen {
     }
 
     fn put_char(&mut self, ch: char) {
+        // 即使单行长度达到网格上限 MAX_LINE，仍写入 log 防止超长输出截断后续 end marker。
+        self.push_log_char(ch);
         if self.col >= MAX_LINE {
             return;
         }
@@ -350,7 +387,6 @@ impl Screen {
         }
         *self.current() = chars.into_iter().collect();
         self.col += 1;
-        self.push_log_char(ch);
     }
 
     fn current(&mut self) -> &mut String {
@@ -519,12 +555,14 @@ pub fn parse_end_marker(text: &str, nonce: &str) -> Option<(i32, String)> {
     let key = format!("__TS_END_{nonce}__ ec=");
     let idx = text.rfind(&key)?;
     let rest = &text[idx + key.len()..];
-    let digits = rest.chars().take_while(|c| c.is_ascii_digit()).count();
+    let sign_len = usize::from(rest.starts_with('-'));
+    let digits = rest[sign_len..].chars().take_while(|c| c.is_ascii_digit()).count();
     if digits == 0 {
         return None;
     }
-    let exit_code: i32 = rest[..digits].parse().ok()?;
-    let after = rest[digits..].trim_start();
+    let num_end = sign_len + digits;
+    let exit_code: i32 = rest[..num_end].parse().ok()?;
+    let after = rest[num_end..].trim_start();
     let cwd = after.strip_prefix("cwd=")?.lines().next()?.trim();
     if cwd.is_empty() {
         return None;
@@ -648,6 +686,38 @@ mod tests {
         screen.ingest(&bytes[4..]);
         let (text, _) = screen.text(1000);
         assert!(text.contains(sample), "expected intact UTF-8 '{sample}', got: {text:?}");
+    }
+
+    #[test]
+    fn parse_end_marker_supports_negative_exit_code() {
+        let out = "fatal\n__TS_END_neg1__ ec=-1073741510 cwd=C:\\work\n";
+        let (code, cwd) = parse_end_marker(out, "neg1").expect("negative exit code must parse");
+        assert_eq!(code, -1073741510);
+        assert_eq!(cwd, "C:\\work");
+    }
+
+    #[test]
+    fn screen_preserves_log_beyond_max_line_and_strips_st_backslash() {
+        let mut screen = Screen::new();
+        screen.ingest(b"\x1b]0;WindowTitle\x1b\\clean");
+        let (text, _) = screen.text(1000);
+        assert_eq!(text.trim(), "clean", "ST terminator backslash must not leak: {text:?}");
+
+        let long_line = format!("{}__TS_END_ok1__ ec=0 cwd=/tmp\n", "a".repeat(MAX_LINE + 40));
+        screen.ingest(long_line.as_bytes());
+        let (log, _) = screen.since(0);
+        assert!(
+            parse_end_marker(&log, "ok1").is_some(),
+            "marker beyond MAX_LINE must still be preserved in log"
+        );
+    }
+
+    #[test]
+    fn powershell_prepare_command_resets_last_exit_code() {
+        let prepared = ShellKind::PowerShell.prepare_command("Get-Date");
+        assert!(prepared.contains("$global:LASTEXITCODE = $null"), "{prepared}");
+        assert!(prepared.contains("Get-Date"), "{prepared}");
+        assert_eq!(ShellKind::Posix.prepare_command("ls -la"), "ls -la");
     }
 
     #[test]

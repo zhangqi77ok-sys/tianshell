@@ -114,6 +114,21 @@ impl SideSsh {
         })
     }
 
+    /// 用于大文件上传/下载/打包等长耗时流式操作，不受 30 秒短请求墙钟上限限制，由调用方取消令牌控制终止。
+    pub fn call_unbounded<T: Send + 'static>(
+        &self,
+        op: impl FnOnce(&Session) -> T + Send + 'static,
+    ) -> Result<T, String> {
+        let (reply_tx, reply_rx) = mpsc::channel();
+        let job: SideJob = Box::new(move |session| {
+            let _ = reply_tx.send(op(session));
+        });
+        self.tx
+            .send(ActorMsg::Job(job))
+            .map_err(|_| "SSH 会话已经关闭".to_string())?;
+        reply_rx.recv().map_err(|_| "SSH 会话已经关闭".to_string())
+    }
+
     pub fn close(&self) {
         let _ = self.tx.send(ActorMsg::Close);
     }
@@ -477,5 +492,21 @@ mod tests {
             .call_with_timeout(Duration::from_millis(30), |_| ())
             .expect_err("stalled side actor should time out");
         assert!(err.contains("超时"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn side_call_unbounded_completes_when_actor_replies() {
+        let (tx, rx) = mpsc::channel::<ActorMsg<SideJob>>();
+        let side = SideSsh { tx };
+        std::thread::spawn(move || {
+            if let Ok(ActorMsg::Job(job)) = rx.recv() {
+                std::thread::sleep(Duration::from_millis(25));
+                if let Ok(sess) = Session::new() {
+                    job(&sess);
+                }
+            }
+        });
+        let value = side.call_unbounded(|_| 42usize).expect("unbounded call must succeed");
+        assert_eq!(value, 42);
     }
 }
