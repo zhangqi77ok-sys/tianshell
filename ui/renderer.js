@@ -7841,10 +7841,13 @@ WARNING: This link could potentially be dangerous`)) {
             this.closeContextMenus();
             return;
           }
-          const sftpPanel = document.getElementById("sftp-panel");
-          const isSftpVisible = sftpPanel && !sftpPanel.classList.contains("hidden");
-          if (!isSftpVisible) return;
+          const sftpPanel = document.getElementById("view-sftp");
           const activeEl = document.activeElement;
+          const inTerminal = Boolean(activeEl?.closest("#view-terminal, .xterm"));
+          const isSftpVisible = Boolean(
+            sftpPanel && (sftpPanel.offsetParent !== null || document.querySelector(".app")?.getAttribute("data-view") === "sftp")
+          );
+          if (!isSftpVisible || inTerminal) return;
           const isInputActive = activeEl && (activeEl.tagName === "INPUT" || activeEl.tagName === "TEXTAREA" || Boolean(activeEl.closest("dialog[open]")));
           if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "f") {
             if (!activeEl?.closest("dialog[open]") && this.filterInput && !this.filterInput.disabled) {
@@ -8394,9 +8397,10 @@ WARNING: This link could potentially be dangerous`)) {
         showToast("\u5F53\u524D\u7EC8\u7AEF\u4F1A\u8BDD\u5DF2\u65AD\u5F00", "error");
         return;
       }
-      sendQuickCommand(`cd "${dir}"
-`);
-      showToast(`\u5DF2\u5728\u7EC8\u7AEF\u6267\u884C: cd "${dir}"`);
+      const isPs = tab.info.shell === "powershell";
+      const cmd = isPs ? `Set-Location -LiteralPath '${dir.replace(/'/g, "''")}'` : `cd '${dir.replace(/'/g, "'\\''")}'`;
+      sendToActive(quickCommandInput(cmd, isPs ? "powershell" : "posix"));
+      showToast(`\u5DF2\u5728\u7EC8\u7AEF\u5207\u6362\u76EE\u5F55: ${dir}`);
     },
     toast: showToast,
     promptText,
@@ -8790,8 +8794,21 @@ ${op.command}`;
     const fit = new import_addon_fit.FitAddon();
     term.loadAddon(fit);
     term.attachCustomKeyEventHandler((event) => {
+      if (event.type !== "keydown") {
+        return true;
+      }
       if (event.ctrlKey || event.metaKey) {
-        if (event.key === "PageUp" || event.key === "PageDown" || event.key === "\\") {
+        const lower = event.key.toLowerCase();
+        if (event.key === "PageUp" || event.key === "PageDown" || event.key === "\\" || lower === "f" || lower === "v") {
+          return false;
+        }
+        if (lower === "c" && !event.shiftKey && term.hasSelection()) {
+          const sel = term.getSelection();
+          if (sel) {
+            void navigator.clipboard.writeText(sel).catch(() => {
+            });
+            term.clearSelection();
+          }
           return false;
         }
       }

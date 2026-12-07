@@ -1,0 +1,96 @@
+name: release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v0.0.1)'
+        required: true
+        default: 'v0.0.1'
+
+permissions:
+  contents: write
+
+jobs:
+  release-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Build and test frontend
+        shell: pwsh
+        run: |
+          npm ci
+          npm test
+          npm run typecheck
+          npm run build
+
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Run Rust tests
+        run: cargo test --locked
+
+      - name: Ensure NSIS is installed
+        shell: pwsh
+        run: |
+          if (-not (Get-Command makensis -ErrorAction SilentlyContinue) -and -not (Test-Path "C:\Program Files (x86)\NSIS\makensis.exe")) {
+            choco install nsis -y
+          }
+
+      - name: Build installer and portable zip
+        shell: pwsh
+        run: |
+          ./scripts/build-installer.ps1
+          ./scripts/package-windows.ps1
+
+      - name: Create or update GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_INPUT: ${{ inputs.tag }}
+        run: |
+          $tag = if ("${{ github.ref_type }}" -eq "tag") { "${{ github.ref_name }}" } else { $env:TAG_INPUT }
+          $version = $tag.TrimStart('v')
+          $installer = "target/TianShell-Setup-$version.exe"
+          $zip = "dist/windows/TianShell-windows.zip"
+          if (-not (Test-Path $installer)) {
+            throw "Installer not found: $installer"
+          }
+          if (-not (Test-Path $zip)) {
+            throw "Zip package not found: $zip"
+          }
+
+          $notes = @(
+            "## TianShell $tag 安全与稳定性更新",
+            "",
+            "### 核心安全加固",
+            "- 严格校验本地 HTTP Host 与 Origin（拒绝缺失 Host、Origin: null 与前缀仿冒域名），令牌比对采用常量时间算法。",
+            "- 首页 HTML 接入鉴权，阻止未授权访问与 DNS Rebinding 获取本地访问令牌；调试日志 URL Token 自动脱敏。",
+            "- SFTP「在终端打开当前目录」改为单引号安全转义并仅发送至当前激活标签；密码/口令提示行跳过命令历史落盘。",
+            "- 临时私钥文件采用独占创建并在释放时先覆写零再删除。",
+            "",
+            "### 可用性与稳定性提升",
+            "- 支持主机域名 DNS 解析连接；终端 Screen 缓冲升级为 UTF-8 增量解码，修复中文与 Emoji 乱码。",
+            "- 修复 Windows 终端 Ctrl+F / Ctrl+C / Ctrl+V 与 SFTP 面板快捷键。",
+            "- 为 SSH 会话启用 30s Keepalive 心跳与 30s 后台超时保护，修复隧道非阻塞写入部分写/WouldBlock 误断连。"
+          ) -join "`n"
+
+          $notesFile = Join-Path $env:RUNNER_TEMP "release-notes.md"
+          Set-Content -Path $notesFile -Value $notes -Encoding UTF8
+
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release edit $tag --title "TianShell $tag · 安全加固与稳定性增强" --notes-file $notesFile
+            gh release upload $tag $installer $zip --clobber
+          } else {
+            gh release create $tag $installer $zip --title "TianShell $tag · 安全加固与稳定性增强" --notes-file $notesFile
+          }
