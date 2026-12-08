@@ -171,6 +171,35 @@ export interface McpClientSyncItem {
   error?: string;
 }
 
+export type UpdatePhase =
+  | 'idle'
+  | 'checking'
+  | 'available'
+  | 'up_to_date'
+  | 'downloading'
+  | 'verifying'
+  | 'installing'
+  | 'error';
+
+export interface UpdateState {
+  currentVersion: string;
+  latestVersion?: string | null;
+  hasUpdate: boolean;
+  ignored: boolean;
+  canAutoInstall: boolean;
+  phase: UpdatePhase;
+  releaseName?: string | null;
+  notes: string;
+  publishedAt?: string | null;
+  htmlUrl?: string | null;
+  assetName?: string | null;
+  assetSize: number;
+  downloaded: number;
+  speedBps: number;
+  error?: string | null;
+  checkedAt?: number | null;
+}
+
 export interface AppSettings {
   theme: 'dark' | 'light';
   fontSize: number;
@@ -180,6 +209,7 @@ export interface AppSettings {
   mcpBlockDangerous?: boolean;
   downloadDir?: string;
   effectiveDownloadDir?: string;
+  ignoredUpdateVersion?: string;
 }
 
 export type IpcResult<T> = { ok: true; data: T } | { ok: false; error: string };

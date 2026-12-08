@@ -139,10 +139,17 @@
           </label>
           <button id="search-toggle" class="btn-tool term-only" type="button" title="在终端中查找 (Ctrl+F)">查找</button>
           <div class="nav-more-wrap">
-            <button id="nav-more" class="btn-tool" type="button" aria-haspopup="menu" aria-expanded="false">更多</button>
+            <button id="nav-more" class="btn-tool" type="button" aria-haspopup="menu" aria-expanded="false">
+              <span>更多</span>
+              <span id="nav-more-dot" class="nav-update-dot hidden" aria-hidden="true"></span>
+            </button>
             <div id="nav-more-menu" class="nav-more-menu" role="menu">
               <button id="theme-toggle" class="btn-tool" type="button" title="当前是暗色，点击改成亮色">暗色</button>
               <button id="open-settings" class="btn-tool" type="button" title="外观与监控设置">设置</button>
+              <button id="check-update-btn" class="btn-tool nav-update-btn" type="button" title="检查 TianShell 新版本">
+                <span id="check-update-label">检查更新</span>
+                <span id="nav-update-dot" class="nav-update-dot hidden" aria-hidden="true"></span>
+              </button>
             </div>
           </div>
           <!-- 沉浸式窗口三钮 (仅桌面端生效，位于右侧符合 Windows 习惯) -->
@@ -560,6 +567,52 @@
           <button type="submit" id="confirm-paste-btn" class="primary">确认粘贴</button>
         </div>
       </form>
+    </dialog>
+
+    <!-- 自动更新弹窗（展示版本对比、更新内容、实时下载进度与忽略/立即更新操作） -->
+    <dialog id="update-dialog" class="update-dialog" aria-labelledby="update-dialog-title">
+      <div class="update-dialog-shell">
+        <header class="update-head">
+          <div class="update-head-main">
+            <div class="update-title-row">
+              <h2 id="update-dialog-title">发现新版本</h2>
+              <span id="update-date" class="update-date mono hidden"></span>
+            </div>
+            <div class="update-ver-row mono">
+              <span id="update-cur-ver" class="update-ver-pill current">v0.0.2</span>
+              <span class="update-ver-arrow" aria-hidden="true">→</span>
+              <span id="update-new-ver" class="update-ver-pill next">v0.0.3</span>
+              <span id="update-asset-size" class="update-size-chip hidden"></span>
+            </div>
+          </div>
+          <button type="button" id="update-close-btn" class="tx-icon-close" title="稍后提醒（本次关闭）" aria-label="关闭更新弹窗">✕</button>
+        </header>
+
+        <p id="update-release-name" class="update-release-name hidden"></p>
+        <div id="update-notes" class="update-notes-card" role="region" aria-label="更新内容"></div>
+
+        <div id="update-progress-box" class="update-progress-box hidden" aria-live="polite">
+          <div class="update-progress-head">
+            <span id="update-progress-label" class="update-progress-label">正在下载安装包…</span>
+            <span id="update-progress-meta" class="update-progress-meta mono"></span>
+          </div>
+          <div class="update-progress-track">
+            <div id="update-progress-fill" class="update-progress-fill" style="width: 0%"></div>
+          </div>
+        </div>
+
+        <div id="update-error-box" class="update-error-box hidden" role="alert">
+          <span id="update-error-text"></span>
+        </div>
+
+        <footer class="update-dialog-actions">
+          <a id="update-manual-link" class="update-manual-link hidden" href="#" target="_blank" rel="noopener noreferrer">前往 GitHub 查看</a>
+          <div class="update-action-group">
+            <button type="button" id="update-ignore-btn">忽略</button>
+            <button type="button" id="update-action-btn" class="primary">立即更新</button>
+          </div>
+        </footer>
+      </div>
     </dialog>
 
     <!-- SFTP 文件与空白区右键上下文菜单 -->

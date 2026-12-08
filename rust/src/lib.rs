@@ -26,6 +26,7 @@ pub mod terminal;
 pub mod transfer;
 pub mod tunnel;
 pub mod types;
+pub mod updater;
 pub mod util;
 pub mod vault;
 pub mod icon_data;

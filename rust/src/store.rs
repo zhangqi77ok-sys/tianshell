@@ -532,6 +532,13 @@ impl SettingsStore {
             }
             next.download_dir = trimmed.to_string();
         }
+        if let Some(ignored) = patch.get("ignoredUpdateVersion").and_then(|v| v.as_str()) {
+            let clean = crate::updater::normalize_version(ignored);
+            if clean.chars().count() > 64 {
+                return Err(StoreError::Invalid("忽略的版本号格式无效".into()));
+            }
+            next.ignored_update_version = clean;
+        }
         self.update(next)
     }
 }
@@ -630,6 +637,7 @@ fn normalize_settings(mut settings: AppSettings) -> AppSettings {
         settings.mcp_policy = "full".into();
     }
     settings.download_dir = settings.download_dir.trim().to_string();
+    settings.ignored_update_version = crate::updater::normalize_version(&settings.ignored_update_version);
     settings
 }
 

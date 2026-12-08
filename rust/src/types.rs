@@ -169,6 +169,8 @@ pub struct AppSettings {
     pub mcp_block_dangerous: bool,
     #[serde(default, rename = "downloadDir")]
     pub download_dir: String,
+    #[serde(default, rename = "ignoredUpdateVersion")]
+    pub ignored_update_version: String,
 }
 
 impl Default for AppSettings {
@@ -181,6 +183,7 @@ impl Default for AppSettings {
             mcp_policy: default_mcp_policy(),
             mcp_block_dangerous: true,
             download_dir: String::new(),
+            ignored_update_version: String::new(),
         }
     }
 }

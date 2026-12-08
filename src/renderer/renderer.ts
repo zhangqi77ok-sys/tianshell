@@ -2,7 +2,7 @@ import { FitAddon } from '@xterm/addon-fit';
 import { Terminal } from '@xterm/xterm';
 import '@xterm/xterm/css/xterm.css';
 import './styles.css';
-import type { ConnectInfo, McpClientSyncItem, McpPolicy, ServerMetrics, TransferTask } from '../shared/types.js';
+import type { ConnectInfo, McpClientSyncItem, McpPolicy, ServerMetrics, TransferTask, UpdateState } from '../shared/types.js';
 import { connectWs, resolveClientToken, webApi } from './api-client.js';
 import { HostTreeController } from './host-tree.js';
 import { MonitorAndToolsController } from './monitor-panel.js';
@@ -29,6 +29,7 @@ import {
 } from './session-logic.js';
 import { SftpController } from './sftp-panel.js';
 import { resolveSplitVisibility } from './sftp-split-logic.js';
+import { UpdateDialogController } from './update-dialog.js';
 
 interface TabState {
   info: ConnectInfo & { hostId?: string };
@@ -276,6 +277,8 @@ const treeCtrl = new HostTreeController({
   },
 });
 
+const updateCtrl = new UpdateDialogController({ toast: showToast });
+
 const monCtrl = new MonitorAndToolsController({
   onFillCommand: (cmd) => fillCommand(cmd),
   getHosts: () => treeCtrl.hosts,
@@ -312,6 +315,8 @@ function handleWsEvent(msg: Record<string, unknown>): void {
     void refreshLive(String(msg.kind || 'disk'));
   } else if (type === 'transfer:progress') {
     sftpCtrl.onTransferProgress(msg.task as TransferTask);
+  } else if (type === 'update:state' && msg.state && typeof msg.state === 'object') {
+    updateCtrl.onUpdateEvent(msg.state as UpdateState);
   } else if (type === 'mcp:activity') {
     handleMcpActivity(msg);
   }
@@ -1647,6 +1652,11 @@ function bindGlobalUi(): void {
     setDlg.showModal();
     moreWrap?.classList.remove('open');
   });
+  document.getElementById('check-update-btn')?.addEventListener('click', () => {
+    moreWrap?.classList.remove('open');
+    moreBtn?.setAttribute('aria-expanded', 'false');
+    void updateCtrl.checkManually();
+  });
   document.getElementById('cancel-settings')?.addEventListener('click', () => setDlg.close());
   document.getElementById('pick-download-dir')?.addEventListener('click', async () => {
     const dlInput = document.getElementById('set-download-dir') as HTMLInputElement | null;
@@ -2030,6 +2040,7 @@ async function boot(): Promise<void> {
   }
   await refreshLive('disk');
   void renderQuickOpsBar();
+  updateCtrl.scheduleStartupCheck();
 }
 
 void boot();

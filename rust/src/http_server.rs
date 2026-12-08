@@ -47,6 +47,10 @@ use crate::transfer::{
 };
 use crate::types::{effective_download_dir, AppSettings};
 use crate::tunnel::TunnelManager;
+use crate::updater::{
+    default_updates_dir, download_and_verify_installer, launch_detached_silent_installer,
+    normalize_version, DownloadErr, UpdateManager,
+};
 use crate::util::{hex_encode, restrict_user_dir, restrict_user_file};
 use crate::vault::load_or_create_master_key;
 
@@ -144,6 +148,7 @@ pub fn start_workbench(options: ServerOptions) -> Result<RunningServer, String> 
         download_grants: Arc::new(std::sync::Mutex::new(DownloadGrants::new())),
         sse: Arc::new(SseHub::default()),
         mcp_sessions: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
+        updater: Arc::new(UpdateManager::new(default_updates_dir())),
         stopping: Arc::new(std::sync::atomic::AtomicBool::new(false)),
     };
     spawn_catalog_watch(state.clone());
@@ -281,6 +286,11 @@ fn router(state: AppState) -> Router {
         .route("/api/local/pick-dir", post(pick_local_dir))
         .route("/api/local/open", post(open_local_path))
         .route("/api/local/open-download-dir", post(open_download_dir))
+        .route("/api/update/status", get(get_update_status))
+        .route("/api/update/check", post(check_update))
+        .route("/api/update/ignore", post(ignore_update))
+        .route("/api/update/install", post(install_update))
+        .route("/api/update/cancel", post(cancel_update))
         .route("/api/mcp/cursor", post(write_cursor_mcp))
         .route("/api/mcp/sync-all", post(sync_all_mcp))
         // SFTP 上传走独立连接池 + O(1) 滑动窗口流式管道，单独禁用请求体体积上限，支持任意大小与并行分片续传。
@@ -2366,6 +2376,117 @@ async fn sync_all_mcp(_auth: Authed, State(state): State<AppState>) -> Response 
     let url = format!("http://127.0.0.1:{port}/mcp");
     let synced = sync_detected_mcp_clients(&url, &state.token);
     json_ok(json!({ "synced": synced }))
+}
+
+/// 获取当前应用版本与最近一次自动更新检查/下载状态。
+async fn get_update_status(_auth: Authed, State(state): State<AppState>) -> Response {
+    let ignored = lock(&state.settings).get().ignored_update_version.clone();
+    json_ok(json!(state.updater.snapshot(&ignored)))
+}
+
+/// 主动向 GitHub Releases 检查是否存在新版本，并将结果同步至内存快照。
+async fn check_update(_auth: Authed, State(state): State<AppState>) -> Response {
+    let ignored = lock(&state.settings).get().ignored_update_version.clone();
+    let updater = state.updater.clone();
+    match block(move || updater.check_latest(&ignored)).await {
+        Ok(snapshot) => {
+            state.hub.broadcast(json!({ "type": "update:state", "state": snapshot }));
+            json_ok(json!(snapshot))
+        }
+        Err(err) => json_err(StatusCode::BAD_GATEWAY, err),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct IgnoreUpdateBody {
+    version: Option<String>,
+}
+
+/// 忽略指定更新版本（持久化到 settings.json，继续使用当前版本直至更高版本发布）。
+async fn ignore_update(
+    _auth: Authed,
+    State(state): State<AppState>,
+    Json(body): Json<IgnoreUpdateBody>,
+) -> Response {
+    let raw = body.version.unwrap_or_default();
+    let clean = normalize_version(&raw);
+    if clean.is_empty() {
+        return json_err(StatusCode::BAD_REQUEST, "请提供要忽略的版本号");
+    }
+    let patch = json!({ "ignoredUpdateVersion": clean });
+    if let Err(err) = lock(&state.settings).apply_patch(&patch) {
+        return json_err(StatusCode::BAD_REQUEST, err.to_string());
+    }
+    let snapshot = state.updater.mark_ignored(&clean);
+    state.hub.broadcast(json!({ "type": "update:state", "state": snapshot }));
+    json_ok(json!(snapshot))
+}
+
+/// 启动后台安装包下载、完整性校验与 Windows 脱离进程树静默安装重启。
+async fn install_update(_auth: Authed, State(state): State<AppState>) -> Response {
+    let job = match state.updater.begin_install() {
+        Ok(job) => job,
+        Err(err) => return json_err(StatusCode::BAD_REQUEST, err),
+    };
+    let initial = job.snapshot.clone();
+    state.hub.broadcast(json!({ "type": "update:state", "state": initial }));
+    let bg_state = state.clone();
+    if let Err(err) = std::thread::Builder::new()
+        .name("tianshell-updater".into())
+        .spawn(move || run_update_install_worker(bg_state, job))
+    {
+        let msg = format!("无法启动更新下载线程: {err}");
+        let snap = state.updater.transition("error", Some(msg.clone()), true);
+        state.hub.broadcast(json!({ "type": "update:state", "state": snap }));
+        return json_err(StatusCode::INTERNAL_SERVER_ERROR, msg);
+    }
+    json_ok(json!(initial))
+}
+
+fn run_update_install_worker(state: AppState, job: crate::updater::InstallJob) {
+    let outcome = download_and_verify_installer(
+        &job,
+        |downloaded, speed_bps| {
+            let snap = state.updater.update_progress(downloaded, speed_bps);
+            state.hub.broadcast(json!({ "type": "update:state", "state": snap }));
+        },
+        || {
+            let snap = state.updater.transition("verifying", None, false);
+            state.hub.broadcast(json!({ "type": "update:state", "state": snap }));
+        },
+    );
+    match outcome {
+        Ok(installer_path) => {
+            if let Err(err) = launch_detached_silent_installer(&installer_path) {
+                let snap = state.updater.transition("error", Some(err), true);
+                state.hub.broadcast(json!({ "type": "update:state", "state": snap }));
+                return;
+            }
+            let snap = state.updater.transition("installing", None, true);
+            state.hub.broadcast(json!({ "type": "update:state", "state": snap }));
+            // 留出时间让 WebSocket 将「正在安装并重启」状态送达前端，再优雅释放端口与会话退出
+            std::thread::sleep(Duration::from_millis(450));
+            state.stopping.store(true, Ordering::Relaxed);
+            state.hub.close_all();
+            state.tunnels.stop_all();
+            remove_runtime(&state.data_dir, std::process::id());
+            std::process::exit(0);
+        }
+        Err(DownloadErr::Cancelled) => {
+            let snap = state.updater.transition("available", None, true);
+            state.hub.broadcast(json!({ "type": "update:state", "state": snap }));
+        }
+        Err(DownloadErr::Failed(err)) => {
+            let snap = state.updater.transition("error", Some(err), true);
+            state.hub.broadcast(json!({ "type": "update:state", "state": snap }));
+        }
+    }
+}
+
+/// 取消正在进行的更新包下载。
+async fn cancel_update(_auth: Authed, State(state): State<AppState>) -> Response {
+    let cancelled = state.updater.cancel_install();
+    json_ok(json!({ "cancelled": cancelled }))
 }
 
 fn render_index(token: &str) -> String {

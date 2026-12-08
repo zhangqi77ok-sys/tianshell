@@ -85,18 +85,18 @@ if (-not $Makensis) {
 Write-Host "  -> Found makensis at: $Makensis" -ForegroundColor Green
 
 # 3. 执行 NSIS 打包
-Write-Host "[3/3] Compiling installer..." -ForegroundColor Yellow
-$NsiPath = Join-Path $ProjectRoot "installer\tianshell.nsi"
-& $Makensis /INPUTCHARSET UTF8 $NsiPath
-if ($LASTEXITCODE -ne 0) {
-    throw "NSIS packaging failed with exit code $LASTEXITCODE"
-}
-
 $CargoToml = Get-Content (Join-Path $ProjectRoot "Cargo.toml") -Raw
 if ($CargoToml -match 'version\s*=\s*"([^"]+)"') {
     $Version = $matches[1]
 } else {
-    $Version = "0.0.1"
+    $Version = "0.0.2"
+}
+
+Write-Host "[3/3] Compiling installer (v$Version)..." -ForegroundColor Yellow
+$NsiPath = Join-Path $ProjectRoot "installer\tianshell.nsi"
+& $Makensis /INPUTCHARSET UTF8 "/DPRODUCT_VERSION=$Version" $NsiPath
+if ($LASTEXITCODE -ne 0) {
+    throw "NSIS packaging failed with exit code $LASTEXITCODE"
 }
 
 $InstallerPath = Join-Path $ProjectRoot "target\TianShell-Setup-$Version.exe"
@@ -104,9 +104,14 @@ if (-not (Test-Path $InstallerPath)) {
     throw "Installer generation failed: $InstallerPath not found"
 }
 
+$Sha256 = (Get-FileHash -Path $InstallerPath -Algorithm SHA256).Hash.ToLowerInvariant()
+$Sha256Path = "$InstallerPath.sha256"
+Set-Content -Path $Sha256Path -Value "$Sha256  $(Split-Path -Leaf $InstallerPath)" -Encoding ASCII
+
 $InstallerSize = (Get-Item $InstallerPath).Length
 Write-Host "=========================================" -ForegroundColor Green
 Write-Host " SUCCESS! Installer generated: " -ForegroundColor Green
 Write-Host " File: $InstallerPath" -ForegroundColor White
 Write-Host " Size: $('{0:N2} MB' -f ($InstallerSize / 1MB)) ($InstallerSize bytes)" -ForegroundColor White
+Write-Host " SHA256: $Sha256 ($Sha256Path)" -ForegroundColor White
 Write-Host "=========================================" -ForegroundColor Green

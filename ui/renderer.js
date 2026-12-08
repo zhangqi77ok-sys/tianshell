@@ -6272,7 +6272,15 @@ WARNING: This link could potentially be dangerous`)) {
       { method: "DELETE" }
     ),
     cancelTransfer: (tid) => apiRequest(`/api/transfers/${encodeURIComponent(tid)}/cancel`, { method: "POST" }),
-    mcpInfo: () => apiRequest("/api/mcp")
+    mcpInfo: () => apiRequest("/api/mcp"),
+    getUpdateStatus: () => apiRequest("/api/update/status"),
+    checkUpdate: () => apiRequest("/api/update/check", { method: "POST", body: JSON.stringify({}) }),
+    ignoreUpdate: (version) => apiRequest("/api/update/ignore", {
+      method: "POST",
+      body: JSON.stringify({ version })
+    }),
+    installUpdate: () => apiRequest("/api/update/install", { method: "POST", body: JSON.stringify({}) }),
+    cancelUpdate: () => apiRequest("/api/update/cancel", { method: "POST", body: JSON.stringify({}) })
   };
   function connectWs(onEvent, onOpen) {
     let socket = null;
@@ -9046,6 +9054,399 @@ WARNING: This link could potentially be dangerous`)) {
     }
   }
 
+  // src/renderer/update-logic.ts
+  function shouldAutoShowUpdateDialog(state, dismissedInSession) {
+    if (!state.hasUpdate || state.ignored || !state.latestVersion) return false;
+    if (state.latestVersion === dismissedInSession) return false;
+    return state.phase === "available";
+  }
+  function formatVersionTag(ver) {
+    const clean = (ver || "").trim().replace(/^[vV]+/, "");
+    return clean ? `v${clean}` : "\u2014";
+  }
+  function formatReleaseDate(iso) {
+    if (!iso) return "";
+    const match = /^(\d{4}-\d{2}-\d{2})/.exec(iso.trim());
+    return match ? match[1] : "";
+  }
+  function computeUpdatePercent(downloaded, total) {
+    if (!Number.isFinite(total) || total <= 0) return null;
+    const pct = Math.round(Math.max(0, downloaded) / total * 100);
+    return Math.max(0, Math.min(100, pct));
+  }
+  function parseInlineSegments(line) {
+    const out = [];
+    const tokenRe = /(`[^`\n]+`|\*\*[^*\n]+\*\*)/g;
+    let last = 0;
+    let m;
+    while ((m = tokenRe.exec(line)) !== null) {
+      if (m.index > last) {
+        out.push({ kind: "text", text: line.slice(last, m.index) });
+      }
+      const token = m[0];
+      if (token.startsWith("`") && token.endsWith("`")) {
+        out.push({ kind: "code", text: token.slice(1, -1) });
+      } else if (token.startsWith("**") && token.endsWith("**")) {
+        out.push({ kind: "bold", text: token.slice(2, -2) });
+      }
+      last = m.index + token.length;
+    }
+    if (last < line.length) {
+      out.push({ kind: "text", text: line.slice(last) });
+    }
+    return out.length ? out : [{ kind: "text", text: line }];
+  }
+  function parseReleaseNotesBlocks(markdown) {
+    const text = (markdown || "").replace(/\r\n/g, "\n").trim();
+    if (!text) return [];
+    const blocks = [];
+    for (const rawLine of text.split("\n")) {
+      const line = rawLine.trim();
+      if (!line) continue;
+      const heading = /^(#{1,4})\s+(.+)$/.exec(line);
+      if (heading) {
+        blocks.push({ kind: "heading", level: heading[1].length, text: heading[2].trim() });
+        continue;
+      }
+      const bullet = /^[-*•]\s+(.+)$/.exec(line);
+      if (bullet) {
+        blocks.push({ kind: "list-item", segments: parseInlineSegments(bullet[1].trim()) });
+        continue;
+      }
+      blocks.push({ kind: "paragraph", segments: parseInlineSegments(line) });
+    }
+    return blocks;
+  }
+
+  // src/renderer/update-dialog.ts
+  var STARTUP_CHECK_DELAY_MS = 2500;
+  var UpdateDialogController = class {
+    deps;
+    state = null;
+    dismissedVersion = null;
+    manualChecking = false;
+    startupTimer = null;
+    dialog;
+    titleEl;
+    dateEl;
+    curVerEl;
+    newVerEl;
+    sizeEl;
+    releaseNameEl;
+    notesEl;
+    progressBox;
+    progressLabel;
+    progressMeta;
+    progressFill;
+    errorBox;
+    errorText;
+    manualLink;
+    closeBtn;
+    ignoreBtn;
+    actionBtn;
+    moreDot;
+    menuDot;
+    menuLabel;
+    constructor(deps) {
+      this.deps = deps;
+      this.dialog = document.getElementById("update-dialog");
+      this.titleEl = document.getElementById("update-dialog-title");
+      this.dateEl = document.getElementById("update-date");
+      this.curVerEl = document.getElementById("update-cur-ver");
+      this.newVerEl = document.getElementById("update-new-ver");
+      this.sizeEl = document.getElementById("update-asset-size");
+      this.releaseNameEl = document.getElementById("update-release-name");
+      this.notesEl = document.getElementById("update-notes");
+      this.progressBox = document.getElementById("update-progress-box");
+      this.progressLabel = document.getElementById("update-progress-label");
+      this.progressMeta = document.getElementById("update-progress-meta");
+      this.progressFill = document.getElementById("update-progress-fill");
+      this.errorBox = document.getElementById("update-error-box");
+      this.errorText = document.getElementById("update-error-text");
+      this.manualLink = document.getElementById("update-manual-link");
+      this.closeBtn = document.getElementById("update-close-btn");
+      this.ignoreBtn = document.getElementById("update-ignore-btn");
+      this.actionBtn = document.getElementById("update-action-btn");
+      this.moreDot = document.getElementById("nav-more-dot");
+      this.menuDot = document.getElementById("nav-update-dot");
+      this.menuLabel = document.getElementById("check-update-label");
+      this.bindEvents();
+    }
+    bindEvents() {
+      this.closeBtn?.addEventListener("click", () => this.dismissForSession());
+      this.dialog?.addEventListener("cancel", (event) => {
+        event.preventDefault();
+        this.dismissForSession();
+      });
+      this.ignoreBtn?.addEventListener("click", () => void this.handleIgnore());
+      this.actionBtn?.addEventListener("click", () => void this.handlePrimaryAction());
+    }
+    /** 启动后延迟后台静默检查更新，不阻塞终端首屏渲染。 */
+    scheduleStartupCheck() {
+      void webApi.getUpdateStatus().then((snap) => {
+        this.applyState(snap, false);
+      }).catch(() => {
+      });
+      if (this.startupTimer !== null) window.clearTimeout(this.startupTimer);
+      this.startupTimer = window.setTimeout(() => {
+        this.startupTimer = null;
+        void this.runCheck(false);
+      }, STARTUP_CHECK_DELAY_MS);
+    }
+    /** 用户手动点击「检查更新」时触发，无论该版本是否被忽略都会展示更新弹窗或结果提示。 */
+    async checkManually() {
+      if (this.manualChecking) return;
+      this.manualChecking = true;
+      try {
+        await this.runCheck(true);
+      } finally {
+        this.manualChecking = false;
+      }
+    }
+    /** 接收后端 WebSocket 推送的实时下载进度与安装阶段状态。 */
+    onUpdateEvent(next) {
+      this.applyState(next, false);
+    }
+    async runCheck(manual) {
+      if (manual) this.deps.toast("\u6B63\u5728\u68C0\u67E5\u65B0\u7248\u672C\u2026");
+      try {
+        const snap = await webApi.checkUpdate();
+        this.applyState(snap, manual);
+        if (manual) {
+          if (snap.hasUpdate) {
+            this.openDialog();
+          } else {
+            this.deps.toast(`\u5F53\u524D\u5DF2\u662F\u6700\u65B0\u7248\u672C (${formatVersionTag(snap.currentVersion)})`);
+          }
+        } else if (shouldAutoShowUpdateDialog(snap, this.dismissedVersion)) {
+          this.openDialog();
+        }
+      } catch (err) {
+        if (manual) {
+          this.deps.toast(err instanceof Error ? err.message : "\u68C0\u67E5\u66F4\u65B0\u5931\u8D25\uFF0C\u8BF7\u68C0\u67E5\u7F51\u7EDC\u8FDE\u63A5", "error");
+        }
+      }
+    }
+    applyState(next, forceRender) {
+      this.state = next;
+      const showDot = Boolean(next.hasUpdate);
+      this.moreDot?.classList.toggle("hidden", !showDot);
+      this.menuDot?.classList.toggle("hidden", !showDot);
+      if (this.menuLabel) {
+        const curTag = formatVersionTag(next.currentVersion);
+        this.menuLabel.textContent = next.hasUpdate && next.latestVersion ? `\u53D1\u73B0\u65B0\u7248\u672C ${formatVersionTag(next.latestVersion)}` : `\u68C0\u67E5\u66F4\u65B0 (${curTag})`;
+      }
+      if (this.dialog?.open || forceRender) {
+        this.renderDialog(next);
+      }
+    }
+    openDialog() {
+      if (!this.dialog || !this.state) return;
+      this.renderDialog(this.state);
+      if (!this.dialog.open) this.dialog.showModal();
+    }
+    dismissForSession() {
+      const phase = this.state?.phase;
+      if (phase === "verifying" || phase === "installing") return;
+      if (phase === "downloading") {
+        this.deps.toast("\u5B89\u88C5\u5305\u6B63\u5728\u4E0B\u8F7D\u4E2D\uFF0C\u5982\u9700\u9000\u51FA\u8BF7\u5148\u70B9\u51FB\u300C\u53D6\u6D88\u4E0B\u8F7D\u300D");
+        return;
+      }
+      if (this.state?.latestVersion) {
+        this.dismissedVersion = this.state.latestVersion;
+      }
+      if (this.dialog?.open) this.dialog.close();
+    }
+    async handleIgnore() {
+      const ver = this.state?.latestVersion;
+      if (!ver) {
+        if (this.dialog?.open) this.dialog.close();
+        return;
+      }
+      if (this.ignoreBtn) this.ignoreBtn.disabled = true;
+      try {
+        const snap = await webApi.ignoreUpdate(ver);
+        this.state = snap;
+        this.dismissedVersion = ver;
+        if (this.dialog?.open) this.dialog.close();
+        this.deps.toast(`\u5DF2\u5FFD\u7565 ${formatVersionTag(ver)}\uFF0C\u5C06\u7EE7\u7EED\u4F7F\u7528\u5F53\u524D\u7248\u672C`);
+      } catch (err) {
+        this.deps.toast(err instanceof Error ? err.message : "\u4FDD\u5B58\u5FFD\u7565\u72B6\u6001\u5931\u8D25", "error");
+      } finally {
+        if (this.ignoreBtn) this.ignoreBtn.disabled = false;
+      }
+    }
+    async handlePrimaryAction() {
+      if (!this.state) return;
+      if (this.state.phase === "downloading") {
+        try {
+          await webApi.cancelUpdate();
+          this.deps.toast("\u5DF2\u53D6\u6D88\u5B89\u88C5\u5305\u4E0B\u8F7D");
+        } catch (err) {
+          this.deps.toast(err instanceof Error ? err.message : "\u53D6\u6D88\u4E0B\u8F7D\u5931\u8D25", "error");
+        }
+        return;
+      }
+      if (!this.state.canAutoInstall) {
+        if (this.state.htmlUrl) window.open(this.state.htmlUrl, "_blank", "noopener,noreferrer");
+        return;
+      }
+      if (this.actionBtn) this.actionBtn.disabled = true;
+      try {
+        const snap = await webApi.installUpdate();
+        this.applyState(snap, true);
+      } catch (err) {
+        this.deps.toast(err instanceof Error ? err.message : "\u542F\u52A8\u81EA\u52A8\u66F4\u65B0\u5931\u8D25", "error");
+        if (this.state) this.renderDialog(this.state);
+      }
+    }
+    renderDialog(s) {
+      if (this.titleEl) {
+        this.titleEl.textContent = s.phase === "installing" ? "\u6B63\u5728\u5B89\u88C5\u66F4\u65B0" : s.phase === "downloading" || s.phase === "verifying" ? "\u6B63\u5728\u4E0B\u8F7D\u65B0\u7248\u672C" : "\u53D1\u73B0\u65B0\u7248\u672C";
+      }
+      if (this.curVerEl) this.curVerEl.textContent = formatVersionTag(s.currentVersion);
+      if (this.newVerEl) this.newVerEl.textContent = formatVersionTag(s.latestVersion);
+      const dateStr = formatReleaseDate(s.publishedAt);
+      if (this.dateEl) {
+        this.dateEl.textContent = dateStr ? `\u53D1\u5E03\u4E8E ${dateStr}` : "";
+        this.dateEl.classList.toggle("hidden", !dateStr);
+      }
+      if (this.sizeEl) {
+        const hasSize = s.assetSize > 0;
+        this.sizeEl.textContent = hasSize ? formatBytes(s.assetSize) : "";
+        this.sizeEl.classList.toggle("hidden", !hasSize);
+      }
+      if (this.releaseNameEl) {
+        const title = (s.releaseName || "").trim();
+        this.releaseNameEl.textContent = title;
+        this.releaseNameEl.classList.toggle("hidden", !title);
+      }
+      this.renderNotes(s.notes);
+      this.renderProgressAndButtons(s);
+      if (this.manualLink) {
+        const url = (s.htmlUrl || "").trim();
+        const safe = url.startsWith("https://github.com/zhangqi77ok-sys/tianshell/releases");
+        this.manualLink.classList.toggle("hidden", !safe);
+        if (safe) this.manualLink.href = url;
+      }
+    }
+    renderNotes(markdown) {
+      if (!this.notesEl) return;
+      this.notesEl.textContent = "";
+      const blocks = parseReleaseNotesBlocks(markdown);
+      if (!blocks.length) {
+        const empty = document.createElement("p");
+        empty.className = "update-notes-empty";
+        empty.textContent = "\u8BE5\u7248\u672C\u672A\u586B\u5199\u8BE6\u7EC6\u66F4\u65B0\u8BF4\u660E\uFF0C\u53EF\u76F4\u63A5\u70B9\u51FB\u300C\u7ACB\u5373\u66F4\u65B0\u300D\u4F53\u9A8C\u6700\u65B0\u529F\u80FD\u4E0E\u4FEE\u590D\u3002";
+        this.notesEl.appendChild(empty);
+        return;
+      }
+      let activeList = null;
+      for (const block of blocks) {
+        if (block.kind === "list-item") {
+          if (!activeList) {
+            activeList = document.createElement("ul");
+            activeList.className = "update-notes-list";
+            this.notesEl.appendChild(activeList);
+          }
+          const li = document.createElement("li");
+          appendInlineSegments(li, block.segments);
+          activeList.appendChild(li);
+          continue;
+        }
+        activeList = null;
+        if (block.kind === "heading") {
+          const h = document.createElement("div");
+          h.className = `update-notes-h level-${Math.min(3, block.level)}`;
+          h.textContent = block.text;
+          this.notesEl.appendChild(h);
+        } else {
+          const p = document.createElement("p");
+          p.className = "update-notes-p";
+          appendInlineSegments(p, block.segments);
+          this.notesEl.appendChild(p);
+        }
+      }
+    }
+    renderProgressAndButtons(s) {
+      const busy = s.phase === "downloading" || s.phase === "verifying" || s.phase === "installing";
+      this.progressBox?.classList.toggle("hidden", !busy);
+      if (busy) {
+        const pct = computeUpdatePercent(s.downloaded, s.assetSize);
+        if (this.progressLabel) {
+          this.progressLabel.textContent = s.phase === "verifying" ? "\u6B63\u5728\u6821\u9A8C\u5B89\u88C5\u5305\u5B8C\u6574\u6027 (SHA-256)\u2026" : s.phase === "installing" ? "\u6821\u9A8C\u901A\u8FC7\uFF0C\u6B63\u5728\u542F\u52A8\u9759\u9ED8\u8986\u76D6\u5B89\u88C5\u5E76\u81EA\u52A8\u91CD\u542F\u2026" : `\u6B63\u5728\u4E0B\u8F7D ${s.assetName || "\u5B89\u88C5\u5305"}\u2026`;
+        }
+        if (this.progressMeta) {
+          if (s.phase === "downloading") {
+            const parts = [];
+            if (pct !== null) parts.push(`${pct}%`);
+            parts.push(s.assetSize > 0 ? `${formatBytes(s.downloaded)} / ${formatBytes(s.assetSize)}` : formatBytes(s.downloaded));
+            if (s.speedBps > 0) parts.push(formatSpeed(s.speedBps));
+            this.progressMeta.textContent = parts.join(" \xB7 ");
+          } else {
+            this.progressMeta.textContent = s.phase === "installing" ? "\u5373\u5C06\u91CD\u542F" : "\u6821\u9A8C\u4E2D";
+          }
+        }
+        if (this.progressFill) {
+          const indeterminate = s.phase !== "downloading" || pct === null;
+          this.progressFill.classList.toggle("indeterminate", indeterminate);
+          this.progressFill.style.width = indeterminate ? "100%" : `${pct}%`;
+        }
+      }
+      const hasErr = s.phase === "error" && Boolean(s.error);
+      this.errorBox?.classList.toggle("hidden", !hasErr);
+      if (this.errorText) this.errorText.textContent = hasErr ? s.error || "" : "";
+      if (this.closeBtn) this.closeBtn.disabled = s.phase === "verifying" || s.phase === "installing";
+      if (this.ignoreBtn) {
+        this.ignoreBtn.disabled = busy;
+        this.ignoreBtn.classList.toggle("hidden", s.phase === "installing");
+      }
+      if (this.actionBtn) {
+        this.actionBtn.classList.remove("primary", "danger");
+        if (s.phase === "downloading") {
+          this.actionBtn.disabled = false;
+          this.actionBtn.classList.add("danger");
+          this.actionBtn.textContent = "\u53D6\u6D88\u4E0B\u8F7D";
+        } else if (s.phase === "verifying") {
+          this.actionBtn.disabled = true;
+          this.actionBtn.classList.add("primary");
+          this.actionBtn.textContent = "\u6821\u9A8C\u4E2D\u2026";
+        } else if (s.phase === "installing") {
+          this.actionBtn.disabled = true;
+          this.actionBtn.classList.add("primary");
+          this.actionBtn.textContent = "\u6B63\u5728\u5B89\u88C5\u5E76\u91CD\u542F\u2026";
+        } else if (!s.canAutoInstall) {
+          this.actionBtn.disabled = false;
+          this.actionBtn.classList.add("primary");
+          this.actionBtn.textContent = "\u524D\u5F80\u4E0B\u8F7D\u9875";
+        } else if (s.phase === "error") {
+          this.actionBtn.disabled = false;
+          this.actionBtn.classList.add("primary");
+          this.actionBtn.textContent = "\u91CD\u8BD5\u66F4\u65B0";
+        } else {
+          this.actionBtn.disabled = false;
+          this.actionBtn.classList.add("primary");
+          this.actionBtn.textContent = "\u7ACB\u5373\u66F4\u65B0";
+        }
+      }
+    }
+  };
+  function appendInlineSegments(parent, segments) {
+    for (const seg of segments) {
+      if (seg.kind === "bold") {
+        const strong = document.createElement("strong");
+        strong.textContent = seg.text;
+        parent.appendChild(strong);
+      } else if (seg.kind === "code") {
+        const code = document.createElement("code");
+        code.textContent = seg.text;
+        parent.appendChild(code);
+      } else {
+        parent.appendChild(document.createTextNode(seg.text));
+      }
+    }
+  }
+
   // src/renderer/renderer.ts
   var TERM_FONT = 'Consolas, "Cascadia Mono", "Courier New", monospace';
   var TERM_THEME = {
@@ -9260,6 +9661,7 @@ WARNING: This link could potentially be dangerous`)) {
       };
     }
   });
+  var updateCtrl = new UpdateDialogController({ toast: showToast });
   var monCtrl = new MonitorAndToolsController({
     onFillCommand: (cmd) => fillCommand(cmd),
     getHosts: () => treeCtrl.hosts,
@@ -9297,6 +9699,8 @@ WARNING: This link could potentially be dangerous`)) {
       void refreshLive(String(msg.kind || "disk"));
     } else if (type === "transfer:progress") {
       sftpCtrl.onTransferProgress(msg.task);
+    } else if (type === "update:state" && msg.state && typeof msg.state === "object") {
+      updateCtrl.onUpdateEvent(msg.state);
     } else if (type === "mcp:activity") {
       handleMcpActivity(msg);
     }
@@ -10495,6 +10899,11 @@ ${op.command}`;
       setDlg.showModal();
       moreWrap?.classList.remove("open");
     });
+    document.getElementById("check-update-btn")?.addEventListener("click", () => {
+      moreWrap?.classList.remove("open");
+      moreBtn?.setAttribute("aria-expanded", "false");
+      void updateCtrl.checkManually();
+    });
     document.getElementById("cancel-settings")?.addEventListener("click", () => setDlg.close());
     document.getElementById("pick-download-dir")?.addEventListener("click", async () => {
       const dlInput = document.getElementById("set-download-dir");
@@ -10860,6 +11269,7 @@ http_headers = { Authorization = "Bearer ${esc(token)}" }
     }
     await refreshLive("disk");
     void renderQuickOpsBar();
+    updateCtrl.scheduleStartupCheck();
   }
   void boot();
 })();

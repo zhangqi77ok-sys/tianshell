@@ -9,6 +9,7 @@ import type {
   SftpEntry,
   TunnelRule,
   TunnelRuntime,
+  UpdateState,
 } from '../shared/types.js';
 
 declare global {
@@ -237,6 +238,17 @@ export const webApi = {
 
   mcpInfo: () =>
     apiRequest<{ url: string; sseUrl: string; transport: string; tools: string[] }>('/api/mcp'),
+
+  getUpdateStatus: () => apiRequest<UpdateState>('/api/update/status'),
+  checkUpdate: () => apiRequest<UpdateState>('/api/update/check', { method: 'POST', body: JSON.stringify({}) }),
+  ignoreUpdate: (version: string) =>
+    apiRequest<UpdateState>('/api/update/ignore', {
+      method: 'POST',
+      body: JSON.stringify({ version }),
+    }),
+  installUpdate: () => apiRequest<UpdateState>('/api/update/install', { method: 'POST', body: JSON.stringify({}) }),
+  cancelUpdate: () =>
+    apiRequest<{ cancelled: boolean }>('/api/update/cancel', { method: 'POST', body: JSON.stringify({}) }),
 };
 
 export interface LiveSocket {

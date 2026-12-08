@@ -10,6 +10,7 @@ use crate::mcp::McpHandler;
 use crate::store::{HostStore, SettingsStore, SnippetStore, TunnelStore};
 use crate::transfer::{ChunkUploadRegistry, TransferPool};
 use crate::tunnel::TunnelManager;
+use crate::updater::UpdateManager;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -31,6 +32,7 @@ pub struct AppState {
     pub download_grants: Arc<Mutex<DownloadGrants>>,
     pub sse: Arc<SseHub>,
     pub mcp_sessions: Arc<Mutex<std::collections::HashSet<String>>>,
+    pub updater: Arc<UpdateManager>,
     pub stopping: Arc<AtomicBool>,
 }
 

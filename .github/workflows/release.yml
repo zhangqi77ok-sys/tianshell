@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag (e.g. v0.0.1)'
+        description: 'Release tag (e.g. v0.0.2)'
         required: true
-        default: 'v0.0.1'
+        default: 'v0.0.2'
 
 permissions:
   contents: write
@@ -61,19 +61,26 @@ jobs:
           $tag = if ("${{ github.ref_type }}" -eq "tag") { "${{ github.ref_name }}" } else { $env:TAG_INPUT }
           $version = $tag.TrimStart('v')
           $installer = "target/TianShell-Setup-$version.exe"
+          $sha256File = "target/TianShell-Setup-$version.exe.sha256"
           $zip = "dist/windows/TianShell-windows.zip"
           if (-not (Test-Path $installer)) {
             throw "Installer not found: $installer"
+          }
+          if (-not (Test-Path $sha256File)) {
+            throw "SHA-256 checksum file not found: $sha256File"
           }
           if (-not (Test-Path $zip)) {
             throw "Zip package not found: $zip"
           }
 
           $notes = @(
-            "## TianShell $tag AI Agent 能力飞跃、安全加固与稳定性全面升级",
+            "## TianShell $tag 自动更新、暗黑传输中心与全能运维工作台升级",
             '',
-            '### AI Agent 核心能力升级（44 个 MCP 工具）',
+            '### 应用自动更新与体验升级',
+            '- **软件自动更新（弹窗说明 / 忽略 / 一键静默安装重启）**：启动后后台自动检查 GitHub Releases 最新版本（亦可在顶栏「更多 -> 检查更新」手动触发），发现新版本即弹出与工作台暗黑/浅色主题一致的更新窗口，展示版本对比与更新内容；点击「忽略」将持久化记住该版本并继续使用当前版本，点击「立即更新」自动流式下载官方安装包（实时展示百分比与速率、支持随时取消），通过 URL 白名单 + 大小 + PE 文件头 + SHA-256 完整性校验后脱离进程树执行静默覆盖安装并自动重启至新版本（100% 保留所有主机与凭据配置）。',
             '- **不限大小高速并发上传下载、原生暗黑传输中心与自定义下载目录 (`sftp_transfer` / Web SFTP)**：传输任务全面切至独立 `TransferPool` 连接池（彻底解放 `SideSsh`，传 10GB 文件时目录浏览、监控与并发任务零阻塞）；自适应大窗口（256KB→2MB/4MB）+ 滑动补水流水线，`>= 64MB` 大文件自动启用 4 路并行分段传输；Web 下载直落本地磁盘彻底消除 WebView2 白色原生下载浮窗，新增顶栏右上角毛玻璃暗黑/浅色主题自适应「传输中心」浮层（`全部 / 下载 / 上传` 分类、实时总速率/ETA/并行徽章、完成后一键打开文件与定位所在文件夹、单条取消/全部取消/失败续传重试）与设置页/浮层双向同步「下载存放目录」（支持系统原生目录选择器），同步补齐文件夹上传/拖拽递归、多选批量 `.tar.gz`/`.tar` 下载/删除与 NSIS 静默覆盖安装进程检测修复。',
+            '',
+            '### AI Agent 核心能力（44 个 MCP 工具）',
             '- **MCP SSH 连接复用与空闲连接池**：短耗时 SFTP 与监控工具优先复用已打开标签的独立 `SideSsh` 侧通道，无标签时走空闲池（TTL 60s / 容量 16 / 跳板链键隔离），复用断线自动重拨重试 1 次，超时命令不重试防止重复执行。',
             '- **远端探索套件**：`sftp_read` 支持行范围 (`start_line`/`end_line`)、`tail_lines` 与行号显示；`sftp_list` 支持 `glob`/`kind` 过滤、排序与 `offset`/`limit` 分页；补齐 `sftp_stat`、`sftp_rename`、`sftp_chmod`（严格八进制校验）、`sftp_delete`（非空目录需 `recursive=true`）；新增只读 `remote_grep`（优先 `rg` 回退 `grep -rnHI`）与 `remote_find`。',
             '- **长任务与终端交互增强**：`poll_command` 支持 `cursor` 增量输出 `delta`/`nextCursor` 与 `waitingForInput` 交互阻塞探测（密码/确认/分页器）；`run_command`/`start_command` 支持 `cwd`、`non_interactive`（禁用分页器）与 `isolate`（防干扰独立连接）；`write_terminal` 支持结构化 `keys` 按键序列（`Ctrl+C`/`Tab`/`Up`/`Enter`/`Escape` 等）。',
@@ -98,8 +105,8 @@ jobs:
 
           gh release view $tag *> $null
           if ($LASTEXITCODE -eq 0) {
-            gh release edit $tag --title "TianShell $tag · 安全加固与稳定性增强" --notes-file $notesFile
-            gh release upload $tag $installer $zip --clobber
+            gh release edit $tag --title "TianShell $tag · 自动更新与高速传输升级" --notes-file $notesFile
+            gh release upload $tag $installer $sha256File $zip --clobber
           } else {
-            gh release create $tag $installer $zip --title "TianShell $tag · 安全加固与稳定性增强" --notes-file $notesFile
+            gh release create $tag $installer $sha256File $zip --title "TianShell $tag · 自动更新与高速传输升级" --notes-file $notesFile
           }
