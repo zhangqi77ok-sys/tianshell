@@ -6212,6 +6212,30 @@ WARNING: This link could potentially be dangerous`)) {
         ...opts?.items?.length ? { items: opts.items } : {}
       })
     }),
+    sftpDownloadToDisk: (sid, targetPath, kind, opts) => apiRequest(
+      `/api/sessions/${encodeURIComponent(sid)}/sftp/download-to-disk`,
+      {
+        method: "POST",
+        body: JSON.stringify({
+          path: targetPath,
+          kind,
+          ...opts?.compress !== void 0 ? { compress: opts.compress } : {},
+          ...opts?.items?.length ? { items: opts.items } : {}
+        })
+      }
+    ),
+    pickLocalDir: (initialDir) => apiRequest("/api/local/pick-dir", {
+      method: "POST",
+      body: JSON.stringify(initialDir ? { initialDir } : {})
+    }),
+    openLocalFile: (filePath, reveal = false) => apiRequest("/api/local/open", {
+      method: "POST",
+      body: JSON.stringify({ path: filePath, reveal })
+    }),
+    openDownloadDir: () => apiRequest("/api/local/open-download-dir", {
+      method: "POST",
+      body: JSON.stringify({})
+    }),
     writeCursorMcp: () => apiRequest("/api/mcp/cursor", {
       method: "POST",
       body: JSON.stringify({ confirm: true })
@@ -6864,6 +6888,32 @@ WARNING: This link could potentially be dangerous`)) {
     if (cur === "/") return true;
     return remote === cur || remote.startsWith(`${cur}/`);
   }
+  function filterTransferTasks(tasks, filter) {
+    if (filter === "all") return [...tasks];
+    return tasks.filter((t) => t.direction === filter);
+  }
+  function summarizeTransfers(tasks) {
+    let running = 0;
+    let downloads = 0;
+    let uploads = 0;
+    let totalSpeedBps = 0;
+    for (const t of tasks) {
+      if (t.direction === "download") downloads += 1;
+      else uploads += 1;
+      if (t.status === "running") {
+        running += 1;
+        totalSpeedBps += t.speedBps || 0;
+      }
+    }
+    return { total: tasks.length, running, downloads, uploads, totalSpeedBps };
+  }
+  function shortenPathMiddle(raw, maxLen = 40) {
+    const text = raw.trim();
+    if (text.length <= maxLen) return text;
+    const keepHead = Math.max(8, Math.floor((maxLen - 3) * 0.42));
+    const keepTail = Math.max(10, maxLen - 3 - keepHead);
+    return `${text.slice(0, keepHead)}...${text.slice(-keepTail)}`;
+  }
   function deletePrompt(kind, name) {
     if (kind === "symlink") {
       return {
@@ -7082,15 +7132,22 @@ WARNING: This link could potentially be dangerous`)) {
     wrapEl = document.getElementById("sftp-table-wrap");
     txListEl = document.getElementById("transfer-list");
     txSumEl = document.getElementById("transfer-summary");
-    drawerEl = document.getElementById("transfer-drawer");
-    drawerBodyEl = document.getElementById("transfer-drawer-body");
-    drawerTitleEl = document.getElementById("transfer-drawer-title");
+    navTransferWrap = document.getElementById("nav-transfer-wrap");
+    navTransferBtn = document.getElementById("nav-transfer-toggle");
+    navTransferBadge = document.getElementById("nav-transfer-badge");
+    transferPopover = document.getElementById("nav-transfer-panel");
+    transferPopoverList = document.getElementById("transfer-popover-list");
+    transferPopoverSpeed = document.getElementById("transfer-popover-speed");
+    transferDirPathEl = document.getElementById("transfer-dir-path");
     selectedPaths = /* @__PURE__ */ new Set();
     activeUploads = /* @__PURE__ */ new Map();
     retryableUploads = /* @__PURE__ */ new Map();
+    retryableDownloads = /* @__PURE__ */ new Map();
     batchCancelGen = 0;
     refreshTimer = null;
-    drawerOpen = false;
+    transferPanelOpen = false;
+    transferFilter = "all";
+    effectiveDownloadDir = "";
     editorDlg = document.getElementById("editor-dialog");
     editorContent = document.getElementById("editor-content");
     editorPathEl = document.getElementById("editor-path");
@@ -7113,6 +7170,22 @@ WARNING: This link could potentially be dangerous`)) {
     setShowHidden(flag) {
       this.showHidden = flag;
       if (this.deps.getActiveSshId()) void this.load(this.currentDir);
+    }
+    setDownloadDir(effectivePath) {
+      this.effectiveDownloadDir = effectivePath || "";
+      if (this.transferDirPathEl) {
+        this.transferDirPathEl.textContent = this.effectiveDownloadDir ? shortenPathMiddle(this.effectiveDownloadDir, 34) : "\u7CFB\u7EDF\u9ED8\u8BA4\u4E0B\u8F7D\u76EE\u5F55";
+        this.transferDirPathEl.title = this.effectiveDownloadDir || "\u7CFB\u7EDF\u9ED8\u8BA4\u4E0B\u8F7D\u76EE\u5F55";
+      }
+    }
+    setTransferPanelOpen(open) {
+      this.transferPanelOpen = open;
+      this.transferPopover?.classList.toggle("hidden", !open);
+      this.navTransferBtn?.setAttribute("aria-expanded", String(open));
+      if (open) {
+        this.deps.onTransferPanelOpen?.();
+        this.renderTransfers();
+      }
     }
     currentPath() {
       return this.currentDir;
@@ -7326,6 +7399,7 @@ WARNING: This link could potentially be dangerous`)) {
       }
       if (task.status === "done") {
         this.retryableUploads.delete(task.id);
+        this.retryableDownloads.delete(task.id);
       }
       this.renderTransfers();
       if (shouldRefreshOnUploadDone(task, this.boundSession, this.currentDir)) {
@@ -7701,24 +7775,14 @@ WARNING: This link could potentially be dangerous`)) {
       if (failed === 0) this.deps.toast(`\u5DF2\u5220\u9664 ${deleted} \u9879`);
       else this.deps.toast(`${firstErr}\uFF08\u5DF2\u5220 ${deleted} \u9879\uFF0C\u5931\u8D25 ${failed} \u9879\uFF09`, "error");
     }
-    async startGrantedDownload(remotePath, kind, filename, opts) {
+    async startGrantedDownload(remotePath, kind, _filename, opts) {
       const sid = this.deps.getActiveSshId();
       if (!sid) return false;
       try {
-        const ticket = await webApi.sftpDownloadGrant(sid, remotePath, kind, opts);
-        const href = ticket.href;
-        if (!href.startsWith("/api/downloads/") || href.includes("token=")) {
-          this.deps.toast("\u4E0B\u8F7D\u5730\u5740\u65E0\u6548", "error");
-          return false;
-        }
-        const a = document.createElement("a");
-        a.href = href;
-        a.rel = "noreferrer";
-        a.referrerPolicy = "no-referrer";
-        a.download = filename;
-        document.body.appendChild(a);
-        a.click();
-        a.remove();
+        const started = await webApi.sftpDownloadToDisk(sid, remotePath, kind, opts);
+        this.retryableDownloads.set(started.tid, { sid, remotePath, kind, opts });
+        if (started.downloadDir) this.setDownloadDir(started.downloadDir);
+        this.setTransferPanelOpen(true);
         return true;
       } catch (err) {
         this.deps.toast(err instanceof Error ? err.message : "\u4E0B\u8F7D\u6CA1\u6709\u5F00\u59CB", "error");
@@ -7818,6 +7882,7 @@ WARNING: This link could potentially be dangerous`)) {
         }
       }
       if (!send.length) return;
+      this.setTransferPanelOpen(true);
       const byRel = new Map(
         entries.map(({ file, relativePath }) => [
           relativePath ? relativePath.replace(/\\/g, "/").replace(/^\/+/, "") : file.name,
@@ -7984,17 +8049,51 @@ WARNING: This link could potentially be dangerous`)) {
         if (task.status === "running") void webApi.cancelTransfer(task.id);
       }
     }
-    async retryUploadTask(taskId) {
-      const item = this.retryableUploads.get(taskId);
-      if (!item) return;
-      const res = await this.executeOneUpload(item.sid, item.path, item.file, item.ensureParent, item.resumeId, this.batchCancelGen);
-      if (res === "done") this.deps.toast(`\u91CD\u8BD5\u4E0A\u4F20\u6210\u529F: ${item.file.name}`);
-      else if (res !== "cancelled") this.deps.toast(res, "error");
+    async retryTransferTask(taskId) {
+      const up = this.retryableUploads.get(taskId);
+      if (up) {
+        const res = await this.executeOneUpload(up.sid, up.path, up.file, up.ensureParent, up.resumeId, this.batchCancelGen);
+        if (res === "done") this.deps.toast(`\u91CD\u8BD5\u4E0A\u4F20\u6210\u529F: ${up.file.name}`);
+        else if (res !== "cancelled") this.deps.toast(res, "error");
+        return;
+      }
+      const dl = this.retryableDownloads.get(taskId);
+      if (dl) {
+        try {
+          const started = await webApi.sftpDownloadToDisk(dl.sid, dl.remotePath, dl.kind, dl.opts);
+          this.retryableDownloads.delete(taskId);
+          this.retryableDownloads.set(started.tid, dl);
+          this.transfers.delete(taskId);
+          this.renderTransfers();
+        } catch (err) {
+          this.deps.toast(err instanceof Error ? err.message : "\u91CD\u8BD5\u4E0B\u8F7D\u5931\u8D25", "error");
+        }
+      }
+    }
+    async pickAndSaveDownloadDir() {
+      try {
+        const picked = await webApi.pickLocalDir(this.effectiveDownloadDir || void 0);
+        if (picked.cancelled || !picked.path) return;
+        const saved = await webApi.updateSettings({ downloadDir: picked.path });
+        const eff = saved.effectiveDownloadDir || saved.downloadDir || picked.path;
+        this.setDownloadDir(eff);
+        this.deps.onDownloadDirUpdated?.(saved.downloadDir ?? picked.path, eff);
+        this.deps.toast(`\u4E0B\u8F7D\u76EE\u5F55\u5DF2\u8BBE\u4E3A: ${eff}`);
+      } catch (err) {
+        this.deps.toast(err instanceof Error ? err.message : "\u4FEE\u6539\u4E0B\u8F7D\u76EE\u5F55\u5931\u8D25", "error");
+      }
+    }
+    async openLocalTarget(filePath, reveal) {
+      try {
+        await webApi.openLocalFile(filePath, reveal);
+      } catch (err) {
+        this.deps.toast(err instanceof Error ? err.message : "\u65E0\u6CD5\u6253\u5F00\u672C\u5730\u8DEF\u5F84", "error");
+      }
     }
     formatTaskStatus(t) {
-      if (t.status === "done") return "\u5B8C\u6210";
+      if (t.status === "done") return "\u5DF2\u5B8C\u6210";
       if (t.status === "cancelled") return "\u5DF2\u53D6\u6D88";
-      if (t.status === "error") return t.error ? `\u5931\u8D25: ${t.error.slice(0, 28)}` : "\u5931\u8D25";
+      if (t.status === "error") return t.error ? `\u5931\u8D25: ${t.error.slice(0, 26)}` : "\u5931\u8D25";
       const parts = [];
       if (t.total > 0) {
         const pct = Math.min(100, Math.round(t.transferred / t.total * 100));
@@ -8013,14 +8112,33 @@ WARNING: This link could potentially be dangerous`)) {
     }
     renderTransfers() {
       const all = Array.from(this.transfers.values()).reverse();
-      const running = all.filter((t) => t.status === "running");
-      const totalBps = running.reduce((acc, t) => acc + (t.speedBps || 0), 0);
-      const chevron = this.drawerOpen ? "\u25BE" : "\u25B4";
-      if (running.length > 0) {
-        const spd = totalBps > 0 ? ` \xB7 ${formatSpeed(totalBps)}` : "";
-        this.txSumEl.textContent = `\u4F20\u8F93\u4E2D (${running.length})${spd} ${chevron}`;
-      } else if (all.length > 0) {
-        this.txSumEl.textContent = `\u6700\u8FD1\u4F20\u8F93 (${all.length}) ${chevron}`;
+      const summary = summarizeTransfers(all);
+      if (this.navTransferBtn) {
+        this.navTransferBtn.classList.toggle("has-active", summary.running > 0);
+      }
+      if (this.navTransferBadge) {
+        const showCount = summary.running > 0 ? summary.running : summary.total;
+        this.navTransferBadge.classList.toggle("hidden", showCount === 0);
+        this.navTransferBadge.classList.toggle("idle", summary.running === 0);
+        this.navTransferBadge.textContent = String(showCount);
+      }
+      if (this.transferPopoverSpeed) {
+        const showSpd = summary.running > 0 && summary.totalSpeedBps > 0;
+        this.transferPopoverSpeed.classList.toggle("hidden", !showSpd);
+        if (showSpd) this.transferPopoverSpeed.textContent = formatSpeed(summary.totalSpeedBps);
+      }
+      const setCount = (id, val) => {
+        const el = document.getElementById(id);
+        if (el) el.textContent = String(val);
+      };
+      setCount("tx-count-all", summary.total);
+      setCount("tx-count-download", summary.downloads);
+      setCount("tx-count-upload", summary.uploads);
+      if (summary.running > 0) {
+        const spd = summary.totalSpeedBps > 0 ? ` \xB7 ${formatSpeed(summary.totalSpeedBps)}` : "";
+        this.txSumEl.textContent = `\u21C5 \u4F20\u8F93\u4E2D (${summary.running})${spd}`;
+      } else if (summary.total > 0) {
+        this.txSumEl.textContent = `\u21C5 \u6700\u8FD1\u4F20\u8F93 (${summary.total})`;
       } else {
         this.txSumEl.textContent = "\u6CA1\u6709\u6B63\u5728\u4F20\u8F93\u7684\u6587\u4EF6";
       }
@@ -8028,7 +8146,8 @@ WARNING: This link could potentially be dangerous`)) {
       for (const t of all.slice(0, 4)) {
         const pill = document.createElement("span");
         pill.className = `tx-pill mono status-${t.status}`;
-        if (t.error) pill.title = t.error;
+        pill.title = t.error || t.localPath || t.remotePath;
+        pill.addEventListener("click", () => this.setTransferPanelOpen(true));
         const text = document.createElement("span");
         text.textContent = `${t.direction === "upload" ? "\u2191" : "\u2193"} ${t.filename} \xB7 ${this.formatTaskStatus(t)}`;
         pill.appendChild(text);
@@ -8041,57 +8160,100 @@ WARNING: This link could potentially be dangerous`)) {
         if (t.status === "running") {
           const cancel = document.createElement("button");
           cancel.type = "button";
-          cancel.className = "tx-btn tx-btn-danger";
+          cancel.className = "tx-action-btn tx-action-danger";
           cancel.textContent = "\xD7";
           cancel.title = "\u53D6\u6D88\u4F20\u8F93";
-          cancel.addEventListener("click", () => this.cancelOneTransfer(t.id));
+          cancel.addEventListener("click", (e) => {
+            e.stopPropagation();
+            this.cancelOneTransfer(t.id);
+          });
           pill.appendChild(cancel);
-        } else if ((t.status === "error" || t.status === "cancelled") && this.retryableUploads.has(t.id)) {
-          const retry = document.createElement("button");
-          retry.type = "button";
-          retry.className = "tx-btn";
-          retry.textContent = "\u91CD\u8BD5";
-          retry.addEventListener("click", () => void this.retryUploadTask(t.id));
-          pill.appendChild(retry);
+        } else if (t.status === "done" && t.direction === "download" && t.localPath) {
+          const openBtn = document.createElement("button");
+          openBtn.type = "button";
+          openBtn.className = "tx-action-btn tx-action-primary";
+          openBtn.textContent = "\u6253\u5F00";
+          openBtn.addEventListener("click", (e) => {
+            e.stopPropagation();
+            void this.openLocalTarget(t.localPath, false);
+          });
+          pill.appendChild(openBtn);
         }
         this.txListEl.appendChild(pill);
       }
-      this.renderTransferDrawer(all);
+      this.renderTransferPopoverList(all);
     }
-    renderTransferDrawer(all) {
-      if (!this.drawerEl || !this.drawerBodyEl) return;
-      this.drawerEl.classList.toggle("hidden", !this.drawerOpen);
-      if (this.drawerTitleEl) this.drawerTitleEl.textContent = `\u4F20\u8F93\u961F\u5217 (${all.length})`;
-      if (!this.drawerOpen) return;
-      this.drawerBodyEl.textContent = "";
-      if (!all.length) {
+    renderTransferPopoverList(all) {
+      if (!this.transferPopoverList) return;
+      const filtered = filterTransferTasks(all, this.transferFilter);
+      this.transferPopoverList.textContent = "";
+      if (!filtered.length) {
         const empty = document.createElement("div");
-        empty.className = "empty-muted";
-        empty.textContent = "\u5F53\u524D\u6CA1\u6709\u4F20\u8F93\u8BB0\u5F55\u3002";
-        this.drawerBodyEl.appendChild(empty);
+        empty.className = "tx-empty";
+        empty.textContent = this.transferFilter === "download" ? "\u6682\u65E0\u4E0B\u8F7D\u8BB0\u5F55" : this.transferFilter === "upload" ? "\u6682\u65E0\u4E0A\u4F20\u8BB0\u5F55" : "\u6682\u65E0\u4E0A\u4F20\u6216\u4E0B\u8F7D\u8BB0\u5F55\uFF0C\u62D6\u62FD\u6587\u4EF6\u6216\u70B9\u51FB\u4E0B\u8F7D\u5373\u53EF\u5F00\u59CB\u3002";
+        this.transferPopoverList.appendChild(empty);
         return;
       }
-      for (const t of all) {
-        const row = document.createElement("div");
-        row.className = "tx-row mono";
-        const main = document.createElement("div");
-        main.className = "tx-row-main";
+      for (const t of filtered) {
+        const card = document.createElement("div");
+        card.className = `tx-card status-${t.status}`;
+        const top = document.createElement("div");
+        top.className = "tx-card-top";
+        const dirBadge = document.createElement("span");
+        dirBadge.className = `tx-dir-badge ${t.direction}`;
+        dirBadge.textContent = t.direction === "download" ? "\u2193" : "\u2191";
+        const info = document.createElement("div");
+        info.className = "tx-card-info";
         const nameRow = document.createElement("div");
-        nameRow.className = "tx-row-name";
-        nameRow.textContent = `${t.direction === "upload" ? "\u2191" : "\u2193"} ${t.filename}`;
+        nameRow.className = "tx-card-name-row";
+        const nameEl = document.createElement("span");
+        nameEl.className = "tx-card-name mono";
+        nameEl.textContent = t.filename;
+        nameEl.title = t.filename;
+        nameRow.appendChild(nameEl);
         if (t.parallel && t.parallel > 1) {
-          const badge = document.createElement("span");
-          badge.className = "tx-badge-parallel";
-          badge.textContent = `\xD7${t.parallel} \u8DEF`;
-          nameRow.appendChild(badge);
+          const pBadge = document.createElement("span");
+          pBadge.className = "tx-badge-parallel mono";
+          pBadge.textContent = `\xD7${t.parallel}`;
+          nameRow.appendChild(pBadge);
         }
         const sub = document.createElement("div");
-        sub.className = "tx-row-sub";
-        sub.textContent = t.error ? `${t.remotePath} \xB7 ${t.error}` : t.remotePath;
-        sub.title = sub.textContent;
-        main.append(nameRow, sub);
-        const prog = document.createElement("div");
-        prog.className = "tx-row-prog";
+        sub.className = `tx-card-sub mono${t.error ? " is-error" : ""}`;
+        const displayPath = t.error ? t.error : t.localPath || t.remotePath;
+        sub.textContent = displayPath;
+        sub.title = displayPath;
+        info.append(nameRow, sub);
+        const ops = document.createElement("div");
+        ops.className = "tx-card-ops";
+        if (t.status === "running") {
+          const cancelBtn = document.createElement("button");
+          cancelBtn.type = "button";
+          cancelBtn.className = "tx-action-btn tx-action-danger";
+          cancelBtn.textContent = "\u53D6\u6D88";
+          cancelBtn.addEventListener("click", () => this.cancelOneTransfer(t.id));
+          ops.appendChild(cancelBtn);
+        } else if (t.status === "done" && t.direction === "download" && t.localPath) {
+          const openBtn = document.createElement("button");
+          openBtn.type = "button";
+          openBtn.className = "tx-action-btn tx-action-primary";
+          openBtn.textContent = "\u6253\u5F00\u6587\u4EF6";
+          openBtn.addEventListener("click", () => void this.openLocalTarget(t.localPath, false));
+          const revealBtn = document.createElement("button");
+          revealBtn.type = "button";
+          revealBtn.className = "tx-action-btn";
+          revealBtn.textContent = "\u5B9A\u4F4D";
+          revealBtn.title = "\u5728\u6587\u4EF6\u8D44\u6E90\u7BA1\u7406\u5668\u4E2D\u5B9A\u4F4D\u8BE5\u6587\u4EF6";
+          revealBtn.addEventListener("click", () => void this.openLocalTarget(t.localPath, true));
+          ops.append(openBtn, revealBtn);
+        } else if ((t.status === "error" || t.status === "cancelled") && (this.retryableUploads.has(t.id) || this.retryableDownloads.has(t.id))) {
+          const retryBtn = document.createElement("button");
+          retryBtn.type = "button";
+          retryBtn.className = "tx-action-btn tx-action-primary";
+          retryBtn.textContent = "\u91CD\u8BD5";
+          retryBtn.addEventListener("click", () => void this.retryTransferTask(t.id));
+          ops.appendChild(retryBtn);
+        }
+        top.append(dirBadge, info, ops);
         const track = document.createElement("div");
         track.className = "tx-progress-track";
         const fill = document.createElement("div");
@@ -8100,32 +8262,15 @@ WARNING: This link could potentially be dangerous`)) {
         fill.style.width = `${pct}%`;
         track.appendChild(fill);
         const meta = document.createElement("div");
-        meta.className = "tx-row-meta";
-        const bytesSpan = document.createElement("span");
-        bytesSpan.textContent = t.total > 0 ? `${formatBytes(t.transferred)} / ${formatBytes(t.total)}` : formatBytes(t.transferred || 0);
-        const stateSpan = document.createElement("span");
-        stateSpan.textContent = this.formatTaskStatus(t);
-        meta.append(bytesSpan, stateSpan);
-        prog.append(track, meta);
-        const ops = document.createElement("div");
-        ops.className = "tx-row-ops";
-        if (t.status === "running") {
-          const cancelBtn = document.createElement("button");
-          cancelBtn.type = "button";
-          cancelBtn.className = "tx-btn tx-btn-danger";
-          cancelBtn.textContent = "\u53D6\u6D88";
-          cancelBtn.addEventListener("click", () => this.cancelOneTransfer(t.id));
-          ops.appendChild(cancelBtn);
-        } else if ((t.status === "error" || t.status === "cancelled") && this.retryableUploads.has(t.id)) {
-          const retryBtn = document.createElement("button");
-          retryBtn.type = "button";
-          retryBtn.className = "tx-btn";
-          retryBtn.textContent = "\u91CD\u8BD5";
-          retryBtn.addEventListener("click", () => void this.retryUploadTask(t.id));
-          ops.appendChild(retryBtn);
-        }
-        row.append(main, prog, ops);
-        this.drawerBodyEl.appendChild(row);
+        meta.className = "tx-card-meta mono";
+        const sizeSpan = document.createElement("span");
+        sizeSpan.textContent = t.total > 0 ? `${formatBytes(t.transferred)} / ${formatBytes(t.total)}` : formatBytes(t.transferred || 0);
+        const statusSpan = document.createElement("span");
+        statusSpan.className = t.status === "done" ? "tx-status-done" : t.status === "error" ? "tx-status-error" : "";
+        statusSpan.textContent = this.formatTaskStatus(t);
+        meta.append(sizeSpan, statusSpan);
+        card.append(top, track, meta);
+        this.transferPopoverList.appendChild(card);
       }
     }
     async collectDroppedFiles(dt) {
@@ -8223,20 +8368,41 @@ WARNING: This link could potentially be dangerous`)) {
         this.selectedPaths.clear();
         this.applyFilter();
       });
-      this.txSumEl?.addEventListener("click", () => {
-        this.drawerOpen = !this.drawerOpen;
-        this.renderTransfers();
+      this.txSumEl?.addEventListener("click", (e) => {
+        e.stopPropagation();
+        this.setTransferPanelOpen(!this.transferPanelOpen);
       });
-      document.getElementById("transfer-drawer-close")?.addEventListener("click", () => {
-        this.drawerOpen = false;
-        this.renderTransfers();
+      this.navTransferBtn?.addEventListener("click", (e) => {
+        e.stopPropagation();
+        this.setTransferPanelOpen(!this.transferPanelOpen);
       });
+      this.transferPopover?.addEventListener("click", (e) => e.stopPropagation());
+      document.getElementById("transfer-popover-close")?.addEventListener("click", () => this.setTransferPanelOpen(false));
+      document.getElementById("transfer-dir-change")?.addEventListener("click", () => void this.pickAndSaveDownloadDir());
+      document.getElementById("transfer-dir-open")?.addEventListener("click", () => {
+        void webApi.openDownloadDir().catch((err) => this.deps.toast(err instanceof Error ? err.message : "\u65E0\u6CD5\u6253\u5F00\u4E0B\u8F7D\u76EE\u5F55", "error"));
+      });
+      for (const tabId of ["tx-tab-all", "tx-tab-download", "tx-tab-upload"]) {
+        document.getElementById(tabId)?.addEventListener("click", () => {
+          const btn = document.getElementById(tabId);
+          const filter = btn?.dataset.txFilter || "all";
+          this.transferFilter = filter;
+          for (const id of ["tx-tab-all", "tx-tab-download", "tx-tab-upload"]) {
+            const el = document.getElementById(id);
+            const active = id === tabId;
+            el?.classList.toggle("active", active);
+            el?.setAttribute("aria-selected", String(active));
+          }
+          this.renderTransfers();
+        });
+      }
       document.getElementById("transfer-cancel-all")?.addEventListener("click", () => this.cancelAllTransfers());
       document.getElementById("transfer-clear-done")?.addEventListener("click", () => {
         for (const [id, task] of Array.from(this.transfers.entries())) {
           if (task.status !== "running") {
             this.transfers.delete(id);
             this.retryableUploads.delete(id);
+            this.retryableDownloads.delete(id);
           }
         }
         this.renderTransfers();
@@ -8455,10 +8621,17 @@ WARNING: This link could potentially be dangerous`)) {
         this.deps.toast(`\u5DF2\u590D\u5236\u5F53\u524D\u8DEF\u5F84: ${this.currentDir}`);
       });
       if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
-        document.addEventListener("click", () => this.closeContextMenus());
+        document.addEventListener("click", (e) => {
+          this.closeContextMenus();
+          const target = e.target;
+          if (this.transferPanelOpen && target && !this.navTransferWrap?.contains(target)) {
+            this.setTransferPanelOpen(false);
+          }
+        });
         document.addEventListener("keydown", (e) => {
           if (e.key === "Escape") {
             this.closeContextMenus();
+            if (this.transferPanelOpen) this.setTransferPanelOpen(false);
             return;
           }
           const sftpPanel = document.getElementById("view-sftp");
@@ -9052,7 +9225,21 @@ WARNING: This link could potentially be dangerous`)) {
     toast: showToast,
     promptText,
     confirm: confirmAction,
-    onDirChange: () => updateSessionContext()
+    onDirChange: () => updateSessionContext(),
+    onDownloadDirUpdated: (downloadDir, effectiveDir) => {
+      const dlInput = document.getElementById("set-download-dir");
+      if (dlInput) {
+        dlInput.value = downloadDir;
+        dlInput.placeholder = effectiveDir || "\u9ED8\u8BA4\u4F7F\u7528\u7CFB\u7EDF\u4E0B\u8F7D\u76EE\u5F55 (Downloads)";
+      }
+    },
+    onTransferPanelOpen: () => {
+      document.getElementById("nav-ops-menu")?.classList.add("hidden");
+      document.getElementById("nav-ops-toggle")?.setAttribute("aria-expanded", "false");
+      const more = document.getElementById("nav-more");
+      more?.parentElement?.classList.remove("open");
+      more?.setAttribute("aria-expanded", "false");
+    }
   });
   var treeCtrl = new HostTreeController({
     onOpenHost: (hostId) => void openSshTab(hostId, true, "reuse"),
@@ -10182,6 +10369,11 @@ ${op.command}`;
       e.stopPropagation();
       const open = navOpsMenu?.classList.toggle("hidden") === false;
       navOpsToggle.setAttribute("aria-expanded", open ? "true" : "false");
+      if (open) {
+        moreWrap?.classList.remove("open");
+        moreBtn?.setAttribute("aria-expanded", "false");
+        sftpCtrl.setTransferPanelOpen(false);
+      }
       if (open && tabHistory?.classList.contains("active")) {
         void monCtrl.refreshHistory();
       }
@@ -10192,6 +10384,11 @@ ${op.command}`;
       event.stopPropagation();
       const open = moreWrap?.classList.toggle("open") ?? false;
       moreBtn.setAttribute("aria-expanded", open ? "true" : "false");
+      if (open) {
+        navOpsMenu?.classList.add("hidden");
+        navOpsToggle?.setAttribute("aria-expanded", "false");
+        sftpCtrl.setTransferPanelOpen(false);
+      }
     });
     window.addEventListener("click", (e) => {
       if (navOpsMenu && !navOpsMenu.classList.contains("hidden") && !navOpsMenu.contains(e.target) && e.target !== navOpsToggle) {
@@ -10226,14 +10423,14 @@ ${op.command}`;
       if (mouseEvent.button !== 0) return;
       const target = mouseEvent.target;
       if (!target) return;
-      if (target.closest("button, input, select, textarea, .segmented-control, .ops-menu, .nav-host-badge, .toggle-chip, .split-controls")) {
+      if (target.closest("button, input, select, textarea, .segmented-control, .ops-menu, .transfer-popover, .transfer-dropdown-wrap, .nav-host-badge, .toggle-chip, .split-controls")) {
         return;
       }
       window.ipc?.postMessage("drag");
     });
     globalNav?.addEventListener("dblclick", (e) => {
       const target = e.target;
-      if (!target || target.closest("button, input, select, textarea, .segmented-control, .ops-menu, .nav-host-badge, .toggle-chip, .split-controls")) {
+      if (!target || target.closest("button, input, select, textarea, .segmented-control, .ops-menu, .transfer-popover, .transfer-dropdown-wrap, .nav-host-badge, .toggle-chip, .split-controls")) {
         return;
       }
       window.ipc?.postMessage("max");
@@ -10299,15 +10496,33 @@ ${op.command}`;
       moreWrap?.classList.remove("open");
     });
     document.getElementById("cancel-settings")?.addEventListener("click", () => setDlg.close());
+    document.getElementById("pick-download-dir")?.addEventListener("click", async () => {
+      const dlInput = document.getElementById("set-download-dir");
+      try {
+        const initial = dlInput?.value.trim() || dlInput?.placeholder || void 0;
+        const picked = await webApi.pickLocalDir(initial && !initial.startsWith("\u9ED8\u8BA4") ? initial : void 0);
+        if (!picked.cancelled && picked.path && dlInput) {
+          dlInput.value = picked.path;
+        }
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : "\u9009\u62E9\u76EE\u5F55\u5931\u8D25", "error");
+      }
+    });
+    document.getElementById("reset-download-dir")?.addEventListener("click", () => {
+      const dlInput = document.getElementById("set-download-dir");
+      if (dlInput) dlInput.value = "";
+    });
     document.getElementById("mcp-policy-btn")?.addEventListener("click", () => void cycleMcpPolicy());
     document.getElementById("settings-form")?.addEventListener("submit", async (e) => {
       e.preventDefault();
       try {
+        const dlInput = document.getElementById("set-download-dir");
         const s = await webApi.updateSettings({
           theme: document.getElementById("set-theme").value,
           fontSize: Number(document.getElementById("set-font").value),
           monitorIntervalMs: Number(document.getElementById("set-interval").value),
           showHiddenFiles: document.getElementById("set-hidden").checked,
+          downloadDir: dlInput ? dlInput.value.trim() : "",
           mcpPolicy: document.getElementById("set-mcp-policy").value,
           mcpBlockDangerous: document.getElementById("set-mcp-block-dangerous").checked
         });
@@ -10316,6 +10531,12 @@ ${op.command}`;
         syncThemeToggle();
         applyTermTheme();
         sftpCtrl.setShowHidden(s.showHiddenFiles);
+        const effDir = s.effectiveDownloadDir || s.downloadDir || "";
+        sftpCtrl.setDownloadDir(effDir);
+        if (dlInput) {
+          dlInput.value = s.downloadDir || "";
+          dlInput.placeholder = effDir || "\u9ED8\u8BA4\u4F7F\u7528\u7CFB\u7EDF\u4E0B\u8F7D\u76EE\u5F55 (Downloads)";
+        }
         currentMcpPolicy = normalizeMcpPolicy(s.mcpPolicy);
         renderMcpPolicyPill(currentMcpPolicy);
         for (const tab of tabs.values()) tab.term.options.fontSize = fontSize;
@@ -10458,18 +10679,25 @@ ${op.command}`;
     syncThemeToggle();
     applyTermTheme();
     sftpCtrl.setShowHidden(s.showHiddenFiles);
+    const effDir = s.effectiveDownloadDir || s.downloadDir || "";
+    sftpCtrl.setDownloadDir(effDir);
     currentMcpPolicy = normalizeMcpPolicy(s.mcpPolicy);
     renderMcpPolicyPill(currentMcpPolicy);
     const theme = document.getElementById("set-theme");
     const font = document.getElementById("set-font");
     const interval = document.getElementById("set-interval");
     const hidden = document.getElementById("set-hidden");
+    const dlInput = document.getElementById("set-download-dir");
     const policySel = document.getElementById("set-mcp-policy");
     const dangerChk = document.getElementById("set-mcp-block-dangerous");
     if (theme) theme.value = s.theme;
     if (font) font.value = String(s.fontSize);
     if (interval) interval.value = String(s.monitorIntervalMs);
     if (hidden) hidden.checked = s.showHiddenFiles;
+    if (dlInput) {
+      dlInput.value = s.downloadDir || "";
+      dlInput.placeholder = effDir || "\u9ED8\u8BA4\u4F7F\u7528\u7CFB\u7EDF\u4E0B\u8F7D\u76EE\u5F55 (Downloads)";
+    }
     if (policySel) policySel.value = currentMcpPolicy;
     if (dangerChk) dangerChk.checked = s.mcpBlockDangerous !== false;
     for (const tab of tabs.values()) tab.term.options.fontSize = fontSize;

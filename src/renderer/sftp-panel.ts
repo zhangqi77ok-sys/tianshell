@@ -8,13 +8,17 @@ import {
   deletePrompt,
   editorSaveBlock,
   failedLoadEffect,
+  filterTransferTasks,
   formatEta,
   formatSpeed,
   keepEditorOpen,
   PARALLEL_UPLOAD_THRESHOLD_BYTES,
   parseOctalMode,
   planUploads,
+  shortenPathMiddle,
   shouldRefreshOnUploadDone,
+  summarizeTransfers,
+  type TransferFilter,
 } from './sftp-logic.js';
 import { resolveSftpHostState } from './sftp-split-logic.js';
 
@@ -34,6 +38,8 @@ export interface SftpControllerDeps {
   promptText: (title: string, defaultVal?: string) => Promise<string | null>;
   confirm: (title: string, body: string, okLabel?: string) => Promise<boolean>;
   onDirChange?: (dir: string) => void;
+  onDownloadDirUpdated?: (downloadDir: string, effectiveDir: string) => void;
+  onTransferPanelOpen?: () => void;
 }
 
 export function formatBytes(bytes: number): string {
@@ -116,15 +122,22 @@ export class SftpController {
   private readonly wrapEl = document.getElementById('sftp-table-wrap') as HTMLDivElement;
   private readonly txListEl = document.getElementById('transfer-list') as HTMLDivElement;
   private readonly txSumEl = document.getElementById('transfer-summary') as HTMLElement;
-  private readonly drawerEl = document.getElementById('transfer-drawer') as HTMLDivElement | null;
-  private readonly drawerBodyEl = document.getElementById('transfer-drawer-body') as HTMLDivElement | null;
-  private readonly drawerTitleEl = document.getElementById('transfer-drawer-title') as HTMLSpanElement | null;
+  private readonly navTransferWrap = document.getElementById('nav-transfer-wrap') as HTMLDivElement | null;
+  private readonly navTransferBtn = document.getElementById('nav-transfer-toggle') as HTMLButtonElement | null;
+  private readonly navTransferBadge = document.getElementById('nav-transfer-badge') as HTMLSpanElement | null;
+  private readonly transferPopover = document.getElementById('nav-transfer-panel') as HTMLDivElement | null;
+  private readonly transferPopoverList = document.getElementById('transfer-popover-list') as HTMLDivElement | null;
+  private readonly transferPopoverSpeed = document.getElementById('transfer-popover-speed') as HTMLSpanElement | null;
+  private readonly transferDirPathEl = document.getElementById('transfer-dir-path') as HTMLSpanElement | null;
   private readonly selectedPaths = new Set<string>();
   private readonly activeUploads = new Map<string, { controller: AbortController; uploadId?: string; sid: string; path: string }>();
   private readonly retryableUploads = new Map<string, { sid: string; path: string; file: File; ensureParent: boolean; resumeId?: string }>();
+  private readonly retryableDownloads = new Map<string, { sid: string; remotePath: string; kind: 'file' | 'archive'; opts?: { compress?: boolean; items?: string[] } }>();
   private batchCancelGen = 0;
   private refreshTimer: number | null = null;
-  private drawerOpen = false;
+  private transferPanelOpen = false;
+  private transferFilter: TransferFilter = 'all';
+  private effectiveDownloadDir = '';
   private readonly editorDlg = document.getElementById('editor-dialog') as HTMLDialogElement;
   private readonly editorContent = document.getElementById('editor-content') as HTMLTextAreaElement;
   private readonly editorPathEl = document.getElementById('editor-path') as HTMLParagraphElement;
@@ -149,6 +162,24 @@ export class SftpController {
   setShowHidden(flag: boolean): void {
     this.showHidden = flag;
     if (this.deps.getActiveSshId()) void this.load(this.currentDir);
+  }
+
+  setDownloadDir(effectivePath: string): void {
+    this.effectiveDownloadDir = effectivePath || '';
+    if (this.transferDirPathEl) {
+      this.transferDirPathEl.textContent = this.effectiveDownloadDir ? shortenPathMiddle(this.effectiveDownloadDir, 34) : '系统默认下载目录';
+      this.transferDirPathEl.title = this.effectiveDownloadDir || '系统默认下载目录';
+    }
+  }
+
+  setTransferPanelOpen(open: boolean): void {
+    this.transferPanelOpen = open;
+    this.transferPopover?.classList.toggle('hidden', !open);
+    this.navTransferBtn?.setAttribute('aria-expanded', String(open));
+    if (open) {
+      this.deps.onTransferPanelOpen?.();
+      this.renderTransfers();
+    }
   }
 
   currentPath(): string {
@@ -371,6 +402,7 @@ export class SftpController {
     }
     if (task.status === 'done') {
       this.retryableUploads.delete(task.id);
+      this.retryableDownloads.delete(task.id);
     }
     this.renderTransfers();
     // 仅在当前活跃会话且目标位于当前目录（或子目录）时防抖刷新，防止后台标签误刷或百文件风暴。
@@ -787,26 +819,17 @@ export class SftpController {
   private async startGrantedDownload(
     remotePath: string,
     kind: 'file' | 'archive',
-    filename: string,
+    _filename: string,
     opts?: { compress?: boolean; items?: string[] },
   ): Promise<boolean> {
     const sid = this.deps.getActiveSshId();
     if (!sid) return false;
     try {
-      const ticket = await webApi.sftpDownloadGrant(sid, remotePath, kind, opts);
-      const href = ticket.href;
-      if (!href.startsWith('/api/downloads/') || href.includes('token=')) {
-        this.deps.toast('下载地址无效', 'error');
-        return false;
-      }
-      const a = document.createElement('a');
-      a.href = href;
-      a.rel = 'noreferrer';
-      a.referrerPolicy = 'no-referrer';
-      a.download = filename;
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
+      // 直接由本地后端写入已配置的下载存放目录，彻底避免 WebView2 弹出白色原生浏览器下载框
+      const started = await webApi.sftpDownloadToDisk(sid, remotePath, kind, opts);
+      this.retryableDownloads.set(started.tid, { sid, remotePath, kind, opts });
+      if (started.downloadDir) this.setDownloadDir(started.downloadDir);
+      this.setTransferPanelOpen(true);
       return true;
     } catch (err) {
       this.deps.toast(err instanceof Error ? err.message : '下载没有开始', 'error');
@@ -912,6 +935,7 @@ export class SftpController {
       }
     }
     if (!send.length) return;
+    this.setTransferPanelOpen(true);
     const byRel = new Map(
       entries.map(({ file, relativePath }) => [
         relativePath ? relativePath.replace(/\\/g, '/').replace(/^\/+/, '') : file.name,
@@ -1105,18 +1129,54 @@ export class SftpController {
     }
   }
 
-  private async retryUploadTask(taskId: string): Promise<void> {
-    const item = this.retryableUploads.get(taskId);
-    if (!item) return;
-    const res = await this.executeOneUpload(item.sid, item.path, item.file, item.ensureParent, item.resumeId, this.batchCancelGen);
-    if (res === 'done') this.deps.toast(`重试上传成功: ${item.file.name}`);
-    else if (res !== 'cancelled') this.deps.toast(res, 'error');
+  private async retryTransferTask(taskId: string): Promise<void> {
+    const up = this.retryableUploads.get(taskId);
+    if (up) {
+      const res = await this.executeOneUpload(up.sid, up.path, up.file, up.ensureParent, up.resumeId, this.batchCancelGen);
+      if (res === 'done') this.deps.toast(`重试上传成功: ${up.file.name}`);
+      else if (res !== 'cancelled') this.deps.toast(res, 'error');
+      return;
+    }
+    const dl = this.retryableDownloads.get(taskId);
+    if (dl) {
+      try {
+        const started = await webApi.sftpDownloadToDisk(dl.sid, dl.remotePath, dl.kind, dl.opts);
+        this.retryableDownloads.delete(taskId);
+        this.retryableDownloads.set(started.tid, dl);
+        this.transfers.delete(taskId);
+        this.renderTransfers();
+      } catch (err) {
+        this.deps.toast(err instanceof Error ? err.message : '重试下载失败', 'error');
+      }
+    }
+  }
+
+  private async pickAndSaveDownloadDir(): Promise<void> {
+    try {
+      const picked = await webApi.pickLocalDir(this.effectiveDownloadDir || undefined);
+      if (picked.cancelled || !picked.path) return;
+      const saved = await webApi.updateSettings({ downloadDir: picked.path });
+      const eff = saved.effectiveDownloadDir || saved.downloadDir || picked.path;
+      this.setDownloadDir(eff);
+      this.deps.onDownloadDirUpdated?.(saved.downloadDir ?? picked.path, eff);
+      this.deps.toast(`下载目录已设为: ${eff}`);
+    } catch (err) {
+      this.deps.toast(err instanceof Error ? err.message : '修改下载目录失败', 'error');
+    }
+  }
+
+  private async openLocalTarget(filePath: string, reveal: boolean): Promise<void> {
+    try {
+      await webApi.openLocalFile(filePath, reveal);
+    } catch (err) {
+      this.deps.toast(err instanceof Error ? err.message : '无法打开本地路径', 'error');
+    }
   }
 
   private formatTaskStatus(t: TransferTask): string {
-    if (t.status === 'done') return '完成';
+    if (t.status === 'done') return '已完成';
     if (t.status === 'cancelled') return '已取消';
-    if (t.status === 'error') return t.error ? `失败: ${t.error.slice(0, 28)}` : '失败';
+    if (t.status === 'error') return t.error ? `失败: ${t.error.slice(0, 26)}` : '失败';
     const parts: string[] = [];
     if (t.total > 0) {
       const pct = Math.min(100, Math.round((t.transferred / t.total) * 100));
@@ -1136,14 +1196,36 @@ export class SftpController {
 
   private renderTransfers(): void {
     const all = Array.from(this.transfers.values()).reverse();
-    const running = all.filter((t) => t.status === 'running');
-    const totalBps = running.reduce((acc, t) => acc + (t.speedBps || 0), 0);
-    const chevron = this.drawerOpen ? '▾' : '▴';
-    if (running.length > 0) {
-      const spd = totalBps > 0 ? ` · ${formatSpeed(totalBps)}` : '';
-      this.txSumEl.textContent = `传输中 (${running.length})${spd} ${chevron}`;
-    } else if (all.length > 0) {
-      this.txSumEl.textContent = `最近传输 (${all.length}) ${chevron}`;
+    const summary = summarizeTransfers(all);
+    // 更新顶栏右上角传输中心按钮徽章与脉冲态
+    if (this.navTransferBtn) {
+      this.navTransferBtn.classList.toggle('has-active', summary.running > 0);
+    }
+    if (this.navTransferBadge) {
+      const showCount = summary.running > 0 ? summary.running : summary.total;
+      this.navTransferBadge.classList.toggle('hidden', showCount === 0);
+      this.navTransferBadge.classList.toggle('idle', summary.running === 0);
+      this.navTransferBadge.textContent = String(showCount);
+    }
+    if (this.transferPopoverSpeed) {
+      const showSpd = summary.running > 0 && summary.totalSpeedBps > 0;
+      this.transferPopoverSpeed.classList.toggle('hidden', !showSpd);
+      if (showSpd) this.transferPopoverSpeed.textContent = formatSpeed(summary.totalSpeedBps);
+    }
+    const setCount = (id: string, val: number) => {
+      const el = document.getElementById(id);
+      if (el) el.textContent = String(val);
+    };
+    setCount('tx-count-all', summary.total);
+    setCount('tx-count-download', summary.downloads);
+    setCount('tx-count-upload', summary.uploads);
+
+    // 同步底部 SFTP 状态条
+    if (summary.running > 0) {
+      const spd = summary.totalSpeedBps > 0 ? ` · ${formatSpeed(summary.totalSpeedBps)}` : '';
+      this.txSumEl.textContent = `⇅ 传输中 (${summary.running})${spd}`;
+    } else if (summary.total > 0) {
+      this.txSumEl.textContent = `⇅ 最近传输 (${summary.total})`;
     } else {
       this.txSumEl.textContent = '没有正在传输的文件';
     }
@@ -1151,7 +1233,8 @@ export class SftpController {
     for (const t of all.slice(0, 4)) {
       const pill = document.createElement('span');
       pill.className = `tx-pill mono status-${t.status}`;
-      if (t.error) pill.title = t.error;
+      pill.title = t.error || t.localPath || t.remotePath;
+      pill.addEventListener('click', () => this.setTransferPanelOpen(true));
       const text = document.createElement('span');
       text.textContent = `${t.direction === 'upload' ? '↑' : '↓'} ${t.filename} · ${this.formatTaskStatus(t)}`;
       pill.appendChild(text);
@@ -1164,59 +1247,109 @@ export class SftpController {
       if (t.status === 'running') {
         const cancel = document.createElement('button');
         cancel.type = 'button';
-        cancel.className = 'tx-btn tx-btn-danger';
+        cancel.className = 'tx-action-btn tx-action-danger';
         cancel.textContent = '×';
         cancel.title = '取消传输';
-        cancel.addEventListener('click', () => this.cancelOneTransfer(t.id));
+        cancel.addEventListener('click', (e) => {
+          e.stopPropagation();
+          this.cancelOneTransfer(t.id);
+        });
         pill.appendChild(cancel);
-      } else if ((t.status === 'error' || t.status === 'cancelled') && this.retryableUploads.has(t.id)) {
-        const retry = document.createElement('button');
-        retry.type = 'button';
-        retry.className = 'tx-btn';
-        retry.textContent = '重试';
-        retry.addEventListener('click', () => void this.retryUploadTask(t.id));
-        pill.appendChild(retry);
+      } else if (t.status === 'done' && t.direction === 'download' && t.localPath) {
+        const openBtn = document.createElement('button');
+        openBtn.type = 'button';
+        openBtn.className = 'tx-action-btn tx-action-primary';
+        openBtn.textContent = '打开';
+        openBtn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          void this.openLocalTarget(t.localPath!, false);
+        });
+        pill.appendChild(openBtn);
       }
       this.txListEl.appendChild(pill);
     }
-    this.renderTransferDrawer(all);
+    this.renderTransferPopoverList(all);
   }
 
-  private renderTransferDrawer(all: TransferTask[]): void {
-    if (!this.drawerEl || !this.drawerBodyEl) return;
-    this.drawerEl.classList.toggle('hidden', !this.drawerOpen);
-    if (this.drawerTitleEl) this.drawerTitleEl.textContent = `传输队列 (${all.length})`;
-    if (!this.drawerOpen) return;
-    this.drawerBodyEl.textContent = '';
-    if (!all.length) {
+  private renderTransferPopoverList(all: TransferTask[]): void {
+    if (!this.transferPopoverList) return;
+    const filtered = filterTransferTasks(all, this.transferFilter);
+    this.transferPopoverList.textContent = '';
+    if (!filtered.length) {
       const empty = document.createElement('div');
-      empty.className = 'empty-muted';
-      empty.textContent = '当前没有传输记录。';
-      this.drawerBodyEl.appendChild(empty);
+      empty.className = 'tx-empty';
+      empty.textContent = this.transferFilter === 'download'
+        ? '暂无下载记录'
+        : this.transferFilter === 'upload'
+          ? '暂无上传记录'
+          : '暂无上传或下载记录，拖拽文件或点击下载即可开始。';
+      this.transferPopoverList.appendChild(empty);
       return;
     }
-    for (const t of all) {
-      const row = document.createElement('div');
-      row.className = 'tx-row mono';
-      const main = document.createElement('div');
-      main.className = 'tx-row-main';
+    for (const t of filtered) {
+      const card = document.createElement('div');
+      card.className = `tx-card status-${t.status}`;
+
+      const top = document.createElement('div');
+      top.className = 'tx-card-top';
+      const dirBadge = document.createElement('span');
+      dirBadge.className = `tx-dir-badge ${t.direction}`;
+      dirBadge.textContent = t.direction === 'download' ? '↓' : '↑';
+
+      const info = document.createElement('div');
+      info.className = 'tx-card-info';
       const nameRow = document.createElement('div');
-      nameRow.className = 'tx-row-name';
-      nameRow.textContent = `${t.direction === 'upload' ? '↑' : '↓'} ${t.filename}`;
+      nameRow.className = 'tx-card-name-row';
+      const nameEl = document.createElement('span');
+      nameEl.className = 'tx-card-name mono';
+      nameEl.textContent = t.filename;
+      nameEl.title = t.filename;
+      nameRow.appendChild(nameEl);
       if (t.parallel && t.parallel > 1) {
-        const badge = document.createElement('span');
-        badge.className = 'tx-badge-parallel';
-        badge.textContent = `×${t.parallel} 路`;
-        nameRow.appendChild(badge);
+        const pBadge = document.createElement('span');
+        pBadge.className = 'tx-badge-parallel mono';
+        pBadge.textContent = `×${t.parallel}`;
+        nameRow.appendChild(pBadge);
       }
       const sub = document.createElement('div');
-      sub.className = 'tx-row-sub';
-      sub.textContent = t.error ? `${t.remotePath} · ${t.error}` : t.remotePath;
-      sub.title = sub.textContent;
-      main.append(nameRow, sub);
+      sub.className = `tx-card-sub mono${t.error ? ' is-error' : ''}`;
+      const displayPath = t.error ? t.error : (t.localPath || t.remotePath);
+      sub.textContent = displayPath;
+      sub.title = displayPath;
+      info.append(nameRow, sub);
 
-      const prog = document.createElement('div');
-      prog.className = 'tx-row-prog';
+      const ops = document.createElement('div');
+      ops.className = 'tx-card-ops';
+      if (t.status === 'running') {
+        const cancelBtn = document.createElement('button');
+        cancelBtn.type = 'button';
+        cancelBtn.className = 'tx-action-btn tx-action-danger';
+        cancelBtn.textContent = '取消';
+        cancelBtn.addEventListener('click', () => this.cancelOneTransfer(t.id));
+        ops.appendChild(cancelBtn);
+      } else if (t.status === 'done' && t.direction === 'download' && t.localPath) {
+        const openBtn = document.createElement('button');
+        openBtn.type = 'button';
+        openBtn.className = 'tx-action-btn tx-action-primary';
+        openBtn.textContent = '打开文件';
+        openBtn.addEventListener('click', () => void this.openLocalTarget(t.localPath!, false));
+        const revealBtn = document.createElement('button');
+        revealBtn.type = 'button';
+        revealBtn.className = 'tx-action-btn';
+        revealBtn.textContent = '定位';
+        revealBtn.title = '在文件资源管理器中定位该文件';
+        revealBtn.addEventListener('click', () => void this.openLocalTarget(t.localPath!, true));
+        ops.append(openBtn, revealBtn);
+      } else if ((t.status === 'error' || t.status === 'cancelled') && (this.retryableUploads.has(t.id) || this.retryableDownloads.has(t.id))) {
+        const retryBtn = document.createElement('button');
+        retryBtn.type = 'button';
+        retryBtn.className = 'tx-action-btn tx-action-primary';
+        retryBtn.textContent = '重试';
+        retryBtn.addEventListener('click', () => void this.retryTransferTask(t.id));
+        ops.appendChild(retryBtn);
+      }
+      top.append(dirBadge, info, ops);
+
       const track = document.createElement('div');
       track.className = 'tx-progress-track';
       const fill = document.createElement('div');
@@ -1224,34 +1357,18 @@ export class SftpController {
       fill.className = `tx-progress-fill ${t.status}`;
       fill.style.width = `${pct}%`;
       track.appendChild(fill);
-      const meta = document.createElement('div');
-      meta.className = 'tx-row-meta';
-      const bytesSpan = document.createElement('span');
-      bytesSpan.textContent = t.total > 0 ? `${formatBytes(t.transferred)} / ${formatBytes(t.total)}` : formatBytes(t.transferred || 0);
-      const stateSpan = document.createElement('span');
-      stateSpan.textContent = this.formatTaskStatus(t);
-      meta.append(bytesSpan, stateSpan);
-      prog.append(track, meta);
 
-      const ops = document.createElement('div');
-      ops.className = 'tx-row-ops';
-      if (t.status === 'running') {
-        const cancelBtn = document.createElement('button');
-        cancelBtn.type = 'button';
-        cancelBtn.className = 'tx-btn tx-btn-danger';
-        cancelBtn.textContent = '取消';
-        cancelBtn.addEventListener('click', () => this.cancelOneTransfer(t.id));
-        ops.appendChild(cancelBtn);
-      } else if ((t.status === 'error' || t.status === 'cancelled') && this.retryableUploads.has(t.id)) {
-        const retryBtn = document.createElement('button');
-        retryBtn.type = 'button';
-        retryBtn.className = 'tx-btn';
-        retryBtn.textContent = '重试';
-        retryBtn.addEventListener('click', () => void this.retryUploadTask(t.id));
-        ops.appendChild(retryBtn);
-      }
-      row.append(main, prog, ops);
-      this.drawerBodyEl.appendChild(row);
+      const meta = document.createElement('div');
+      meta.className = 'tx-card-meta mono';
+      const sizeSpan = document.createElement('span');
+      sizeSpan.textContent = t.total > 0 ? `${formatBytes(t.transferred)} / ${formatBytes(t.total)}` : formatBytes(t.transferred || 0);
+      const statusSpan = document.createElement('span');
+      statusSpan.className = t.status === 'done' ? 'tx-status-done' : t.status === 'error' ? 'tx-status-error' : '';
+      statusSpan.textContent = this.formatTaskStatus(t);
+      meta.append(sizeSpan, statusSpan);
+
+      card.append(top, track, meta);
+      this.transferPopoverList.appendChild(card);
     }
   }
 
@@ -1352,20 +1469,41 @@ export class SftpController {
       this.selectedPaths.clear();
       this.applyFilter();
     });
-    this.txSumEl?.addEventListener('click', () => {
-      this.drawerOpen = !this.drawerOpen;
-      this.renderTransfers();
+    this.txSumEl?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      this.setTransferPanelOpen(!this.transferPanelOpen);
     });
-    document.getElementById('transfer-drawer-close')?.addEventListener('click', () => {
-      this.drawerOpen = false;
-      this.renderTransfers();
+    this.navTransferBtn?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      this.setTransferPanelOpen(!this.transferPanelOpen);
     });
+    this.transferPopover?.addEventListener('click', (e) => e.stopPropagation());
+    document.getElementById('transfer-popover-close')?.addEventListener('click', () => this.setTransferPanelOpen(false));
+    document.getElementById('transfer-dir-change')?.addEventListener('click', () => void this.pickAndSaveDownloadDir());
+    document.getElementById('transfer-dir-open')?.addEventListener('click', () => {
+      void webApi.openDownloadDir().catch((err) => this.deps.toast(err instanceof Error ? err.message : '无法打开下载目录', 'error'));
+    });
+    for (const tabId of ['tx-tab-all', 'tx-tab-download', 'tx-tab-upload']) {
+      document.getElementById(tabId)?.addEventListener('click', () => {
+        const btn = document.getElementById(tabId);
+        const filter = (btn?.dataset.txFilter as TransferFilter | undefined) || 'all';
+        this.transferFilter = filter;
+        for (const id of ['tx-tab-all', 'tx-tab-download', 'tx-tab-upload']) {
+          const el = document.getElementById(id);
+          const active = id === tabId;
+          el?.classList.toggle('active', active);
+          el?.setAttribute('aria-selected', String(active));
+        }
+        this.renderTransfers();
+      });
+    }
     document.getElementById('transfer-cancel-all')?.addEventListener('click', () => this.cancelAllTransfers());
     document.getElementById('transfer-clear-done')?.addEventListener('click', () => {
       for (const [id, task] of Array.from(this.transfers.entries())) {
         if (task.status !== 'running') {
           this.transfers.delete(id);
           this.retryableUploads.delete(id);
+          this.retryableDownloads.delete(id);
         }
       }
       this.renderTransfers();
@@ -1605,12 +1743,19 @@ export class SftpController {
     });
 
     if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
-      document.addEventListener('click', () => this.closeContextMenus());
+      document.addEventListener('click', (e) => {
+        this.closeContextMenus();
+        const target = e.target as Node | null;
+        if (this.transferPanelOpen && target && !this.navTransferWrap?.contains(target)) {
+          this.setTransferPanelOpen(false);
+        }
+      });
 
       // SFTP 快捷键支持 (Backspace 返回上一级, F5 刷新, Ctrl+F 搜索过滤)
       document.addEventListener('keydown', (e: KeyboardEvent) => {
         if (e.key === 'Escape') {
           this.closeContextMenus();
+          if (this.transferPanelOpen) this.setTransferPanelOpen(false);
           return;
         }
 

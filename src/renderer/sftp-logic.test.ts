@@ -5,6 +5,7 @@ import {
   deletePrompt,
   editorSaveBlock,
   failedLoadEffect,
+  filterTransferTasks,
   formatEta,
   formatSpeed,
   keepEditorOpen,
@@ -13,7 +14,9 @@ import {
   planUploads,
   remoteChildPath,
   remoteSubPath,
+  shortenPathMiddle,
   shouldRefreshOnUploadDone,
+  summarizeTransfers,
 } from './sftp-logic.ts';
 
 test('删除符号链接不会说成递归删除目录', () => {
@@ -112,6 +115,24 @@ test('分片计划、速率/ETA 格式化与精准刷新过滤正确生效', () 
     shouldRefreshOnUploadDone({ sessionId: 's1', direction: 'upload', status: 'done', remotePath: '/other/a.bin' }, 's1', '/data'),
     false,
   );
+
+  const sample = [
+    { direction: 'download' as const, status: 'running', speedBps: 50_000_000 },
+    { direction: 'upload' as const, status: 'running', speedBps: 30_000_000 },
+    { direction: 'download' as const, status: 'done' },
+  ];
+  assert.equal(filterTransferTasks(sample, 'all').length, 3);
+  assert.equal(filterTransferTasks(sample, 'download').length, 2);
+  assert.equal(filterTransferTasks(sample, 'upload').length, 1);
+  assert.deepEqual(summarizeTransfers(sample), {
+    total: 3,
+    running: 2,
+    downloads: 2,
+    uploads: 1,
+    totalSpeedBps: 80_000_000,
+  });
+  const short = shortenPathMiddle('C:\\Users\\Administrator\\Documents\\Projects\\TianShellDownloads', 36);
+  assert.ok(short.length <= 36 && short.includes('...') && short.endsWith('Downloads'));
 });
 
 test('权限只接受三位或四位八进制', () => {
@@ -123,4 +144,33 @@ test('权限只接受三位或四位八进制', () => {
   assert.equal(parseOctalMode('75'), null);
   assert.equal(parseOctalMode(''), null);
   assert.equal(parseOctalMode('75555'), null);
+});
+
+test('传输列表筛选、聚合统计与路径中间省略行为准确', () => {
+  const sample = [
+    { id: '1', direction: 'download' as const, status: 'running' as const, speedBps: 50 * 1024 * 1024 },
+    { id: '2', direction: 'upload' as const, status: 'running' as const, speedBps: 30 * 1024 * 1024 },
+    { id: '3', direction: 'download' as const, status: 'done' as const, speedBps: 999 },
+    { id: '4', direction: 'upload' as const, status: 'error' as const, speedBps: 0 },
+  ];
+  assert.equal(filterTransferTasks(sample, 'all').length, 4);
+  assert.deepEqual(filterTransferTasks(sample, 'download').map((t) => t.id), ['1', '3']);
+  assert.deepEqual(filterTransferTasks(sample, 'upload').map((t) => t.id), ['2', '4']);
+
+  const sum = summarizeTransfers(sample);
+  assert.deepEqual(sum, {
+    total: 4,
+    running: 2,
+    downloads: 2,
+    uploads: 2,
+    totalSpeedBps: 80 * 1024 * 1024,
+  });
+
+  assert.equal(shortenPathMiddle('D:\\Downloads', 40), 'D:\\Downloads');
+  const longPath = 'C:\\Users\\Administrator\\Documents\\Workspaces\\TianShell\\Downloads';
+  const shortened = shortenPathMiddle(longPath, 36);
+  assert.ok(shortened.includes('...'));
+  assert.ok(shortened.startsWith('C:\\Users\\'));
+  assert.ok(shortened.endsWith('Downloads'));
+  assert.ok(shortened.length <= 36);
 });

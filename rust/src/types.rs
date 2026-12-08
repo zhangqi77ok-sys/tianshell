@@ -1,3 +1,4 @@
+use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -136,6 +137,23 @@ fn default_true() -> bool {
     true
 }
 
+/// 解析系统默认下载存放目录（未自定义 `downloadDir` 时使用）。
+pub fn default_download_dir() -> PathBuf {
+    dirs::download_dir()
+        .or_else(|| dirs::home_dir().map(|home| home.join("Downloads")))
+        .unwrap_or_else(std::env::temp_dir)
+}
+
+/// 返回实际生效的下载存放目录：优先使用用户配置路径，空值回退至系统下载目录。
+pub fn effective_download_dir(configured: &str) -> PathBuf {
+    let trimmed = configured.trim();
+    if trimmed.is_empty() {
+        default_download_dir()
+    } else {
+        PathBuf::from(trimmed)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppSettings {
     #[serde(rename = "monitorIntervalMs")]
@@ -149,6 +167,8 @@ pub struct AppSettings {
     pub mcp_policy: String,
     #[serde(default = "default_true", rename = "mcpBlockDangerous")]
     pub mcp_block_dangerous: bool,
+    #[serde(default, rename = "downloadDir")]
+    pub download_dir: String,
 }
 
 impl Default for AppSettings {
@@ -160,6 +180,7 @@ impl Default for AppSettings {
             show_hidden_files: false,
             mcp_policy: default_mcp_policy(),
             mcp_block_dangerous: true,
+            download_dir: String::new(),
         }
     }
 }

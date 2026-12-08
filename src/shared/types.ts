@@ -78,6 +78,7 @@ export interface TransferTask {
   direction: 'upload' | 'download';
   filename: string;
   remotePath: string;
+  localPath?: string;
   transferred: number;
   total: number;
   status: 'running' | 'done' | 'error' | 'cancelled';
@@ -177,6 +178,8 @@ export interface AppSettings {
   monitorIntervalMs: number;
   mcpPolicy?: McpPolicy;
   mcpBlockDangerous?: boolean;
+  downloadDir?: string;
+  effectiveDownloadDir?: string;
 }
 
 export type IpcResult<T> = { ok: true; data: T } | { ok: false; error: string };

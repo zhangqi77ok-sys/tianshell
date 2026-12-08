@@ -171,6 +171,45 @@ export function shouldRefreshOnUploadDone(
   return remote === cur || remote.startsWith(`${cur}/`);
 }
 
+export type TransferFilter = 'all' | 'download' | 'upload';
+
+/** 按「全部 / 下载 / 上传」标签过滤传输任务列表。 */
+export function filterTransferTasks<T extends { direction: 'upload' | 'download' }>(
+  tasks: readonly T[],
+  filter: TransferFilter,
+): T[] {
+  if (filter === 'all') return [...tasks];
+  return tasks.filter((t) => t.direction === filter);
+}
+
+/** 汇总传输中心徽章计数与聚合实时速率。 */
+export function summarizeTransfers(
+  tasks: readonly { direction: 'upload' | 'download'; status: string; speedBps?: number }[],
+): { total: number; running: number; downloads: number; uploads: number; totalSpeedBps: number } {
+  let running = 0;
+  let downloads = 0;
+  let uploads = 0;
+  let totalSpeedBps = 0;
+  for (const t of tasks) {
+    if (t.direction === 'download') downloads += 1;
+    else uploads += 1;
+    if (t.status === 'running') {
+      running += 1;
+      totalSpeedBps += t.speedBps || 0;
+    }
+  }
+  return { total: tasks.length, running, downloads, uploads, totalSpeedBps };
+}
+
+/** 中间省略过长的本地下载路径，同时保留盘符前缀与末尾文件夹名称以便辨识。 */
+export function shortenPathMiddle(raw: string, maxLen = 40): string {
+  const text = raw.trim();
+  if (text.length <= maxLen) return text;
+  const keepHead = Math.max(8, Math.floor((maxLen - 3) * 0.42));
+  const keepTail = Math.max(10, maxLen - 3 - keepHead);
+  return `${text.slice(0, keepHead)}...${text.slice(-keepTail)}`;
+}
+
 export interface DeletePrompt {
   title: string;
   body: string;

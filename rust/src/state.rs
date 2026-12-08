@@ -27,6 +27,7 @@ pub struct AppState {
     pub transfers: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
     pub transfer_pool: Arc<TransferPool>,
     pub chunk_uploads: Arc<ChunkUploadRegistry>,
+    pub downloaded_files: Arc<Mutex<std::collections::HashSet<PathBuf>>>,
     pub download_grants: Arc<Mutex<DownloadGrants>>,
     pub sse: Arc<SseHub>,
     pub mcp_sessions: Arc<Mutex<std::collections::HashSet<String>>>,

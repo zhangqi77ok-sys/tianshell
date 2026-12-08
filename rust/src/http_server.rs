@@ -39,11 +39,13 @@ use crate::ssh::resolve_targets;
 use crate::state::{lock, AppState, SseHub};
 use crate::store::{HostStore, SettingsStore, SnippetStore, TunnelStore};
 use crate::transfer::{
-    choose_worker_count, parse_http_range, stream_sftp_download_parallel,
-    stream_sftp_download_single, ChunkUploadRegistry, ChunkUploadSession, RangeParse, SpeedMeter,
-    StreamDownloadResult, TransferPool, DEFAULT_PARALLEL_WORKERS, PARALLEL_THRESHOLD_BYTES,
-    UPLOAD_CHUNK_BYTES,
+    choose_worker_count, download_archive_to_disk, download_sftp_file_to_disk,
+    is_allowed_local_open_path, parse_http_range, stream_sftp_download_parallel,
+    stream_sftp_download_single, ChunkUploadRegistry, ChunkUploadSession, DiskDownloadResult,
+    RangeParse, SpeedMeter, StreamDownloadResult, TransferPool, DEFAULT_PARALLEL_WORKERS,
+    PARALLEL_THRESHOLD_BYTES, UPLOAD_CHUNK_BYTES,
 };
+use crate::types::{effective_download_dir, AppSettings};
 use crate::tunnel::TunnelManager;
 use crate::util::{hex_encode, restrict_user_dir, restrict_user_file};
 use crate::vault::load_or_create_master_key;
@@ -138,6 +140,7 @@ pub fn start_workbench(options: ServerOptions) -> Result<RunningServer, String> 
         transfers: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         transfer_pool: Arc::new(TransferPool::new()),
         chunk_uploads: Arc::new(ChunkUploadRegistry::new()),
+        downloaded_files: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
         download_grants: Arc::new(std::sync::Mutex::new(DownloadGrants::new())),
         sse: Arc::new(SseHub::default()),
         mcp_sessions: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
@@ -273,7 +276,11 @@ fn router(state: AppState) -> Router {
         .route("/api/sessions/:id/sftp/download", get(sftp_download))
         .route("/api/sessions/:id/sftp/archive-download", get(sftp_archive_download))
         .route("/api/sessions/:id/sftp/download-grant", post(issue_download_grant))
+        .route("/api/sessions/:id/sftp/download-to-disk", post(sftp_download_to_disk))
         .route("/api/downloads/:id", get(redeem_download))
+        .route("/api/local/pick-dir", post(pick_local_dir))
+        .route("/api/local/open", post(open_local_path))
+        .route("/api/local/open-download-dir", post(open_download_dir))
         .route("/api/mcp/cursor", post(write_cursor_mcp))
         .route("/api/mcp/sync-all", post(sync_all_mcp))
         // SFTP 上传走独立连接池 + O(1) 滑动窗口流式管道，单独禁用请求体体积上限，支持任意大小与并行分片续传。
@@ -650,8 +657,20 @@ async fn stop_tunnel(_auth: Authed, State(state): State<AppState>, Json(body): J
     json_ok(json!(true))
 }
 
+fn settings_payload(settings: &AppSettings) -> Value {
+    let mut val = serde_json::to_value(settings).unwrap_or_else(|_| json!({}));
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert(
+            "effectiveDownloadDir".into(),
+            json!(effective_download_dir(&settings.download_dir).to_string_lossy().to_string()),
+        );
+    }
+    val
+}
+
 async fn get_settings(_auth: Authed, State(state): State<AppState>) -> Response {
-    json_ok(json!(lock(&state.settings).get()))
+    let settings = lock(&state.settings).get().clone();
+    json_ok(settings_payload(&settings))
 }
 
 async fn put_settings(_auth: Authed, State(state): State<AppState>, Json(body): Json<Value>) -> Response {
@@ -659,7 +678,7 @@ async fn put_settings(_auth: Authed, State(state): State<AppState>, Json(body): 
         Ok(settings) => {
             state.hub.set_interval(settings.monitor_interval_ms);
             notify_catalog(&state, "settings");
-            json_ok(json!(settings))
+            json_ok(settings_payload(&settings))
         }
         Err(err) => json_err(StatusCode::BAD_REQUEST, err.to_string()),
     }
@@ -1726,6 +1745,7 @@ struct TransferEvent<'a> {
     direction: &'a str,
     filename: &'a str,
     remote_path: &'a str,
+    local_path: Option<String>,
     transferred: u64,
     total: u64,
     status: &'a str,
@@ -1737,21 +1757,26 @@ struct TransferEvent<'a> {
 impl<'a> TransferEvent<'a> {
     #[allow(clippy::too_many_arguments)]
     fn running(id: &'a str, session_id: &'a str, direction: &'a str, filename: &'a str, remote_path: &'a str, transferred: u64, total: u64, speed_bps: u64, parallel: usize) -> Self {
-        Self { id, session_id, direction, filename, remote_path, transferred, total, status: "running", speed_bps, parallel, error: None }
+        Self { id, session_id, direction, filename, remote_path, local_path: None, transferred, total, status: "running", speed_bps, parallel, error: None }
     }
 
     #[allow(clippy::too_many_arguments)]
     fn done(id: &'a str, session_id: &'a str, direction: &'a str, filename: &'a str, remote_path: &'a str, transferred: u64, total: u64, parallel: usize) -> Self {
-        Self { id, session_id, direction, filename, remote_path, transferred, total, status: "done", speed_bps: 0, parallel, error: None }
+        Self { id, session_id, direction, filename, remote_path, local_path: None, transferred, total, status: "done", speed_bps: 0, parallel, error: None }
+    }
+
+    fn with_local_path(mut self, local_path: String) -> Self {
+        self.local_path = Some(local_path);
+        self
     }
 
     fn cancelled(id: &'a str, session_id: &'a str, direction: &'a str, filename: &'a str, remote_path: &'a str, transferred: u64, total: u64) -> Self {
-        Self { id, session_id, direction, filename, remote_path, transferred, total, status: "cancelled", speed_bps: 0, parallel: 1, error: None }
+        Self { id, session_id, direction, filename, remote_path, local_path: None, transferred, total, status: "cancelled", speed_bps: 0, parallel: 1, error: None }
     }
 
     #[allow(clippy::too_many_arguments)]
     fn error(id: &'a str, session_id: &'a str, direction: &'a str, filename: &'a str, remote_path: &'a str, transferred: u64, total: u64, error: String) -> Self {
-        Self { id, session_id, direction, filename, remote_path, transferred, total, status: "error", speed_bps: 0, parallel: 1, error: Some(error) }
+        Self { id, session_id, direction, filename, remote_path, local_path: None, transferred, total, status: "error", speed_bps: 0, parallel: 1, error: Some(error) }
     }
 }
 
@@ -1769,8 +1794,11 @@ fn emit_transfer_event(hub: &SessionHub, ev: TransferEvent<'_>) {
         "speedBps": ev.speed_bps,
         "parallel": ev.parallel,
     });
-    if ev.status != "running" {
-        if let Some(obj) = task.as_object_mut() {
+    if let Some(obj) = task.as_object_mut() {
+        if let Some(lp) = ev.local_path {
+            obj.insert("localPath".into(), json!(lp));
+        }
+        if ev.status != "running" {
             obj.remove("speedBps");
         }
     }
@@ -1910,6 +1938,406 @@ async fn redeem_download(State(state): State<AppState>, headers: HeaderMap, IdPa
         }
     };
     with_private_download(response)
+}
+
+/// 直写到本地下载目录（绕过浏览器/WebView2 白色原生下载弹窗，自动按大文件启用 4 路并发并实时上报进度与本地落盘路径）。
+async fn sftp_download_to_disk(
+    _auth: Authed,
+    State(state): State<AppState>,
+    IdPath(id): IdPath<String>,
+    Json(body): Json<GrantBody>,
+) -> Response {
+    let remote = body.path.unwrap_or_default();
+    if remote.is_empty() {
+        return json_err(StatusCode::BAD_REQUEST, "缺少 path 参数");
+    }
+    let kind = match body.kind.as_deref() {
+        Some("archive") => DownloadKind::Archive,
+        Some("file") | None => DownloadKind::File,
+        Some(_) => return json_err(StatusCode::BAD_REQUEST, "kind 只能是 file 或 archive"),
+    };
+    let compress = body.compress.unwrap_or(true);
+    let items = body.items.filter(|list| !list.is_empty());
+    let filename = if kind == DownloadKind::Archive {
+        let req = match &items {
+            Some(list) => archive_batch_request(&remote, list, compress),
+            None => archive_request_with_format(&remote, compress),
+        };
+        match req {
+            Ok(packed) => packed.filename,
+            Err(message) => return json_err(StatusCode::BAD_REQUEST, message),
+        }
+    } else {
+        base_name(&remote)
+    };
+    let host_id = match resolve_ssh_host_id(&state, &id) {
+        Ok(hid) => hid,
+        Err(err) => return json_err(StatusCode::BAD_REQUEST, err),
+    };
+    let dest_dir = effective_download_dir(&lock(&state.settings).get().download_dir);
+    if let Err(err) = std::fs::create_dir_all(&dest_dir) {
+        return json_err(StatusCode::BAD_REQUEST, format!("无法创建下载目录 {}: {err}", dest_dir.display()));
+    }
+    let tid = Uuid::new_v4().to_string();
+    let cancel = Arc::new(AtomicBool::new(false));
+    lock(&state.transfers).insert(tid.clone(), cancel.clone());
+    emit_transfer_event(&state.hub, TransferEvent::running(&tid, &id, "download", &filename, &remote, 0, 0, 0, 1));
+
+    let state_task = state.clone();
+    let session_id = id.clone();
+    let remote_task = remote.clone();
+    let fname_task = filename.clone();
+    let tid_task = tid.clone();
+    let dest_task = dest_dir.clone();
+    tokio::task::spawn_blocking(move || {
+        if kind == DownloadKind::File {
+            run_disk_file_download(&state_task, &host_id, &session_id, &remote_task, &fname_task, &dest_task, &tid_task, &cancel);
+        } else {
+            run_disk_archive_download(&state_task, &host_id, &session_id, &remote_task, &fname_task, &dest_task, compress, items.as_deref(), &tid_task, &cancel);
+        }
+        lock(&state_task.transfers).remove(&tid_task);
+    });
+
+    json_ok(json!({
+        "tid": tid,
+        "filename": filename,
+        "downloadDir": dest_dir.to_string_lossy().to_string(),
+    }))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_disk_file_download(
+    state: &AppState,
+    host_id: &str,
+    session_id: &str,
+    remote_path: &str,
+    filename: &str,
+    dest_dir: &Path,
+    tid: &str,
+    cancel: &AtomicBool,
+) {
+    let (primary, pool_key, chain) = match acquire_healthy_transfer_conn(state, host_id) {
+        Ok(tuple) => tuple,
+        Err(err) => {
+            emit_transfer_event(&state.hub, TransferEvent::error(tid, session_id, "download", filename, remote_path, 0, 0, err));
+            return;
+        }
+    };
+    let stat = match primary.sftp().and_then(|s| s.stat(Path::new(remote_path))) {
+        Ok(st) => st,
+        Err(err) => {
+            emit_transfer_event(&state.hub, TransferEvent::error(tid, session_id, "download", filename, remote_path, 0, 0, err.to_string()));
+            return;
+        }
+    };
+    if let Some(msg) = crate::download_grant::file_download_rejected(DownloadKind::File, crate::sftp::read_node(stat.perm)) {
+        state.transfer_pool.checkin(pool_key, primary);
+        emit_transfer_event(&state.hub, TransferEvent::error(tid, session_id, "download", filename, remote_path, 0, 0, msg.to_string()));
+        return;
+    }
+    let total_size = stat.size.unwrap_or(0);
+    let mut sessions = vec![primary];
+    let target_workers = choose_worker_count(total_size, DEFAULT_PARALLEL_WORKERS);
+    if total_size >= PARALLEL_THRESHOLD_BYTES && target_workers > 1 {
+        for _ in 1..target_workers {
+            if let Ok((extra, _)) = state.transfer_pool.acquire_from_chain(&state.hosts, &chain, &pool_key) {
+                sessions.push(extra);
+            } else {
+                break;
+            }
+        }
+    }
+    let parallel = sessions.len();
+    let mut speed = SpeedMeter::new(Instant::now());
+    let mut last_emit = Instant::now() - PROGRESS_EMIT_INTERVAL;
+    let outcome = download_sftp_file_to_disk(&sessions, remote_path, dest_dir, filename, total_size, cancel, |sent| {
+        if last_emit.elapsed() >= PROGRESS_EMIT_INTERVAL {
+            let bps = speed.sample(sent, Instant::now());
+            emit_transfer_event(&state.hub, TransferEvent::running(tid, session_id, "download", filename, remote_path, sent, total_size, bps, parallel));
+            last_emit = Instant::now();
+        }
+    });
+    match outcome {
+        DiskDownloadResult::Completed { local_path, bytes } => {
+            for sess in sessions {
+                state.transfer_pool.checkin(pool_key.clone(), sess);
+            }
+            record_downloaded_file(state, &local_path);
+            let display_name = local_path.file_name().and_then(|n| n.to_str()).unwrap_or(filename);
+            emit_transfer_event(
+                &state.hub,
+                TransferEvent::done(tid, session_id, "download", display_name, remote_path, bytes, total_size.max(bytes), parallel)
+                    .with_local_path(strip_windows_verbatim(&local_path)),
+            );
+        }
+        DiskDownloadResult::Cancelled(sent) => {
+            emit_transfer_event(&state.hub, TransferEvent::cancelled(tid, session_id, "download", filename, remote_path, sent, total_size.max(sent)));
+        }
+        DiskDownloadResult::Failed(sent, err) => {
+            emit_transfer_event(&state.hub, TransferEvent::error(tid, session_id, "download", filename, remote_path, sent, total_size.max(sent), err));
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_disk_archive_download(
+    state: &AppState,
+    host_id: &str,
+    session_id: &str,
+    remote_path: &str,
+    filename: &str,
+    dest_dir: &Path,
+    compress: bool,
+    items: Option<&[String]>,
+    tid: &str,
+    cancel: &AtomicBool,
+) {
+    let (session, pool_key, _) = match acquire_healthy_transfer_conn(state, host_id) {
+        Ok(tuple) => tuple,
+        Err(err) => {
+            emit_transfer_event(&state.hub, TransferEvent::error(tid, session_id, "download", filename, remote_path, 0, 0, err));
+            return;
+        }
+    };
+    let command = match items {
+        Some(list) => match archive_batch_request(remote_path, list, compress) {
+            Ok(req) => req.command,
+            Err(msg) => {
+                state.transfer_pool.checkin(pool_key, session);
+                emit_transfer_event(&state.hub, TransferEvent::error(tid, session_id, "download", filename, remote_path, 0, 0, msg.to_string()));
+                return;
+            }
+        },
+        None => match crate::sftp::archive_tree(&session, remote_path)
+            .map_err(|e| e.to_string())
+            .and_then(|src| archive_request_with_format(&src, compress).map(|r| r.command).map_err(|m| m.to_string()))
+        {
+            Ok(cmd) => cmd,
+            Err(err) => {
+                state.transfer_pool.checkin(pool_key, session);
+                emit_transfer_event(&state.hub, TransferEvent::error(tid, session_id, "download", filename, remote_path, 0, 0, err));
+                return;
+            }
+        },
+    };
+    let mut speed = SpeedMeter::new(Instant::now());
+    let mut last_emit = Instant::now() - PROGRESS_EMIT_INTERVAL;
+    let outcome = download_archive_to_disk(&session, &command, dest_dir, filename, cancel, |sent| {
+        if last_emit.elapsed() >= PROGRESS_EMIT_INTERVAL {
+            let bps = speed.sample(sent, Instant::now());
+            emit_transfer_event(&state.hub, TransferEvent::running(tid, session_id, "download", filename, remote_path, sent, 0, bps, 1));
+            last_emit = Instant::now();
+        }
+    });
+    match outcome {
+        DiskDownloadResult::Completed { local_path, bytes } => {
+            state.transfer_pool.checkin(pool_key, session);
+            record_downloaded_file(state, &local_path);
+            let display_name = local_path.file_name().and_then(|n| n.to_str()).unwrap_or(filename);
+            emit_transfer_event(
+                &state.hub,
+                TransferEvent::done(tid, session_id, "download", display_name, remote_path, bytes, bytes.max(1), 1)
+                    .with_local_path(strip_windows_verbatim(&local_path)),
+            );
+        }
+        DiskDownloadResult::Cancelled(sent) => {
+            emit_transfer_event(&state.hub, TransferEvent::cancelled(tid, session_id, "download", filename, remote_path, sent, sent));
+        }
+        DiskDownloadResult::Failed(sent, err) => {
+            emit_transfer_event(&state.hub, TransferEvent::error(tid, session_id, "download", filename, remote_path, sent, sent, err));
+        }
+    }
+}
+
+fn record_downloaded_file(state: &AppState, path: &Path) {
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        let mut guard = lock(&state.downloaded_files);
+        if guard.len() > 500 {
+            guard.clear();
+        }
+        guard.insert(canon);
+    }
+}
+
+fn strip_windows_verbatim(path: &Path) -> String {
+    let text = path.to_string_lossy().to_string();
+    #[cfg(target_os = "windows")]
+    if let Some(stripped) = text.strip_prefix(r"\\?\") {
+        return stripped.to_string();
+    }
+    text
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct PickDirBody {
+    initial_dir: Option<String>,
+}
+
+/// 唤起系统原生目录选择框供用户设置下载存放目录。
+async fn pick_local_dir(
+    _auth: Authed,
+    State(state): State<AppState>,
+    body: Option<Json<PickDirBody>>,
+) -> Response {
+    let fallback = effective_download_dir(&lock(&state.settings).get().download_dir);
+    let initial = body
+        .and_then(|b| b.0.initial_dir)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| fallback.to_string_lossy().to_string());
+    match block(move || run_native_folder_picker(&initial)).await {
+        Ok(Some(picked)) => json_ok(json!({ "path": picked, "cancelled": false })),
+        Ok(None) => json_ok(json!({ "path": Value::Null, "cancelled": true })),
+        Err(err) => json_err(StatusCode::BAD_REQUEST, err),
+    }
+}
+
+fn run_native_folder_picker(initial_dir: &str) -> Result<Option<String>, String> {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let script = r#"
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+Add-Type -AssemblyName System.Windows.Forms
+$owner = New-Object System.Windows.Forms.Form
+$owner.TopMost = $true
+$dlg = New-Object System.Windows.Forms.FolderBrowserDialog
+$dlg.Description = '选择 TianShell 下载存放目录'
+$dlg.ShowNewFolderButton = $true
+$dlg.AutoUpgradeEnabled = $true
+if ($env:TIANSHELL_PICK_INITIAL -and (Test-Path -LiteralPath $env:TIANSHELL_PICK_INITIAL)) {
+  $dlg.SelectedPath = $env:TIANSHELL_PICK_INITIAL
+}
+if ($dlg.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK) {
+  Write-Output $dlg.SelectedPath
+}
+$owner.Dispose()
+"#;
+        let output = std::process::Command::new("powershell.exe")
+            .args(["-NoProfile", "-STA", "-WindowStyle", "Hidden", "-Command", script])
+            .env("TIANSHELL_PICK_INITIAL", initial_dir)
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map_err(|err| format!("无法打开系统目录选择框: {err}"))?;
+        if !output.status.success() {
+            return Err("系统目录选择框异常退出".into());
+        }
+        let picked = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        Ok(if picked.is_empty() { None } else { Some(picked) })
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let output = std::process::Command::new("osascript")
+            .args(["-e", "POSIX path of (choose folder with prompt \"选择 TianShell 下载存放目录\")"])
+            .output()
+            .map_err(|err| format!("无法打开目录选择框: {err}"))?;
+        let picked = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        Ok(if picked.is_empty() { None } else { Some(picked) })
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let output = std::process::Command::new("zenity")
+            .args(["--file-selection", "--directory", "--title=选择 TianShell 下载存放目录", &format!("--filename={initial_dir}/")])
+            .output()
+            .map_err(|err| format!("无法打开目录选择框（请手动输入路径）: {err}"))?;
+        let picked = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        Ok(if picked.is_empty() { None } else { Some(picked) })
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct OpenLocalBody {
+    path: Option<String>,
+    reveal: Option<bool>,
+}
+
+/// 打开或定位已下载的本地文件（严格校验路径属于当前下载目录或本次下载记录，杜绝越权打开任意系统文件）。
+async fn open_local_path(
+    _auth: Authed,
+    State(state): State<AppState>,
+    Json(body): Json<OpenLocalBody>,
+) -> Response {
+    let raw = body.path.unwrap_or_default();
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return json_err(StatusCode::BAD_REQUEST, "缺少有效的本地文件路径");
+    }
+    let target = PathBuf::from(trimmed);
+    let canon = match std::fs::canonicalize(&target) {
+        Ok(p) => p,
+        Err(_) => return json_err(StatusCode::NOT_FOUND, "本地文件不存在或已被移动"),
+    };
+    let dl_dir = effective_download_dir(&lock(&state.settings).get().download_dir);
+    let allowed = {
+        let recorded = lock(&state.downloaded_files);
+        is_allowed_local_open_path(&canon, &dl_dir, &recorded)
+    };
+    if !allowed {
+        return json_err(StatusCode::FORBIDDEN, "仅允许打开或定位下载目录中的已下载文件");
+    }
+    let reveal = body.reveal.unwrap_or(false);
+    match open_path_in_os(&canon, reveal) {
+        Ok(()) => json_ok(json!(true)),
+        Err(err) => json_err(StatusCode::BAD_REQUEST, err),
+    }
+}
+
+/// 打开当前配置的下载存放目录。
+async fn open_download_dir(_auth: Authed, State(state): State<AppState>) -> Response {
+    let dl_dir = effective_download_dir(&lock(&state.settings).get().download_dir);
+    if let Err(err) = std::fs::create_dir_all(&dl_dir) {
+        return json_err(StatusCode::BAD_REQUEST, format!("无法访问下载目录: {err}"));
+    }
+    let canon = std::fs::canonicalize(&dl_dir).unwrap_or(dl_dir);
+    match open_path_in_os(&canon, false) {
+        Ok(()) => json_ok(json!(true)),
+        Err(err) => json_err(StatusCode::BAD_REQUEST, err),
+    }
+}
+
+fn open_path_in_os(path: &Path, reveal: bool) -> Result<(), String> {
+    let clean = strip_windows_verbatim(path);
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        if clean.contains('"') {
+            return Err("本地路径包含非法引号字符".into());
+        }
+        let mut cmd = std::process::Command::new("explorer.exe");
+        if reveal {
+            // Windows explorer.exe 要求引号位于 /select, 之后，使用 raw_arg 避免含空格路径定位失败
+            cmd.raw_arg(format!("/select,\"{clean}\""));
+        } else {
+            cmd.arg(&clean);
+        }
+        cmd.spawn().map_err(|err| format!("无法调用系统资源管理器: {err}"))?;
+        Ok(())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let mut cmd = std::process::Command::new("open");
+        if reveal {
+            cmd.arg("-R");
+        }
+        cmd.arg(&clean);
+        cmd.spawn().map_err(|err| format!("无法打开本地路径: {err}"))?;
+        Ok(())
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let target_arg = if reveal {
+            path.parent().map(|p| p.to_string_lossy().to_string()).unwrap_or(clean)
+        } else {
+            clean
+        };
+        std::process::Command::new("xdg-open")
+            .arg(target_arg)
+            .spawn()
+            .map_err(|err| format!("无法打开本地路径: {err}"))?;
+        Ok(())
+    }
 }
 
 async fn write_cursor_mcp(_auth: Authed, State(state): State<AppState>, Json(body): Json<CursorWriteBody>) -> Response {

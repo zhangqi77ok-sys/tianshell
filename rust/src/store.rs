@@ -522,6 +522,16 @@ impl SettingsStore {
         if let Some(block_dangerous) = patch.get("mcpBlockDangerous").and_then(|v| v.as_bool()) {
             next.mcp_block_dangerous = block_dangerous;
         }
+        if let Some(dir) = patch.get("downloadDir").and_then(|v| v.as_str()) {
+            let trimmed = dir.trim();
+            if trimmed.contains('\0') {
+                return Err(StoreError::Invalid("下载目录路径包含非法字符".into()));
+            }
+            if trimmed.chars().count() > 512 {
+                return Err(StoreError::Invalid("下载目录路径太长了".into()));
+            }
+            next.download_dir = trimmed.to_string();
+        }
         self.update(next)
     }
 }
@@ -619,6 +629,7 @@ fn normalize_settings(mut settings: AppSettings) -> AppSettings {
     if !matches!(settings.mcp_policy.as_str(), "full" | "readonly" | "paused") {
         settings.mcp_policy = "full".into();
     }
+    settings.download_dir = settings.download_dir.trim().to_string();
     settings
 }
 

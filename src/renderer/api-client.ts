@@ -144,6 +144,39 @@ export const webApi = {
         ...(opts?.items?.length ? { items: opts.items } : {}),
       }),
     }),
+  sftpDownloadToDisk: (
+    sid: string,
+    targetPath: string,
+    kind: 'file' | 'archive',
+    opts?: { compress?: boolean; items?: string[] },
+  ) =>
+    apiRequest<{ tid: string; filename: string; downloadDir: string }>(
+      `/api/sessions/${encodeURIComponent(sid)}/sftp/download-to-disk`,
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          path: targetPath,
+          kind,
+          ...(opts?.compress !== undefined ? { compress: opts.compress } : {}),
+          ...(opts?.items?.length ? { items: opts.items } : {}),
+        }),
+      },
+    ),
+  pickLocalDir: (initialDir?: string) =>
+    apiRequest<{ path: string | null; cancelled: boolean }>('/api/local/pick-dir', {
+      method: 'POST',
+      body: JSON.stringify(initialDir ? { initialDir } : {}),
+    }),
+  openLocalFile: (filePath: string, reveal = false) =>
+    apiRequest<boolean>('/api/local/open', {
+      method: 'POST',
+      body: JSON.stringify({ path: filePath, reveal }),
+    }),
+  openDownloadDir: () =>
+    apiRequest<boolean>('/api/local/open-download-dir', {
+      method: 'POST',
+      body: JSON.stringify({}),
+    }),
   writeCursorMcp: () =>
     apiRequest<{ action: 'created' | 'updated' | 'unchanged'; path: string; synced?: McpClientSyncItem[] }>('/api/mcp/cursor', {
       method: 'POST',

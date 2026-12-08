@@ -1,14 +1,15 @@
 //! 独立高速文件传输引擎：提供隔离于交互侧通道的 SSH 传输连接池、自适应动态读写窗口、
 //! RFC 9110 Range 断点续传解析、大文件并行分段调度与分片续传注册表。
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::io::{Read, Seek, SeekFrom};
-use std::path::Path;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use bytes::Bytes;
 use ssh2::Session;
+use crate::download_grant::archive_failure;
 use crate::ssh::{connect_chain, resolve_targets, SshTarget};
 use crate::state::lock;
 use crate::store::HostStore;
@@ -604,6 +605,373 @@ fn run_http_parallel_worker(
     }
 }
 
+/// 直写本地磁盘的下载结果，包含最终落盘绝对路径与已传输字节数。
+pub enum DiskDownloadResult {
+    Completed { local_path: PathBuf, bytes: u64 },
+    Cancelled(u64),
+    Failed(u64, String),
+}
+
+/// 清洗远端文件名为跨平台安全的本地单段文件名，防止路径穿越与 Windows 非法字符报错。
+pub fn sanitize_local_filename(name: &str) -> String {
+    let leaf = name.rsplit(['/', '\\']).next().unwrap_or("");
+    let cleaned: String = leaf
+        .chars()
+        .map(|c| match c {
+            '\0' | '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' => '_',
+            c if c.is_control() => '_',
+            c => c,
+        })
+        .collect();
+    let trimmed = cleaned.trim().trim_end_matches(['.', ' ']);
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        "download.bin".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// 在目标目录下生成不覆写已有文件的本地路径（保留 `.tar.gz` 等双扩展名，如 `logs (1).tar.gz`）。
+pub fn unique_local_path(dir: &Path, filename: &str) -> PathBuf {
+    let safe = sanitize_local_filename(filename);
+    let initial = dir.join(&safe);
+    if !initial.exists() {
+        return initial;
+    }
+    let (stem, ext) = split_compound_ext(&safe);
+    for idx in 1..=9999 {
+        let candidate = if ext.is_empty() {
+            dir.join(format!("{stem} ({idx})"))
+        } else {
+            dir.join(format!("{stem} ({idx}){ext}"))
+        };
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    let nonce = &uuid::Uuid::new_v4().simple().to_string()[..8];
+    if ext.is_empty() {
+        dir.join(format!("{stem}-{nonce}"))
+    } else {
+        dir.join(format!("{stem}-{nonce}{ext}"))
+    }
+}
+
+fn split_compound_ext(name: &str) -> (&str, &str) {
+    let lower = name.to_ascii_lowercase();
+    for compound in [".tar.gz", ".tar.bz2", ".tar.xz", ".tar.zst"] {
+        if lower.ends_with(compound) && name.len() > compound.len() {
+            let cut = name.len() - compound.len();
+            return (&name[..cut], &name[cut..]);
+        }
+    }
+    match name.rfind('.') {
+        Some(pos) if pos > 0 => (&name[..pos], &name[pos..]),
+        _ => (name, ""),
+    }
+}
+
+/// 校验本地文件打开/定位请求是否位于受信任下载目录或本次下载白名单内，防止任意本机路径越权打开。
+pub fn is_allowed_local_open_path(target: &Path, download_dir: &Path, recorded: &HashSet<PathBuf>) -> bool {
+    let Ok(canon_target) = std::fs::canonicalize(target) else {
+        return false;
+    };
+    if recorded.contains(&canon_target) {
+        return true;
+    }
+    if let Ok(canon_dir) = std::fs::canonicalize(download_dir) {
+        return canon_target.starts_with(&canon_dir);
+    }
+    false
+}
+
+/// 将远端单个 SFTP 文件通过 1~4 路连接直接流式落盘到本地目录（原子临时文件，零浏览器弹窗，支持随时取消）。
+pub fn download_sftp_file_to_disk(
+    sessions: &[Session],
+    remote_path: &str,
+    dest_dir: &Path,
+    filename: &str,
+    total_size: u64,
+    cancel: &AtomicBool,
+    mut on_progress: impl FnMut(u64) + Send,
+) -> DiskDownloadResult {
+    if sessions.is_empty() {
+        return DiskDownloadResult::Failed(0, "无可用传输连接".into());
+    }
+    if let Err(err) = std::fs::create_dir_all(dest_dir) {
+        return DiskDownloadResult::Failed(0, format!("无法创建下载目录: {err}"));
+    }
+    let safe_name = sanitize_local_filename(filename);
+    let staging = dest_dir.join(format!(".{safe_name}.tianshell-dl-{}", uuid::Uuid::new_v4().simple()));
+    let result = if sessions.len() <= 1 || total_size < PARALLEL_THRESHOLD_BYTES {
+        download_single_to_staging(&sessions[0], remote_path, &staging, total_size, cancel, &mut on_progress)
+    } else {
+        download_parallel_to_staging(sessions, remote_path, &staging, total_size, cancel, &mut on_progress)
+    };
+    match result {
+        Ok(bytes) => {
+            let final_path = unique_local_path(dest_dir, &safe_name);
+            match std::fs::rename(&staging, &final_path) {
+                Ok(()) => DiskDownloadResult::Completed { local_path: final_path, bytes },
+                Err(err) => {
+                    let _ = std::fs::remove_file(&staging);
+                    DiskDownloadResult::Failed(bytes, format!("落盘重命名失败: {err}"))
+                }
+            }
+        }
+        Err((bytes, true, _)) => {
+            let _ = std::fs::remove_file(&staging);
+            DiskDownloadResult::Cancelled(bytes)
+        }
+        Err((bytes, false, err)) => {
+            let _ = std::fs::remove_file(&staging);
+            DiskDownloadResult::Failed(bytes, err)
+        }
+    }
+}
+
+fn download_single_to_staging(
+    session: &Session,
+    remote_path: &str,
+    staging: &Path,
+    total_size: u64,
+    cancel: &AtomicBool,
+    on_progress: &mut impl FnMut(u64),
+) -> Result<u64, (u64, bool, String)> {
+    let sftp = session.sftp().map_err(|e| (0, false, e.to_string()))?;
+    let mut rf = sftp.open(Path::new(remote_path)).map_err(|e| (0, false, e.to_string()))?;
+    let mut lf = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(staging)
+        .map_err(|e| (0, false, e.to_string()))?;
+    let mut win = AdaptiveWindow::for_download();
+    let mut buf = vec![0u8; win.current()];
+    let mut sent = 0u64;
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Err((sent, true, "用户已取消下载".into()));
+        }
+        if buf.len() != win.current() {
+            buf.resize(win.current(), 0);
+        }
+        let started = Instant::now();
+        let n = rf.read(&mut buf).map_err(|e| (sent, false, e.to_string()))?;
+        if n == 0 {
+            break;
+        }
+        lf.write_all(&buf[..n]).map_err(|e| (sent, false, e.to_string()))?;
+        sent = sent.saturating_add(n as u64);
+        win.record(n, started.elapsed());
+        on_progress(sent.min(total_size.max(sent)));
+    }
+    lf.flush().map_err(|e| (sent, false, e.to_string()))?;
+    Ok(sent)
+}
+
+fn download_parallel_to_staging(
+    sessions: &[Session],
+    remote_path: &str,
+    staging: &Path,
+    total_size: u64,
+    cancel: &AtomicBool,
+    on_progress: &mut impl FnMut(u64),
+) -> Result<u64, (u64, bool, String)> {
+    let init_file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(staging)
+        .map_err(|e| (0, false, e.to_string()))?;
+    init_file.set_len(total_size).map_err(|e| (0, false, e.to_string()))?;
+    drop(init_file);
+
+    let segments = plan_segments(0, total_size, PARALLEL_BLOCK_BYTES * 2);
+    let next_idx = AtomicUsize::new(0);
+    let downloaded = AtomicU64::new(0);
+    let failed = AtomicBool::new(false);
+    let first_err: Mutex<Option<String>> = Mutex::new(None);
+    let done_workers = AtomicBool::new(false);
+
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(sessions.len());
+        for sess in sessions {
+            let segs = &segments;
+            let next_ref = &next_idx;
+            let dl_ref = &downloaded;
+            let fail_ref = &failed;
+            let err_ref = &first_err;
+            handles.push(scope.spawn(move || {
+                let step: Result<(), String> = (|| {
+                    let sftp = sess.sftp().map_err(|e| e.to_string())?;
+                    let mut rf = sftp.open(Path::new(remote_path)).map_err(|e| e.to_string())?;
+                    let mut lf = std::fs::OpenOptions::new().write(true).open(staging).map_err(|e| e.to_string())?;
+                    let mut win = AdaptiveWindow::for_download();
+                    let mut buf = vec![0u8; win.current()];
+                    while !cancel.load(Ordering::Relaxed) && !fail_ref.load(Ordering::Relaxed) {
+                        let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                        let Some(seg) = segs.get(idx) else { break };
+                        rf.seek(SeekFrom::Start(seg.offset)).map_err(|e| e.to_string())?;
+                        lf.seek(SeekFrom::Start(seg.offset)).map_err(|e| e.to_string())?;
+                        let mut left = seg.len;
+                        while left > 0 {
+                            if cancel.load(Ordering::Relaxed) || fail_ref.load(Ordering::Relaxed) {
+                                return Ok(());
+                            }
+                            if buf.len() != win.current() {
+                                buf.resize(win.current(), 0);
+                            }
+                            let want = (left as usize).min(buf.len());
+                            let started = Instant::now();
+                            let n = rf.read(&mut buf[..want]).map_err(|e| e.to_string())?;
+                            if n == 0 {
+                                return Err("远端文件在并行下载期间发生截断".into());
+                            }
+                            lf.write_all(&buf[..n]).map_err(|e| e.to_string())?;
+                            left -= n as u64;
+                            dl_ref.fetch_add(n as u64, Ordering::Relaxed);
+                            win.record(n, started.elapsed());
+                        }
+                    }
+                    Ok(())
+                })();
+                if let Err(err) = step {
+                    fail_ref.store(true, Ordering::Relaxed);
+                    let mut guard = lock(err_ref);
+                    if guard.is_none() {
+                        *guard = Some(err);
+                    }
+                }
+            }));
+        }
+        // 主线程以 80ms 节拍安全上报总进度，避免多线程争抢进度回调。
+        while !done_workers.load(Ordering::Relaxed) {
+            on_progress(downloaded.load(Ordering::Relaxed));
+            if handles.iter().all(|h| h.is_finished()) {
+                done_workers.store(true, Ordering::Relaxed);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(80));
+        }
+    });
+
+    let sent = downloaded.load(Ordering::Relaxed);
+    if cancel.load(Ordering::Relaxed) {
+        return Err((sent, true, "用户已取消下载".into()));
+    }
+    if let Some(err) = first_err.into_inner().ok().flatten() {
+        return Err((sent, false, err));
+    }
+    Ok(sent)
+}
+
+/// 将远端 `tar` 归档输出流直接落盘至本地目录（支持 `.tar.gz` 与免压缩 `.tar`，取消自动清理临时文件）。
+pub fn download_archive_to_disk(
+    session: &Session,
+    command: &str,
+    dest_dir: &Path,
+    filename: &str,
+    cancel: &AtomicBool,
+    mut on_progress: impl FnMut(u64),
+) -> DiskDownloadResult {
+    if let Err(err) = std::fs::create_dir_all(dest_dir) {
+        return DiskDownloadResult::Failed(0, format!("无法创建下载目录: {err}"));
+    }
+    let safe_name = sanitize_local_filename(filename);
+    let staging = dest_dir.join(format!(".{safe_name}.tianshell-dl-{}", uuid::Uuid::new_v4().simple()));
+    let mut sent = 0u64;
+    let step: Result<(), (bool, String)> = (|| {
+        let mut lf = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&staging)
+            .map_err(|e| (false, e.to_string()))?;
+        session.set_blocking(true);
+        let mut channel = session.channel_session().map_err(|e| (false, e.to_string()))?;
+        channel.exec(command).map_err(|e| (false, format!("执行远端打包失败: {e}")))?;
+        session.set_blocking(false);
+        let mut buf = vec![0u8; MIN_WINDOW_BYTES];
+        let mut err_buf = [0u8; 1024];
+        let mut stderr = String::new();
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                session.set_blocking(true);
+                return Err((true, "用户已取消打包下载".into()));
+            }
+            let mut idle = true;
+            match channel.read(&mut buf) {
+                Ok(0) => {}
+                Ok(n) => {
+                    idle = false;
+                    lf.write_all(&buf[..n]).map_err(|e| {
+                        session.set_blocking(true);
+                        (false, e.to_string())
+                    })?;
+                    sent = sent.saturating_add(n as u64);
+                    on_progress(sent);
+                }
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {}
+                Err(e) => {
+                    session.set_blocking(true);
+                    return Err((false, e.to_string()));
+                }
+            }
+            {
+                let mut stderr_stream = channel.stderr();
+                match stderr_stream.read(&mut err_buf) {
+                    Ok(0) => {}
+                    Ok(n) => {
+                        idle = false;
+                        if stderr.len() < 1024 {
+                            let take = n.min(1024 - stderr.len());
+                            stderr.push_str(&String::from_utf8_lossy(&err_buf[..take]));
+                        }
+                    }
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => {}
+                    Err(e) => {
+                        session.set_blocking(true);
+                        return Err((false, e.to_string()));
+                    }
+                }
+            }
+            if channel.eof() && idle {
+                break;
+            }
+            if idle {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        session.set_blocking(true);
+        channel.wait_close().ok();
+        let exit_code = channel.exit_status().unwrap_or(-1);
+        if let Some(msg) = archive_failure(exit_code, &stderr) {
+            return Err((false, msg));
+        }
+        lf.flush().map_err(|e| (false, e.to_string()))?;
+        Ok(())
+    })();
+
+    match step {
+        Ok(()) => {
+            let final_path = unique_local_path(dest_dir, &safe_name);
+            match std::fs::rename(&staging, &final_path) {
+                Ok(()) => DiskDownloadResult::Completed { local_path: final_path, bytes: sent },
+                Err(err) => {
+                    let _ = std::fs::remove_file(&staging);
+                    DiskDownloadResult::Failed(sent, format!("落盘重命名失败: {err}"))
+                }
+            }
+        }
+        Err((true, _)) => {
+            let _ = std::fs::remove_file(&staging);
+            DiskDownloadResult::Cancelled(sent)
+        }
+        Err((false, err)) => {
+            let _ = std::fs::remove_file(&staging);
+            DiskDownloadResult::Failed(sent, err)
+        }
+    }
+}
+
 /// Web 大文件分片并行上传与断点续传会话。
 pub struct ChunkUploadSession {
     pub upload_id: String,
@@ -779,5 +1147,45 @@ mod tests {
         assert!(bps1 > 19 * 1024 * 1024 && bps1 < 22 * 1024 * 1024, "bps1={bps1}");
         let bps2 = meter.sample(20 * 1024 * 1024, t0 + Duration::from_millis(1000));
         assert!(bps2 > 19 * 1024 * 1024 && bps2 < 22 * 1024 * 1024, "bps2={bps2}");
+    }
+
+    #[test]
+    fn unique_local_path_preserves_compound_ext_and_sanitizes_name() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(sanitize_local_filename("a/b/c:bad*name?.tar.gz"), "c_bad_name_.tar.gz");
+        assert_eq!(sanitize_local_filename(".."), "download.bin");
+
+        let p0 = unique_local_path(dir.path(), "backup.tar.gz");
+        assert_eq!(p0.file_name().unwrap(), "backup.tar.gz");
+        std::fs::write(&p0, b"1").unwrap();
+
+        let p1 = unique_local_path(dir.path(), "backup.tar.gz");
+        assert_eq!(p1.file_name().unwrap(), "backup (1).tar.gz");
+        std::fs::write(&p1, b"2").unwrap();
+
+        let p2 = unique_local_path(dir.path(), "backup.tar.gz");
+        assert_eq!(p2.file_name().unwrap(), "backup (2).tar.gz");
+    }
+
+    #[test]
+    fn is_allowed_local_open_path_blocks_paths_outside_download_dir() {
+        let dl_dir = tempfile::tempdir().unwrap();
+        let other_dir = tempfile::tempdir().unwrap();
+        let ok_file = dl_dir.path().join("ok.tar");
+        let outside_file = other_dir.path().join("secret.txt");
+        std::fs::write(&ok_file, b"ok").unwrap();
+        std::fs::write(&outside_file, b"no").unwrap();
+
+        let mut recorded = HashSet::new();
+        assert!(is_allowed_local_open_path(&ok_file, dl_dir.path(), &recorded));
+        assert!(!is_allowed_local_open_path(&outside_file, dl_dir.path(), &recorded));
+        assert!(!is_allowed_local_open_path(
+            &dl_dir.path().join("..").join(other_dir.path().file_name().unwrap()).join("secret.txt"),
+            dl_dir.path(),
+            &recorded
+        ));
+
+        recorded.insert(std::fs::canonicalize(&outside_file).unwrap());
+        assert!(is_allowed_local_open_path(&outside_file, dl_dir.path(), &recorded));
     }
 }

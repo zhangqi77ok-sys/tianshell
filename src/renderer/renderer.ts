@@ -240,6 +240,20 @@ const sftpCtrl = new SftpController({
   promptText,
   confirm: confirmAction,
   onDirChange: () => updateSessionContext(),
+  onDownloadDirUpdated: (downloadDir, effectiveDir) => {
+    const dlInput = document.getElementById('set-download-dir') as HTMLInputElement | null;
+    if (dlInput) {
+      dlInput.value = downloadDir;
+      dlInput.placeholder = effectiveDir || '默认使用系统下载目录 (Downloads)';
+    }
+  },
+  onTransferPanelOpen: () => {
+    document.getElementById('nav-ops-menu')?.classList.add('hidden');
+    document.getElementById('nav-ops-toggle')?.setAttribute('aria-expanded', 'false');
+    const more = document.getElementById('nav-more');
+    more?.parentElement?.classList.remove('open');
+    more?.setAttribute('aria-expanded', 'false');
+  },
 });
 
 const treeCtrl = new HostTreeController({
@@ -1495,6 +1509,11 @@ function bindGlobalUi(): void {
     e.stopPropagation();
     const open = navOpsMenu?.classList.toggle('hidden') === false;
     navOpsToggle.setAttribute('aria-expanded', open ? 'true' : 'false');
+    if (open) {
+      moreWrap?.classList.remove('open');
+      moreBtn?.setAttribute('aria-expanded', 'false');
+      sftpCtrl.setTransferPanelOpen(false);
+    }
     if (open && tabHistory?.classList.contains('active')) {
       void monCtrl.refreshHistory();
     }
@@ -1505,6 +1524,11 @@ function bindGlobalUi(): void {
     event.stopPropagation();
     const open = moreWrap?.classList.toggle('open') ?? false;
     moreBtn.setAttribute('aria-expanded', open ? 'true' : 'false');
+    if (open) {
+      navOpsMenu?.classList.add('hidden');
+      navOpsToggle?.setAttribute('aria-expanded', 'false');
+      sftpCtrl.setTransferPanelOpen(false);
+    }
   });
   window.addEventListener('click', (e) => {
     if (navOpsMenu && !navOpsMenu.classList.contains('hidden') && !navOpsMenu.contains(e.target as Node) && e.target !== navOpsToggle) {
@@ -1542,7 +1566,7 @@ function bindGlobalUi(): void {
     if (mouseEvent.button !== 0) return;
     const target = mouseEvent.target as HTMLElement | null;
     if (!target) return;
-    if (target.closest('button, input, select, textarea, .segmented-control, .ops-menu, .nav-host-badge, .toggle-chip, .split-controls')) {
+    if (target.closest('button, input, select, textarea, .segmented-control, .ops-menu, .transfer-popover, .transfer-dropdown-wrap, .nav-host-badge, .toggle-chip, .split-controls')) {
       return;
     }
     (window as any).ipc?.postMessage('drag');
@@ -1550,7 +1574,7 @@ function bindGlobalUi(): void {
 
   globalNav?.addEventListener('dblclick', (e: Event) => {
     const target = (e as MouseEvent).target as HTMLElement | null;
-    if (!target || target.closest('button, input, select, textarea, .segmented-control, .ops-menu, .nav-host-badge, .toggle-chip, .split-controls')) {
+    if (!target || target.closest('button, input, select, textarea, .segmented-control, .ops-menu, .transfer-popover, .transfer-dropdown-wrap, .nav-host-badge, .toggle-chip, .split-controls')) {
       return;
     }
     (window as any).ipc?.postMessage('max');
@@ -1624,15 +1648,33 @@ function bindGlobalUi(): void {
     moreWrap?.classList.remove('open');
   });
   document.getElementById('cancel-settings')?.addEventListener('click', () => setDlg.close());
+  document.getElementById('pick-download-dir')?.addEventListener('click', async () => {
+    const dlInput = document.getElementById('set-download-dir') as HTMLInputElement | null;
+    try {
+      const initial = dlInput?.value.trim() || dlInput?.placeholder || undefined;
+      const picked = await webApi.pickLocalDir(initial && !initial.startsWith('默认') ? initial : undefined);
+      if (!picked.cancelled && picked.path && dlInput) {
+        dlInput.value = picked.path;
+      }
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '选择目录失败', 'error');
+    }
+  });
+  document.getElementById('reset-download-dir')?.addEventListener('click', () => {
+    const dlInput = document.getElementById('set-download-dir') as HTMLInputElement | null;
+    if (dlInput) dlInput.value = '';
+  });
   document.getElementById('mcp-policy-btn')?.addEventListener('click', () => void cycleMcpPolicy());
   document.getElementById('settings-form')?.addEventListener('submit', async (e) => {
     e.preventDefault();
     try {
+      const dlInput = document.getElementById('set-download-dir') as HTMLInputElement | null;
       const s = await webApi.updateSettings({
         theme: (document.getElementById('set-theme') as HTMLSelectElement).value as 'dark' | 'light',
         fontSize: Number((document.getElementById('set-font') as HTMLInputElement).value),
         monitorIntervalMs: Number((document.getElementById('set-interval') as HTMLInputElement).value),
         showHiddenFiles: (document.getElementById('set-hidden') as HTMLInputElement).checked,
+        downloadDir: dlInput ? dlInput.value.trim() : '',
         mcpPolicy: (document.getElementById('set-mcp-policy') as HTMLSelectElement).value as McpPolicy,
         mcpBlockDangerous: (document.getElementById('set-mcp-block-dangerous') as HTMLInputElement).checked,
       });
@@ -1641,6 +1683,12 @@ function bindGlobalUi(): void {
       syncThemeToggle();
       applyTermTheme();
       sftpCtrl.setShowHidden(s.showHiddenFiles);
+      const effDir = s.effectiveDownloadDir || s.downloadDir || '';
+      sftpCtrl.setDownloadDir(effDir);
+      if (dlInput) {
+        dlInput.value = s.downloadDir || '';
+        dlInput.placeholder = effDir || '默认使用系统下载目录 (Downloads)';
+      }
       currentMcpPolicy = normalizeMcpPolicy(s.mcpPolicy);
       renderMcpPolicyPill(currentMcpPolicy);
       for (const tab of tabs.values()) tab.term.options.fontSize = fontSize;
@@ -1798,18 +1846,25 @@ async function applySettings(): Promise<void> {
   syncThemeToggle();
   applyTermTheme();
   sftpCtrl.setShowHidden(s.showHiddenFiles);
+  const effDir = s.effectiveDownloadDir || s.downloadDir || '';
+  sftpCtrl.setDownloadDir(effDir);
   currentMcpPolicy = normalizeMcpPolicy(s.mcpPolicy);
   renderMcpPolicyPill(currentMcpPolicy);
   const theme = document.getElementById('set-theme') as HTMLSelectElement | null;
   const font = document.getElementById('set-font') as HTMLInputElement | null;
   const interval = document.getElementById('set-interval') as HTMLInputElement | null;
   const hidden = document.getElementById('set-hidden') as HTMLInputElement | null;
+  const dlInput = document.getElementById('set-download-dir') as HTMLInputElement | null;
   const policySel = document.getElementById('set-mcp-policy') as HTMLSelectElement | null;
   const dangerChk = document.getElementById('set-mcp-block-dangerous') as HTMLInputElement | null;
   if (theme) theme.value = s.theme;
   if (font) font.value = String(s.fontSize);
   if (interval) interval.value = String(s.monitorIntervalMs);
   if (hidden) hidden.checked = s.showHiddenFiles;
+  if (dlInput) {
+    dlInput.value = s.downloadDir || '';
+    dlInput.placeholder = effDir || '默认使用系统下载目录 (Downloads)';
+  }
   if (policySel) policySel.value = currentMcpPolicy;
   if (dangerChk) dangerChk.checked = s.mcpBlockDangerous !== false;
   for (const tab of tabs.values()) tab.term.options.fontSize = fontSize;

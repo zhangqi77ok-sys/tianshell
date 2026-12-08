@@ -73,7 +73,7 @@ jobs:
             "## TianShell $tag AI Agent 能力飞跃、安全加固与稳定性全面升级",
             '',
             '### AI Agent 核心能力升级（44 个 MCP 工具）',
-            '- **不限大小高速并发上传下载、文件夹上传与断点续传 (`sftp_transfer` / Web SFTP)**：传输任务全面切至独立 `TransferPool` 连接池（彻底解放 `SideSsh`，传 10GB 文件时目录浏览、监控与并发任务零阻塞）；自适应大窗口（256KB→2MB/4MB）+ 滑动补水流水线，`>= 64MB` 大文件自动启用 4 路并行分段传输；下载支持 HTTP `Range 206` 断点续传与 `.tar` 免压缩高速直出；Web 端补齐文件夹上传/拖拽递归、多选批量打包/删除、可展开传输队列抽屉（实时速率/ETA/失败一键续传重试/全部取消）并修复浏览器取消下载状态卡住与刷新防抖。',
+            '- **不限大小高速并发上传下载、原生暗黑传输中心与自定义下载目录 (`sftp_transfer` / Web SFTP)**：传输任务全面切至独立 `TransferPool` 连接池（彻底解放 `SideSsh`，传 10GB 文件时目录浏览、监控与并发任务零阻塞）；自适应大窗口（256KB→2MB/4MB）+ 滑动补水流水线，`>= 64MB` 大文件自动启用 4 路并行分段传输；Web 下载直落本地磁盘彻底消除 WebView2 白色原生下载浮窗，新增顶栏右上角毛玻璃暗黑/浅色主题自适应「传输中心」浮层（`全部 / 下载 / 上传` 分类、实时总速率/ETA/并行徽章、完成后一键打开文件与定位所在文件夹、单条取消/全部取消/失败续传重试）与设置页/浮层双向同步「下载存放目录」（支持系统原生目录选择器），同步补齐文件夹上传/拖拽递归、多选批量 `.tar.gz`/`.tar` 下载/删除与 NSIS 静默覆盖安装进程检测修复。',
             '- **MCP SSH 连接复用与空闲连接池**：短耗时 SFTP 与监控工具优先复用已打开标签的独立 `SideSsh` 侧通道，无标签时走空闲池（TTL 60s / 容量 16 / 跳板链键隔离），复用断线自动重拨重试 1 次，超时命令不重试防止重复执行。',
             '- **远端探索套件**：`sftp_read` 支持行范围 (`start_line`/`end_line`)、`tail_lines` 与行号显示；`sftp_list` 支持 `glob`/`kind` 过滤、排序与 `offset`/`limit` 分页；补齐 `sftp_stat`、`sftp_rename`、`sftp_chmod`（严格八进制校验）、`sftp_delete`（非空目录需 `recursive=true`）；新增只读 `remote_grep`（优先 `rg` 回退 `grep -rnHI`）与 `remote_find`。',
             '- **长任务与终端交互增强**：`poll_command` 支持 `cursor` 增量输出 `delta`/`nextCursor` 与 `waitingForInput` 交互阻塞探测（密码/确认/分页器）；`run_command`/`start_command` 支持 `cwd`、`non_interactive`（禁用分页器）与 `isolate`（防干扰独立连接）；`write_terminal` 支持结构化 `keys` 按键序列（`Ctrl+C`/`Tab`/`Up`/`Enter`/`Escape` 等）。',

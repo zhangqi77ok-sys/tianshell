@@ -61,7 +61,7 @@ InstallDirRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\${PRO
 ; --- 运行检测函数 ---
 Function CheckRunningProcess
     ClearErrors
-    ExecWait 'cmd /c "tasklist /FI \"IMAGENAME eq ${PRODUCT_EXE}\" 2>NUL | find /I \"${PRODUCT_EXE}\" >NUL"' $0
+    ExecWait 'cmd /c tasklist /FI "IMAGENAME eq ${PRODUCT_EXE}" 2>NUL | find /I "${PRODUCT_EXE}" >NUL' $0
     ${If} $0 == 0
         ${If} ${Silent}
             ExecWait 'taskkill /F /IM ${PRODUCT_EXE} /T' $0
@@ -82,7 +82,7 @@ FunctionEnd
 
 Function un.CheckRunningProcess
     ClearErrors
-    ExecWait 'cmd /c "tasklist /FI \"IMAGENAME eq ${PRODUCT_EXE}\" 2>NUL | find /I \"${PRODUCT_EXE}\" >NUL"' $0
+    ExecWait 'cmd /c tasklist /FI "IMAGENAME eq ${PRODUCT_EXE}" 2>NUL | find /I "${PRODUCT_EXE}" >NUL' $0
     ${If} $0 == 0
         ${If} ${Silent}
             ExecWait 'taskkill /F /IM ${PRODUCT_EXE} /T' $0
