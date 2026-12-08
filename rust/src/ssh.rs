@@ -64,17 +64,125 @@ impl Drop for TempKey {
     }
 }
 
-pub fn resolve_targets(hosts: &HostStore, query: &str) -> Result<Vec<SshTarget>, String> {
+/// 统一主机定位：按 `id` / `alias` → `user@host[:port]` → 唯一 `host[:port]` 匹配，
+/// 多台同 IP 返回结构化 `AMBIGUOUS_HOST`，未命中时附带模糊候选返回 `HOST_NOT_FOUND`。
+pub fn find_host_record<'a>(hosts: &'a HostStore, query: &str) -> Result<&'a HostRecord, String> {
     let needle = query.trim();
     if needle.is_empty() {
-        return Err("请指定主机 id 或别名".into());
+        return Err("请指定主机 id、别名或地址".into());
     }
-    let all = hosts.list().to_vec();
-    let target = all
+    let all = hosts.list();
+    if let Some(exact) = all
         .iter()
         .find(|h| h.id == needle || h.alias.eq_ignore_ascii_case(needle))
-        .cloned()
-        .ok_or_else(|| format!("没有找到主机「{needle}」。可以先调用 list_hosts 查看已保存的别名，或在用户已提供连接信息时调用 add_host 添加到主机列表。"))?;
+    {
+        return Ok(exact);
+    }
+
+    let (want_user, want_host, want_port) = parse_host_selector(needle);
+    let matched: Vec<&HostRecord> = all
+        .iter()
+        .filter(|h| {
+            h.host.eq_ignore_ascii_case(want_host)
+                && want_user.is_none_or(|u| h.username.eq_ignore_ascii_case(u))
+                && want_port.is_none_or(|p| h.port == p)
+        })
+        .collect();
+    if matched.len() == 1 {
+        return Ok(matched[0]);
+    }
+    if matched.len() > 1 {
+        return Err(format_host_lookup_error(
+            "AMBIGUOUS_HOST",
+            &format!("地址「{needle}」匹配到 {} 台主机，请指定明确的 alias 或 id。", matched.len()),
+            "请从 candidates 中选择目标主机的 alias 或 id 重试。",
+            &matched,
+        ));
+    }
+
+    let lower = needle.to_ascii_lowercase();
+    let mut fuzzy: Vec<&HostRecord> = all
+        .iter()
+        .filter(|h| {
+            h.alias.to_ascii_lowercase().contains(&lower)
+                || h.host.to_ascii_lowercase().contains(&lower)
+                || h.tags.iter().any(|t| t.to_ascii_lowercase().contains(&lower))
+                || h.notes
+                    .as_deref()
+                    .map(|n| n.to_ascii_lowercase().contains(&lower))
+                    .unwrap_or(false)
+        })
+        .take(8)
+        .collect();
+    let had_fuzzy = !fuzzy.is_empty();
+    if !had_fuzzy {
+        fuzzy = all.iter().take(8).collect();
+    }
+    let hint = if had_fuzzy {
+        "已列出近似匹配的候选主机，可直接改用其中 alias 重试；若要连接全新服务器且用户提供了凭据，请调用 add_host 加入主机列表。"
+    } else if fuzzy.is_empty() {
+        "当前主机列表为空；若用户已提供服务器地址与凭据，请直接调用 add_host 添加。"
+    } else {
+        "未模糊命中，已附带部分已保存主机供核对；若为新服务器且用户已提供凭据，请调用 add_host 添加，或调用 workbench_overview / list_hosts 查看全量列表。"
+    };
+    Err(format_host_lookup_error(
+        "HOST_NOT_FOUND",
+        &format!("没有找到主机「{needle}」。"),
+        hint,
+        &fuzzy,
+    ))
+}
+
+fn parse_host_selector(raw: &str) -> (Option<&str>, &str, Option<u16>) {
+    let (user, host_part) = match raw.split_once('@') {
+        Some((u, rest)) if !u.trim().is_empty() && !rest.trim().is_empty() => (Some(u.trim()), rest.trim()),
+        _ => (None, raw),
+    };
+    if let Some(bracketed) = host_part.strip_prefix('[') {
+        if let Some((ip, tail)) = bracketed.split_once("]:") {
+            if let Ok(port) = tail.parse::<u16>() {
+                return (user, ip, Some(port));
+            }
+        }
+        return (user, host_part.trim_matches(|c| c == '[' || c == ']'), None);
+    }
+    // 仅在单个冒号且后缀为合法端口时拆出 host:port，防止误切纯 IPv6 地址
+    if host_part.matches(':').count() == 1 {
+        if let Some((h, p)) = host_part.split_once(':') {
+            if let Ok(port) = p.parse::<u16>() {
+                return (user, h, Some(port));
+            }
+        }
+    }
+    (user, host_part, None)
+}
+
+fn format_host_lookup_error(code: &str, message: &str, hint: &str, candidates: &[&HostRecord]) -> String {
+    let items: Vec<serde_json::Value> = candidates
+        .iter()
+        .map(|h| {
+            serde_json::json!({
+                "id": h.id,
+                "alias": h.alias,
+                "host": h.host,
+                "port": h.port,
+                "username": h.username,
+                "tags": h.tags,
+            })
+        })
+        .collect();
+    serde_json::to_string_pretty(&serde_json::json!({
+        "code": code,
+        "message": message,
+        "hint": hint,
+        "candidates": items,
+    }))
+    .unwrap_or_else(|_| format!("{message} {hint}"))
+}
+
+pub fn resolve_targets(hosts: &HostStore, query: &str) -> Result<Vec<SshTarget>, String> {
+    let target = find_host_record(hosts, query)?.clone();
+    let all = hosts.list().to_vec();
     let mut hops = Vec::new();
     let mut current = Some(target);
     let mut guard = 0;
@@ -645,5 +753,48 @@ __DISK__
         assert_eq!(by_tag[0].alias, "web-1");
         // 指定不存在的主机必须报错
         assert!(select_batch_hosts(&store, &["ghost".into()], None, None, 32).is_err());
+    }
+
+    #[test]
+    fn find_host_record_resolves_unique_ip_and_returns_structured_fuzzy_or_ambiguous_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = crate::vault::load_or_create_master_key(&dir.path().join("vault.key")).unwrap();
+        let mut store = HostStore::load(dir.path().join("hosts.json"), key).unwrap();
+        store
+            .save_draft(&serde_json::json!({
+                "alias": "GCP-practice", "host": "136.66.47.237", "port": 22, "username": "deploy",
+                "authType": "password", "secret": "pw", "tags": ["gcp"]
+            }))
+            .unwrap();
+        store
+            .save_draft(&serde_json::json!({
+                "alias": "shared-root", "host": "10.0.0.5", "port": 22, "username": "root",
+                "authType": "password", "secret": "pw"
+            }))
+            .unwrap();
+        store
+            .save_draft(&serde_json::json!({
+                "alias": "shared-ops", "host": "10.0.0.5", "port": 22, "username": "ops",
+                "authType": "password", "secret": "pw"
+            }))
+            .unwrap();
+
+        // 按唯一 IP / host:port / user@host 直接命中
+        assert_eq!(find_host_record(&store, "136.66.47.237").unwrap().alias, "GCP-practice");
+        assert_eq!(find_host_record(&store, "136.66.47.237:22").unwrap().alias, "GCP-practice");
+        assert_eq!(find_host_record(&store, "ops@10.0.0.5").unwrap().alias, "shared-ops");
+
+        // 同 IP 多账号返回 AMBIGUOUS_HOST 结构化候选
+        let amb = find_host_record(&store, "10.0.0.5").unwrap_err();
+        let amb_val: serde_json::Value = serde_json::from_str(&amb).unwrap();
+        assert_eq!(amb_val["code"], "AMBIGUOUS_HOST");
+        assert_eq!(amb_val["candidates"].as_array().unwrap().len(), 2);
+
+        // 口语模糊未精确命中时返回 HOST_NOT_FOUND + 近似候选 GCP-practice
+        let nf = find_host_record(&store, "gcp").unwrap_err();
+        let nf_val: serde_json::Value = serde_json::from_str(&nf).unwrap();
+        assert_eq!(nf_val["code"], "HOST_NOT_FOUND");
+        assert_eq!(nf_val["candidates"][0]["alias"], "GCP-practice");
+        assert!(nf_val["hint"].as_str().unwrap().contains("add_host"));
     }
 }

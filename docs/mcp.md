@@ -209,15 +209,14 @@ Claude Code 必须写 `type`：
 
 TianShell 是会话和记忆，不是一个用完就丢掉的 SSH 客户端。连上一次之后，按这个顺序做事：
 
-1. `list_hosts` 看有哪些机器（别名、地址、端口、用户、标签、备注）。
-2. `list_terminal_sessions`。已经有匹配标签就用它；没有就 `open_terminal`。
-3. `read_terminal` 看用户眼前的屏幕、cwd、上次退出码。
-4. `write_terminal` 或 `run_command` 把命令打进**同一个**标签。用户在 TianShell 窗口里看得到。
-5. 命令要跑很久时用 `start_command`，再用 `poll_command` / `cancel_command`，不要卡在一次阻塞调用上。
-6. 要读文件时用 `sftp_read` / `sftp_download`。这些调用另开一条 SSH，不会把按键堵在交互终端后面。
-7. `search_history` 查这台机器上以前跑过什么。`list_snippets` 然后 `run_snippet` 复用用户存好的命令。
+1. `workbench_overview`（或直接读取 MCP Resource `tianshell://overview`）**1 次获取全景现场**：当前 `mcpPolicy` 权限模式、已打开终端、公开主机列表（含分组/标签/备注，不含凭据）、项目绑定与活跃隧道。
+2. `host` 参数支持别名、id、唯一 IP、`host:port` 或 `user@host`；若用户提供了新服务器连接信息且不在列表，直接调用 `add_host` 加密入库（私钥优先传 `private_key_path`）。
+3. 已有匹配交互终端直接复用，没有就 `open_terminal`；`read_terminal` 看用户眼前的屏幕、cwd、上次退出码；`write_terminal` 或 `run_command` 把命令打进**同一个**标签（用户在窗口里实时可见）。
+4. 命令要跑很久时用 `start_command`，再用 `poll_command`（传 `cursor` 增量拉取）与 `cancel_command`，不要卡在一次阻塞调用上。
+5. 查日志/找文件优先用只读的 `remote_grep` / `remote_find`；改配置文件优先用 `sftp_patch`（保留其它行和密钥）；任意大文件或整目录直传用 `sftp_transfer`。
+6. `search_history` 查历史、`list_snippets`/`run_snippet` 复用快捷命令、`batch_run` 多机并发巡检。
 
-`host` 可以是主机 id 或别名，不区分大小写。本机终端用 `local`。密码、私钥、口令和 MCP 令牌不会出现在工具结果里。
+`host` 除 id/别名外还支持唯一 IP、`host:port` 与 `user@host`（多台同 IP 返回结构化候选列表，未命中时附带模糊候选与 `add_host` 引导）。本机终端用 `local`。密码、私钥、口令和 MCP 令牌不会出现在工具结果里。
 
 命令会真实执行。只把 TianShell 接到你信任的助手上。
 

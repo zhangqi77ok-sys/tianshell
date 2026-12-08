@@ -173,6 +173,7 @@ pub(crate) fn pool_key_for_chain(chain: &[SshTarget]) -> String {
 
 pub fn tool_names() -> &'static [&'static str] {
     &[
+        "workbench_overview",
         "list_hosts",
         "add_host",
         "list_groups",
@@ -360,7 +361,17 @@ impl McpHandler {
                 Ok(self.scrub_tool(value))
             }
             "ping" | "logging/setLevel" | "notifications/initialized" => Ok(json!({})),
-            "resources/list" => Ok(json!({"resources": []})),
+            "resources/list" => Ok(json!({
+                "resources": [
+                    {
+                        "uri": "tianshell://overview",
+                        "name": "TianShell 工作台全景上下文",
+                        "description": "一次性获取当前 MCP 安全策略、活跃交互终端、公开主机列表（含分组/标签/备注，零凭据）、项目绑定与活跃隧道。",
+                        "mimeType": "application/json"
+                    }
+                ]
+            })),
+            "resources/read" => self.handle_resources_read(req.params.as_ref()),
             "resources/templates/list" => Ok(json!({"resourceTemplates": []})),
             "prompts/list" => Ok(json!({"prompts": []})),
             _ => Err((-32601, format!("未识别的方法: {}", req.method))),
@@ -397,6 +408,31 @@ impl McpHandler {
         }
     }
 
+    fn handle_resources_read(&self, params: Option<&Value>) -> Result<Value, (i32, String)> {
+        let uri = params
+            .and_then(|p| p.get("uri"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or("");
+        if uri != "tianshell://overview" {
+            return Err((-32602, format!("未知的资源 URI: {uri}，当前支持 tianshell://overview")));
+        }
+        let mut overview = self.build_workbench_overview_json();
+        let token = self.token.trim();
+        let extra: Vec<&str> = if token.len() >= 8 { vec![token] } else { Vec::new() };
+        redact_json_value(&mut overview, &extra);
+        let text = serde_json::to_string_pretty(&overview).unwrap_or_else(|_| "{}".into());
+        Ok(json!({
+            "contents": [
+                {
+                    "uri": "tianshell://overview",
+                    "mimeType": "application/json",
+                    "text": text
+                }
+            ]
+        }))
+    }
+
     fn handle_initialize(&self, params: Option<&Value>) -> Value {
         let requested = params.and_then(|value| value.get("protocolVersion")).and_then(|v| v.as_str()).unwrap_or("");
         let protocol = if SUPPORTED_PROTOCOLS.contains(&requested) {
@@ -406,15 +442,19 @@ impl McpHandler {
         };
         json!({
             "protocolVersion": protocol,
-            "capabilities": {"tools": {"listChanged": false}},
+            "capabilities": {
+                "tools": {"listChanged": false},
+                "resources": {"subscribe": false, "listChanged": false}
+            },
             "serverInfo": {"name": "tianshell", "version": VERSION},
-            "instructions": "TianShell 是会话和记忆中枢。先 list_terminal_sessions 或 open_terminal，用 read_terminal 看屏幕，用 write_terminal / run_command 打进已经打开的标签（用户能在窗口里看见）。只有没有匹配标签，或 new_session 为 true 时，run_command 才另开一条连接。长命令用 start_command、poll_command、cancel_command，避免一直阻塞。SFTP 与监控工具优先复用已打开标签的独立侧通道或空闲连接池，不会占用交互终端线程；大文件或整目录传输请使用 sftp_transfer 直接在本地文件系统与远端之间流式传输。主机、片段、隧道、历史和笔记都不含私钥、密码或令牌。不要猜测密码。"
+            "instructions": "TianShell 是 SSH/SFTP 交互工作台与记忆中枢。按场景直达首选工具：\n1. 摸底现场：首次操作优先调用 workbench_overview（或读取资源 tianshell://overview），1 次拿到权限策略、已开终端、主机列表、项目绑定与活跃隧道。\n2. 定位与新增主机：host 参数支持别名、id、唯一 IP、host:port 或 user@host；若用户提供了新服务器连接信息且不在列表，直接调用 add_host 加密入库（私钥优先传 private_key_path）。\n3. 执行与看屏：优先复用已打开终端（用户实时可见）；短命令用 run_command，长命令用 start_command + poll_command(cursor) + cancel_command；不想干扰用户交互终端时传 isolate=true。\n4. 文件与只读探索：搜日志用 remote_grep，找文件用 remote_find，修改配置优先用 sftp_patch（保留其它行与密钥，勿盲覆写），任意大文件/整目录直传用 sftp_transfer。\n5. 批量与绑定：多机巡检用 batch_run；已有项目绑定直接传 binding 自动补齐 host 与 cwd。\n6. 安全边界：严格遵守 mcpPolicy（full/readonly/paused）及主机标签 ai:deny / ai:readonly；所有返回值均已脱敏，绝不猜测或索要未提供的密码。"
         })
     }
 
     fn handle_tools_list(&self) -> Value {
         json!({
             "tools": [
+                tool_def("workbench_overview", "【推荐首调】一次性返回工作台全景状态：当前 mcpPolicy、已打开终端（含 cwd/忙碌态）、公开主机列表（含分组/标签/备注，零凭据）、项目绑定与活跃隧道，1 跳掌握现场。One-shot overview of policy, open tabs, saved hosts, bindings, and active tunnels.", json!({"type": "object", "properties": {}}), json!([])),
                 tool_def("list_hosts", "列出本机保存的 SSH 主机（含分组与跳板机关联，不含密码私钥）。List saved SSH hosts without secrets.", json!({"type": "object", "properties": {}}), json!([])),
                 tool_def("add_host", "向本机主机列表新增一台 SSH 服务器（仅新增，不覆盖或修改已有主机；凭据经 AES-256-GCM 加密落盘且绝不回显；私钥建议优先传 private_key_path 由后端直读避免明文进上下文；受 mcpPolicy 与 ai:deny 护栏约束）。Add a new SSH host to the saved list without modifying existing entries.", json!({
                     "type": "object",
@@ -453,27 +493,55 @@ impl McpHandler {
                     },
                     "required": ["command"]
                 }), json!(["command"])),
-                tool_def("open_terminal", "按主机别名打开交互终端；已有匹配标签时直接返回它。Open or reuse an interactive tab.", json!({"type":"object","properties":{"host":{"type":"string"},"kind":{"type":"string","description":"ssh 或 local"},"new_session":{"type":"boolean"},"cols":{"type":"integer"},"rows":{"type":"integer"}}}), json!([])),
-                tool_def("close_terminal", "关闭一个交互终端。Close an interactive tab.", json!({"type":"object","properties":{"session_id":{"type":"string"}},"required":["session_id"]}), json!(["session_id"])),
-                tool_def("read_terminal", "读取已打开终端的近期屏幕、cwd 和上次退出码。Read the live screen of an open tab.", json!({"type":"object","properties":{"session_id":{"type":"string"},"host":{"type":"string"},"max_chars":{"type":"integer"}}}), json!([])),
+                tool_def("open_terminal", "按主机别名或唯一 IP 打开交互终端；已有匹配标签时直接返回它。Open or reuse an interactive tab.", json!({
+                    "type": "object",
+                    "properties": {
+                        "host": {"type": "string", "description": "主机 id、别名、唯一 IP/user@host，或 local"},
+                        "kind": {"type": "string", "enum": ["ssh", "local"], "description": "终端类型：ssh 或 local"},
+                        "new_session": {"type": "boolean", "description": "为 true 时不复用已有标签，强制新开一个终端，默认 false"},
+                        "cols": {"type": "integer", "description": "终端列宽，默认 120"},
+                        "rows": {"type": "integer", "description": "终端行数，默认 32"}
+                    }
+                }), json!([])),
+                tool_def("close_terminal", "关闭一个交互终端。Close an interactive tab.", json!({
+                    "type": "object",
+                    "properties": {
+                        "session_id": {"type": "string", "description": "要关闭的交互终端 sessionId"}
+                    },
+                    "required": ["session_id"]
+                }), json!(["session_id"])),
+                tool_def("read_terminal", "读取已打开终端的近期屏幕、cwd 和上次退出码。Read the live screen of an open tab.", json!({
+                    "type": "object",
+                    "properties": {
+                        "session_id": {"type": "string", "description": "可选：指定交互终端 sessionId"},
+                        "host": {"type": "string", "description": "可选：按主机别名/IP 或 local 定位已开终端"},
+                        "max_chars": {"type": "integer", "description": "最多返回的屏幕字符数，默认 12000"}
+                    }
+                }), json!([])),
                 tool_def("write_terminal", "向已打开的终端发送文本或结构化按键序列（如 keys: [\"Ctrl+C\", \"Up\", \"Enter\"]）。submit 为 true 时补上回车。Type text or structured keys into an open tab.", json!({
                     "type": "object",
                     "properties": {
-                        "session_id": {"type": "string"},
-                        "host": {"type": "string"},
-                        "data": {"type": "string", "description": "要输入的文本"},
+                        "session_id": {"type": "string", "description": "可选：指定交互终端 sessionId"},
+                        "host": {"type": "string", "description": "可选：按主机别名/IP 或 local 定位已开终端"},
+                        "data": {"type": "string", "description": "要输入的文本内容"},
                         "keys": {"type": "array", "items": {"type": "string"}, "description": "可选结构化按键序列，如 Ctrl+C、Ctrl+D、Enter、Tab、Escape、Up/Down/Left/Right"},
-                        "submit": {"type": "boolean"}
+                        "submit": {"type": "boolean", "description": "为 true 时在 data 末尾自动补回车提交，默认 false"}
                     }
                 }), json!([])),
-                tool_def("interrupt_terminal", "向已打开的终端发送 Ctrl+C。Interrupt the foreground command in a tab.", json!({"type":"object","properties":{"session_id":{"type":"string"},"host":{"type":"string"}}}), json!([])),
+                tool_def("interrupt_terminal", "向已打开的终端发送 Ctrl+C。Interrupt the foreground command in a tab.", json!({
+                    "type": "object",
+                    "properties": {
+                        "session_id": {"type": "string", "description": "可选：指定交互终端 sessionId"},
+                        "host": {"type": "string", "description": "可选：按主机别名/IP 或 local 定位已开终端"}
+                    }
+                }), json!([])),
                 tool_def("start_command", "把命令打进已打开的终端并立刻返回 jobId，支持 cwd 与 non_interactive，不阻塞。Start a command on an open tab without waiting.", json!({
                     "type": "object",
                     "properties": {
-                        "session_id": {"type": "string"},
-                        "host": {"type": "string"},
-                        "command": {"type": "string"},
-                        "cwd": {"type": "string", "description": "可选工作目录"},
+                        "session_id": {"type": "string", "description": "可选：指定交互终端 sessionId"},
+                        "host": {"type": "string", "description": "可选：按主机别名/IP 或 local 定位已开终端"},
+                        "command": {"type": "string", "description": "要在终端中异步执行的命令"},
+                        "cwd": {"type": "string", "description": "可选工作目录，执行前自动切换"},
                         "non_interactive": {"type": "boolean", "description": "可选，设为 true 禁用分页器"}
                     },
                     "required": ["command"]
@@ -481,24 +549,68 @@ impl McpHandler {
                 tool_def("poll_command", "查看 start_command 或 run_command 的 jobId；传入上次返回的 cursor 可只拉增量输出 delta 并自动探测交互阻塞提示 waitingForInput。Poll a command started on an open tab with optional incremental cursor.", json!({
                     "type": "object",
                     "properties": {
-                        "job_id": {"type": "string"},
+                        "job_id": {"type": "string", "description": "start_command 或 run_command 返回的任务 jobId"},
                         "cursor": {"type": "integer", "description": "可选，传入上次返回的 nextCursor 仅获取新增输出 delta"}
                     },
                     "required": ["job_id"]
                 }), json!(["job_id"])),
-                tool_def("cancel_command", "取消一条还在跑的命令（Ctrl+C）。Cancel a running tab command.", json!({"type":"object","properties":{"job_id":{"type":"string"},"session_id":{"type":"string"}}}), json!([])),
-                tool_def("search_history", "搜索数据目录里的命令历史，最近的在前。Search persistent command history.", json!({"type":"object","properties":{"query":{"type":"string"},"host":{"type":"string"},"limit":{"type":"integer"}}}), json!([])),
+                tool_def("cancel_command", "取消一条还在跑的命令（Ctrl+C）。Cancel a running tab command.", json!({
+                    "type": "object",
+                    "properties": {
+                        "job_id": {"type": "string", "description": "可选：要取消的任务 jobId"},
+                        "session_id": {"type": "string", "description": "可选：直接指定要中断的终端 sessionId"}
+                    }
+                }), json!([])),
+                tool_def("search_history", "搜索数据目录里的命令历史，最近的在前。Search persistent command history.", json!({
+                    "type": "object",
+                    "properties": {
+                        "query": {"type": "string", "description": "可选命令关键字（不区分大小写）"},
+                        "host": {"type": "string", "description": "可选按主机别名/IP 或 local 筛选"},
+                        "limit": {"type": "integer", "description": "最多返回条数，默认 50"}
+                    }
+                }), json!([])),
                 tool_def("list_groups", "列出主机分组，不含凭据。List host groups.", json!({"type":"object","properties":{}}), json!([])),
                 tool_def("list_snippets", "列出快捷命令。秘密样式的参数会被抹掉。List snippets without secret values.", json!({"type":"object","properties":{}}), json!([])),
-                tool_def("save_snippet", "保存一条快捷命令。拒绝私钥、密码和令牌。Save a snippet.", json!({"type":"object","properties":{"name":{"type":"string"},"command":{"type":"string"},"category":{"type":"string"},"description":{"type":"string"}},"required":["name","command"]}), json!(["name","command"])),
-                tool_def("run_snippet", "按名称或 id 执行已保存的快捷命令，优先打进已打开的终端。Run a saved snippet.", json!({"type":"object","properties":{"name":{"type":"string"},"id":{"type":"string"},"host":{"type":"string"},"session_id":{"type":"string"},"timeout_seconds":{"type":"integer"},"new_session":{"type":"boolean"}}}), json!([])),
+                tool_def("save_snippet", "保存一条快捷命令。拒绝私钥、密码和令牌。Save a snippet.", json!({
+                    "type": "object",
+                    "properties": {
+                        "name": {"type": "string", "description": "快捷命令名称"},
+                        "command": {"type": "string", "description": "命令文本（不含敏感凭据）"},
+                        "category": {"type": "string", "description": "可选分类名称"},
+                        "description": {"type": "string", "description": "可选用途说明"}
+                    },
+                    "required": ["name", "command"]
+                }), json!(["name","command"])),
+                tool_def("run_snippet", "按名称或 id 执行已保存的快捷命令，优先打进已打开的终端。Run a saved snippet.", json!({
+                    "type": "object",
+                    "properties": {
+                        "name": {"type": "string", "description": "快捷命令名称（与 id 二选一）"},
+                        "id": {"type": "string", "description": "快捷命令 id（与 name 二选一）"},
+                        "host": {"type": "string", "description": "目标主机 id/别名/唯一 IP 或 local"},
+                        "session_id": {"type": "string", "description": "可选：指定交互终端 sessionId"},
+                        "timeout_seconds": {"type": "integer", "description": "超时秒数，默认 30，最大 120"},
+                        "new_session": {"type": "boolean", "description": "为 true 时不复用已打开终端"}
+                    }
+                }), json!([])),
                 tool_def("list_tunnels", "列出端口转发规则（含活跃临时隧道）和是否在跑。不含凭据。List persistent and ephemeral tunnels.", json!({"type":"object","properties":{}}), json!([])),
-                tool_def("start_tunnel", "按规则 id 或名称启动已保存的端口转发。这条连接独立于交互终端。Start a saved port forward.", json!({"type":"object","properties":{"id":{"type":"string"},"name":{"type":"string"}}}), json!([])),
-                tool_def("stop_tunnel", "停止一条端口转发。Stop a port forward.", json!({"type":"object","properties":{"id":{"type":"string"},"name":{"type":"string"}}}), json!([])),
+                tool_def("start_tunnel", "按规则 id 或名称启动已保存的端口转发。这条连接独立于交互终端。Start a saved port forward.", json!({
+                    "type": "object",
+                    "properties": {
+                        "id": {"type": "string", "description": "隧道规则 id（与 name 二选一）"},
+                        "name": {"type": "string", "description": "隧道规则名称（与 id 二选一）"}
+                    }
+                }), json!([])),
+                tool_def("stop_tunnel", "停止一条端口转发。Stop a port forward.", json!({
+                    "type": "object",
+                    "properties": {
+                        "id": {"type": "string", "description": "隧道规则 id（与 name 二选一）"},
+                        "name": {"type": "string", "description": "隧道规则名称（与 id 二选一）"}
+                    }
+                }), json!([])),
                 tool_def("open_ephemeral_tunnel", "按需建立一条仅监听 127.0.0.1 的临时本地端口转发（不写入 tunnels.json，默认自动分配空闲本地端口，进程退出自动关闭）。Open an ephemeral loopback port forward.", json!({
                     "type": "object",
                     "properties": {
-                        "host": {"type": "string", "description": "主机 id 或别名（也可通过 binding 自动解析）"},
+                        "host": {"type": "string", "description": "主机 id、别名或唯一 IP（也可通过 binding 自动解析）"},
                         "binding": {"type": "string", "description": "可选项目绑定名/id/本地路径"},
                         "remote_host": {"type": "string", "description": "远端目标地址，默认 127.0.0.1"},
                         "remote_port": {"type": "integer", "description": "远端服务端口（1..=65535）"},
@@ -515,9 +627,35 @@ impl McpHandler {
                 }), json!(["id"])),
                 tool_def("get_settings", "读取非机密的工作台设置。Read non-secret settings.", json!({"type":"object","properties":{}}), json!([])),
                 tool_def("list_bindings", "列出本地项目路径和远端目录的绑定。List project path bindings.", json!({"type":"object","properties":{}}), json!([])),
-                tool_def("save_binding", "记住本地路径对应哪台主机的哪个远端目录。Save a project path binding.", json!({"type":"object","properties":{"name":{"type":"string"},"localPath":{"type":"string"},"host":{"type":"string"},"remotePath":{"type":"string"},"note":{"type":"string"},"id":{"type":"string"}},"required":["localPath","host","remotePath"]}), json!(["localPath","host","remotePath"])),
-                tool_def("delete_binding", "删除一条路径绑定。Delete a project path binding.", json!({"type":"object","properties":{"id":{"type":"string"}},"required":["id"]}), json!(["id"])),
-                tool_def("set_host_note", "写主机备注（端口、服务名、注意事项）。拒绝私钥、密码和令牌。Set a host note without secrets.", json!({"type":"object","properties":{"host":{"type":"string"},"notes":{"type":"string"}},"required":["host"]}), json!(["host"])),
+                tool_def("save_binding", "记住本地路径对应哪台主机的哪个远端目录（兼容 local_path/localPath 与 remote_path/remotePath）。Save a project path binding.", json!({
+                    "type": "object",
+                    "properties": {
+                        "name": {"type": "string", "description": "绑定名称（如项目名），默认 project"},
+                        "local_path": {"type": "string", "description": "本地项目目录路径（也兼容驼峰 localPath）"},
+                        "localPath": {"type": "string", "description": "local_path 的驼峰别名"},
+                        "host": {"type": "string", "description": "目标主机 id、别名或唯一 IP"},
+                        "remote_path": {"type": "string", "description": "远端项目目录路径（也兼容驼峰 remotePath）"},
+                        "remotePath": {"type": "string", "description": "remote_path 的驼峰别名"},
+                        "note": {"type": "string", "description": "可选非机密备注"},
+                        "id": {"type": "string", "description": "可选：更新已有绑定时传入其 id"}
+                    },
+                    "required": ["host"]
+                }), json!(["host"])),
+                tool_def("delete_binding", "删除一条路径绑定。Delete a project path binding.", json!({
+                    "type": "object",
+                    "properties": {
+                        "id": {"type": "string", "description": "要删除的项目绑定 id"}
+                    },
+                    "required": ["id"]
+                }), json!(["id"])),
+                tool_def("set_host_note", "写主机备注（端口、服务名、注意事项）。拒绝私钥、密码和令牌。Set a host note without secrets.", json!({
+                    "type": "object",
+                    "properties": {
+                        "host": {"type": "string", "description": "主机 id、别名或唯一 IP"},
+                        "notes": {"type": "string", "description": "备注文本（传 null 清空；拒绝敏感凭据）"}
+                    },
+                    "required": ["host"]
+                }), json!(["host"])),
                 tool_def("session_status", "查看 run_command 留下的命令记录。不含界面里的交互终端，那些用 list_terminal_sessions。Read exec records for this MCP process.", json!({
                     "type": "object",
                     "properties": {"session_id": {"type": "string", "description": "可选会话 ID"}}
@@ -617,8 +755,24 @@ impl McpHandler {
                     },
                     "required": ["host", "path", "content"]
                 }), json!(["host", "path", "content"])),
-                tool_def("sftp_download", "下载远端文件返回 base64（不设强制体积上限，自动拦截私钥；大文件建议优先用 sftp_transfer 直写本地磁盘以节省上下文）。Download a remote file as base64.", json!({"type":"object","properties":{"host":{"type":"string"},"path":{"type":"string"},"max_bytes":{"type":"integer","description":"可选读取字节上限，不传则不限制"}},"required":["host","path"]}), json!(["host","path"])),
-                tool_def("sftp_upload", "上传 base64 文件到远端（不设强制体积上限，自动拦截私钥；大文件建议优先用 sftp_transfer 从本地磁盘流式直传）。Upload a base64-encoded file.", json!({"type":"object","properties":{"host":{"type":"string"},"path":{"type":"string"},"content_base64":{"type":"string"}},"required":["host","path","content_base64"]}), json!(["host","path","content_base64"])),
+                tool_def("sftp_download", "下载远端文件返回 base64（不设强制体积上限，自动拦截私钥；大文件建议优先用 sftp_transfer 直写本地磁盘以节省上下文）。Download a remote file as base64.", json!({
+                    "type": "object",
+                    "properties": {
+                        "host": {"type": "string", "description": "主机 id、别名或唯一 IP"},
+                        "path": {"type": "string", "description": "远端 POSIX 文件路径"},
+                        "max_bytes": {"type": "integer", "description": "可选读取字节上限，不传则不限制"}
+                    },
+                    "required": ["host", "path"]
+                }), json!(["host","path"])),
+                tool_def("sftp_upload", "上传 base64 文件到远端（不设强制体积上限，自动拦截私钥；大文件建议优先用 sftp_transfer 从本地磁盘流式直传）。Upload a base64-encoded file.", json!({
+                    "type": "object",
+                    "properties": {
+                        "host": {"type": "string", "description": "主机 id、别名或唯一 IP"},
+                        "path": {"type": "string", "description": "远端目标 POSIX 文件路径"},
+                        "content_base64": {"type": "string", "description": "Base64 编码的文件内容（也兼容 contentBase64）"}
+                    },
+                    "required": ["host", "path", "content_base64"]
+                }), json!(["host","path","content_base64"])),
                 tool_def("sftp_transfer", "在本地文件系统与远端 SFTP 之间流式直传任意大小文件或整个目录（O(1) 内存占用，默认不限大小与文件数，绕开 base64 与上下文上限，自动跳过软链并拦截私钥）。Stream files or directories of any size directly between local disk and remote SFTP.", json!({
                     "type": "object",
                     "properties": {
@@ -729,6 +883,7 @@ impl McpHandler {
         }
 
         match name {
+            "workbench_overview" => self.tool_workbench_overview(),
             "list_hosts" => self.tool_list_hosts(),
             "add_host" => self.tool_add_host(args),
             "list_groups" => self.tool_list_groups(),
@@ -1128,17 +1283,19 @@ impl McpHandler {
             return Vec::new();
         };
         let hosts = lock(&self.hosts);
-        hosts
-            .list()
-            .iter()
-            .find(|h| h.id == query || h.alias.eq_ignore_ascii_case(&query))
+        crate::ssh::find_host_record(&hosts, &query)
             .map(|h| h.tags.clone())
             .unwrap_or_default()
     }
 
     fn enforce_mcp_policy(&self, name: &str, args: &Value) -> Result<(), String> {
         let (policy, block_dangerous) = self.mcp_policy_snapshot();
-        if policy == "paused" && !matches!(name, "list_hosts" | "list_groups" | "list_terminal_sessions" | "get_settings") {
+        if policy == "paused"
+            && !matches!(
+                name,
+                "workbench_overview" | "list_hosts" | "list_groups" | "list_terminal_sessions" | "get_settings"
+            )
+        {
             return Err("MCP 已被用户暂停（mcpPolicy=paused），请在 TianShell 设置中恢复后再操作。".into());
         }
         let is_transfer_download = name == "sftp_transfer"
@@ -1301,7 +1458,8 @@ fn apply_binding_paths(
 fn is_read_only_tool(name: &str) -> bool {
     matches!(
         name,
-        "list_hosts"
+        "workbench_overview"
+            | "list_hosts"
             | "list_groups"
             | "list_terminal_sessions"
             | "read_terminal"
@@ -1932,5 +2090,113 @@ mod tests {
                 "arguments": {"alias": "blocked-paused", "host": "1.1.1.1", "username": "u", "password": "p"}
             }))
             .is_err());
+    }
+
+    #[test]
+    fn ai_comprehension_overview_resource_schemas_and_ip_policy_parity() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = load_or_create_master_key(&dir.path().join("vault.key")).unwrap();
+        let mut store = HostStore::load(dir.path().join("hosts.json"), key).unwrap();
+        let grp = store.save_group("Prod", None).unwrap();
+        store
+            .save_draft(&json!({
+                "alias": "prod-db",
+                "host": "10.88.1.9",
+                "port": 22,
+                "username": "dba",
+                "authType": "password",
+                "secret": "TopSecretDbPass!77",
+                "groupId": grp.id,
+                "tags": ["ai:deny"],
+                "notes": "主库只读检查"
+            }))
+            .unwrap();
+        let settings = Arc::new(Mutex::new(
+            crate::store::SettingsStore::load(dir.path().join("settings.json")).unwrap(),
+        ));
+        let mut handler = McpHandler::from_hosts(Arc::new(Mutex::new(store)));
+        handler.settings = Some(settings.clone());
+
+        // 1. initialize 返回新版场景决策树与 resources 能力
+        let init = handler
+            .handle_request(JsonRpcRequest {
+                jsonrpc: "2.0".into(),
+                id: Some(json!(1)),
+                method: "initialize".into(),
+                params: Some(json!({"protocolVersion": "2025-03-26"})),
+            })
+            .unwrap();
+        let instr = init["result"]["instructions"].as_str().unwrap();
+        assert!(instr.contains("workbench_overview"));
+        assert!(instr.contains("add_host"));
+        assert!(instr.contains("sftp_patch"));
+        assert!(init["result"]["capabilities"]["resources"].is_object());
+
+        // 2. resources/list 与 resources/read 暴露 tianshell://overview（零凭据）
+        let rlist = handler
+            .handle_request(JsonRpcRequest {
+                jsonrpc: "2.0".into(),
+                id: Some(json!(2)),
+                method: "resources/list".into(),
+                params: None,
+            })
+            .unwrap();
+        assert_eq!(rlist["result"]["resources"][0]["uri"], "tianshell://overview");
+
+        let rread = handler
+            .handle_request(JsonRpcRequest {
+                jsonrpc: "2.0".into(),
+                id: Some(json!(3)),
+                method: "resources/read".into(),
+                params: Some(json!({"uri": "tianshell://overview"})),
+            })
+            .unwrap();
+        let overview_text = rread["result"]["contents"][0]["text"].as_str().unwrap();
+        assert!(!overview_text.contains("TopSecretDbPass!77"));
+        let overview: Value = serde_json::from_str(overview_text).unwrap();
+        assert_eq!(overview["mcpPolicy"], "full");
+        assert_eq!(overview["hosts"][0]["group"], "Prod");
+
+        // 未知资源 URI 返回 -32602
+        let rbad = handler
+            .handle_request(JsonRpcRequest {
+                jsonrpc: "2.0".into(),
+                id: Some(json!(4)),
+                method: "resources/read".into(),
+                params: Some(json!({"uri": "tianshell://nope"})),
+            })
+            .unwrap();
+        assert_eq!(rbad["error"]["code"], -32602);
+
+        // 3. 按 IP 传入目标主机必须同样命中 ai:deny 策略，绝不绕过
+        let ip_err = handler
+            .enforce_mcp_policy("run_command", &json!({"host": "10.88.1.9", "command": "uptime"}))
+            .unwrap_err();
+        assert!(ip_err.contains("ai:deny"));
+
+        // 4. paused 模式下 workbench_overview 依然放行只读自检
+        settings.lock().unwrap().apply_patch(&json!({"mcpPolicy": "paused"})).unwrap();
+        let ov_res = handler
+            .handle_tools_call(json!({"name": "workbench_overview", "arguments": {}}))
+            .unwrap();
+        let ov_val: Value = serde_json::from_str(ov_res["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(ov_val["mcpPolicy"], "paused");
+
+        // 5. 门禁：全部 46 个工具的所有参数属性必须具备非空 description
+        let list = handler.handle_tools_list();
+        let tools = list["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), tool_names().len());
+        for tool in tools {
+            let tname = tool["name"].as_str().unwrap();
+            if let Some(props) = tool["inputSchema"]["properties"].as_object() {
+                for (pname, pdef) in props {
+                    let desc = pdef.get("description").and_then(|v| v.as_str()).unwrap_or("");
+                    assert!(
+                        !desc.trim().is_empty(),
+                        "tool `{tname}` property `{pname}` is missing description"
+                    );
+                }
+            }
+        }
     }
 }

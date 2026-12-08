@@ -20,8 +20,8 @@ use crate::sftp::{
     TransferOptions,
 };
 use crate::ssh::{
-    connect_chain, exec_command, parse_host_probe_output, resolve_targets, select_batch_hosts,
-    truncate_output, SshTarget, HOST_PROBE_COMMAND,
+    connect_chain, exec_command, find_host_record, parse_host_probe_output, resolve_targets,
+    select_batch_hosts, truncate_output, SshTarget, HOST_PROBE_COMMAND,
 };
 use crate::state::lock;
 use crate::terminal::{format_route_error, is_local_host, route_run_smart, SmartRoute};
@@ -389,6 +389,127 @@ impl McpHandler {
         Ok(tool_text(json_text(&json!(lock(settings).get())), false))
     }
 
+    /// 一次性聚合工作台全景上下文（权限策略、已开终端、公开主机摘要、项目绑定、活跃隧道，零凭据），供 `workbench_overview` 工具与 `tianshell://overview` Resource 共用。
+    pub(crate) fn build_workbench_overview_json(&self) -> Value {
+        let (policy, block_dangerous) = if let Some(settings) = &self.settings {
+            let guard = lock(settings);
+            let cfg = guard.get();
+            (cfg.mcp_policy.clone(), cfg.mcp_block_dangerous)
+        } else {
+            ("full".into(), true)
+        };
+        let open_terminals: Vec<Value> = self
+            .terminals
+            .as_ref()
+            .map(|hub| {
+                hub.list_views()
+                    .into_iter()
+                    .map(|v| {
+                        json!({
+                            "sessionId": v.session_id,
+                            "kind": v.kind,
+                            "alias": v.alias,
+                            "host": v.host,
+                            "port": v.port,
+                            "username": v.username,
+                            "cwd": v.cwd,
+                            "busy": v.busy,
+                            "lastExit": v.last_exit,
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let (groups, hosts) = {
+            let store = lock(&self.hosts);
+            let group_list = store.list_groups_sorted();
+            let group_names: std::collections::HashMap<String, String> = group_list
+                .iter()
+                .map(|g| (g.id.clone(), g.name.clone()))
+                .collect();
+            let host_items: Vec<Value> = store
+                .list_public()
+                .into_iter()
+                .map(|h| {
+                    let group_name = h.group_id.as_deref().and_then(|gid| group_names.get(gid)).cloned();
+                    let safe_notes = h.notes.as_deref().map(|n| self.scrub(n));
+                    json!({
+                        "id": h.id,
+                        "alias": h.alias,
+                        "host": h.host,
+                        "port": h.port,
+                        "username": h.username,
+                        "authType": h.auth_type,
+                        "group": group_name,
+                        "tags": h.tags,
+                        "notes": safe_notes,
+                    })
+                })
+                .collect();
+            let group_items: Vec<Value> = group_list
+                .into_iter()
+                .map(|g| json!({ "id": g.id, "name": g.name }))
+                .collect();
+            (group_items, host_items)
+        };
+        let bindings: Vec<Value> = self
+            .bindings
+            .as_ref()
+            .map(|b| {
+                b.list()
+                    .into_iter()
+                    .map(|item| {
+                        json!({
+                            "id": item.id,
+                            "name": item.name,
+                            "localPath": item.local_path,
+                            "hostAlias": item.alias,
+                            "remotePath": item.remote_path,
+                            "note": item.note.as_deref().map(|n| self.scrub(n)),
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let active_tunnels: Vec<Value> = match (&self.tunnel_rules, &self.tunnels) {
+            (Some(rules), Some(mgr)) => {
+                let mut items: Vec<Value> = mgr
+                    .runtimes(lock(rules).list())
+                    .into_iter()
+                    .filter(|v| v.get("active").and_then(|a| a.as_bool()).unwrap_or(false))
+                    .collect();
+                for eph in mgr.list_ephemeral() {
+                    items.push(json!({
+                        "id": eph.id,
+                        "ephemeral": true,
+                        "hostAlias": eph.alias,
+                        "local": format!("{}:{}", eph.local_host, eph.local_port),
+                        "remote": format!("{}:{}", eph.remote_host, eph.remote_port),
+                        "connections": eph.connections,
+                    }));
+                }
+                items
+            }
+            _ => Vec::new(),
+        };
+        json!({
+            "version": crate::VERSION,
+            "mcpPolicy": policy,
+            "blockDangerous": block_dangerous,
+            "attached": self.terminals.is_some(),
+            "openTerminals": open_terminals,
+            "hosts": hosts,
+            "groups": groups,
+            "bindings": bindings,
+            "activeTunnels": active_tunnels,
+        })
+    }
+
+    pub(crate) fn tool_workbench_overview(&self) -> Result<Value, String> {
+        let overview = self.build_workbench_overview_json();
+        Ok(tool_text(json_text(&overview), false))
+    }
+
     pub(crate) fn tool_add_host(&self, args: Value) -> Result<Value, String> {
         if text_arg(&args, "id").is_some() {
             return Err("add_host 仅支持新增主机，不支持修改或覆盖已有主机".into());
@@ -501,7 +622,9 @@ impl McpHandler {
             Some(value) if value.is_null() => None,
             Some(value) => Some(value.as_str().ok_or("notes 需要是文本")?.to_string()),
         };
-        let saved = lock(&self.hosts).set_notes(&host, notes).map_err(|err| err.to_string())?;
+        let mut hosts = lock(&self.hosts);
+        let resolved_id = find_host_record(&hosts, &host)?.id.clone();
+        let saved = hosts.set_notes(&resolved_id, notes).map_err(|err| err.to_string())?;
         Ok(tool_text(json_text(&serde_json::to_value(saved).unwrap_or(json!({}))), false))
     }
 
@@ -517,11 +640,7 @@ impl McpHandler {
         let host_query = text_arg(&args, "host").ok_or("缺少 host")?;
         let (host_id, alias) = {
             let hosts = lock(&self.hosts);
-            let host = hosts
-                .list()
-                .iter()
-                .find(|host| host.id == host_query || host.alias.eq_ignore_ascii_case(&host_query))
-                .ok_or_else(|| format!("没有找到主机「{host_query}」"))?;
+            let host = find_host_record(&hosts, &host_query)?;
             (host.id.clone(), host.alias.clone())
         };
         let saved = bindings.save(
@@ -1705,11 +1824,7 @@ fn resolve_safe_jump_host(
     query: &str,
     need_chain: bool,
 ) -> Result<(Option<String>, Vec<SshTarget>), String> {
-    let jump = hosts
-        .list()
-        .iter()
-        .find(|h| h.id == query || h.alias.eq_ignore_ascii_case(query))
-        .ok_or_else(|| format!("找不到跳板机「{query}」，请先通过 list_hosts 确认别名或 id"))?;
+    let jump = find_host_record(hosts, query)?;
     if jump.tags.iter().any(|t| t.eq_ignore_ascii_case("ai:deny")) {
         return Err(format!("跳板机「{}」已配置 ai:deny 标签，禁止引用。", jump.alias));
     }
