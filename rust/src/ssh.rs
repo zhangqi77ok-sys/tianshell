@@ -133,7 +133,7 @@ pub fn find_host_record<'a>(hosts: &'a HostStore, query: &str) -> Result<&'a Hos
     ))
 }
 
-fn parse_host_selector(raw: &str) -> (Option<&str>, &str, Option<u16>) {
+pub(crate) fn parse_host_selector(raw: &str) -> (Option<&str>, &str, Option<u16>) {
     let (user, host_part) = match raw.split_once('@') {
         Some((u, rest)) if !u.trim().is_empty() && !rest.trim().is_empty() => (Some(u.trim()), rest.trim()),
         _ => (None, raw),

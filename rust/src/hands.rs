@@ -1284,8 +1284,19 @@ impl McpHandler {
             }
             return Ok(None);
         };
+        let resolved_host = if session_id.is_none() {
+            match host {
+                Some(q) if !is_local_host(Some(q)) => {
+                    let hosts = lock(&self.hosts);
+                    resolve_route_host_query(&hosts, q)?
+                }
+                other => other.map(str::to_string),
+            }
+        } else {
+            host.map(str::to_string)
+        };
         let views = hub.list_views();
-        match route_run_smart(&views, session_id, host, new_session, false) {
+        match route_run_smart(&views, session_id, resolved_host.as_deref(), new_session, false) {
             SmartRoute::Attach(id) => Ok(Some(id)),
             SmartRoute::Dial => Ok(None),
             SmartRoute::Busy(tab) if allow_busy => Ok(Some(tab.session_id)),
@@ -1656,6 +1667,15 @@ fn summarize_batch_results(redacted_command: &str, results: Vec<Value>) -> Value
     })
 }
 
+fn resolve_route_host_query(hosts: &crate::store::HostStore, query: &str) -> Result<Option<String>, String> {
+    match find_host_record(hosts, query) {
+        Ok(rec) => Ok(Some(rec.id.clone())),
+        Err(err) if err.contains("\"AMBIGUOUS_HOST\"") => Err(err),
+        // 若主机已从主机库删除但界面仍留有打开标签，允许回退用原始 query 尝试匹配残留标签
+        Err(_) => Ok(Some(query.to_string())),
+    }
+}
+
 fn find_rule<'a>(rules: &'a [crate::types::TunnelRule], args: &Value) -> Result<&'a crate::types::TunnelRule, String> {
     let query = text_arg(args, "id").or_else(|| text_arg(args, "name")).ok_or("缺少隧道 id 或 name")?;
     rules
@@ -1954,5 +1974,33 @@ mod tests {
         assert!(ps.contains("$env:PAGER='cat'"));
 
         assert!(compose_command("ls", Some("/tmp\nrm -rf /"), false, false).is_err());
+    }
+
+    #[test]
+    fn route_host_query_blocks_ambiguous_bare_ip_even_when_only_one_port_is_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = crate::vault::load_or_create_master_key(&dir.path().join("vault.key")).unwrap();
+        let mut store = crate::store::HostStore::load(dir.path().join("hosts.json"), key).unwrap();
+        let h1 = store
+            .save_draft(&json!({
+                "alias": "nat-2201", "host": "1.2.3.4", "port": 2201, "username": "root",
+                "authType": "password", "secret": "pw"
+            }))
+            .unwrap();
+        let h2 = store
+            .save_draft(&json!({
+                "alias": "nat-2202", "host": "1.2.3.4", "port": 2202, "username": "root",
+                "authType": "password", "secret": "pw"
+            }))
+            .unwrap();
+
+        // 明确指定端口时归一到唯一 host_id，精准复用对应端口标签
+        assert_eq!(resolve_route_host_query(&store, "1.2.3.4:2201").unwrap().as_deref(), Some(h1.id.as_str()));
+        assert_eq!(resolve_route_host_query(&store, "1.2.3.4:2202").unwrap().as_deref(), Some(h2.id.as_str()));
+        // 只传裸 IP 时在进入标签路由前直接拦截 AMBIGUOUS_HOST，防止误打到已打开的 2201 标签
+        let err = resolve_route_host_query(&store, "1.2.3.4").unwrap_err();
+        let parsed: Value = serde_json::from_str(&err).unwrap();
+        assert_eq!(parsed["code"], "AMBIGUOUS_HOST");
+        assert_eq!(parsed["candidates"].as_array().unwrap().len(), 2);
     }
 }

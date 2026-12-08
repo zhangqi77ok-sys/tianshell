@@ -140,9 +140,15 @@ fn tab_matches(tab: &TerminalView, host: &str) -> bool {
     if tab.kind != "ssh" {
         return false;
     }
-    tab.alias.eq_ignore_ascii_case(host)
-        || tab.host.eq_ignore_ascii_case(host)
-        || tab.host_id.as_ref().map(|id| id.eq_ignore_ascii_case(host)).unwrap_or(false)
+    if tab.alias.eq_ignore_ascii_case(host)
+        || tab.host_id.as_ref().is_some_and(|id| id.eq_ignore_ascii_case(host))
+    {
+        return true;
+    }
+    let (want_user, want_host, want_port) = crate::ssh::parse_host_selector(host);
+    tab.host.eq_ignore_ascii_case(want_host)
+        && want_user.is_none_or(|u| tab.username.eq_ignore_ascii_case(u))
+        && want_port.is_none_or(|p| tab.port == p)
 }
 
 #[cfg(test)]
@@ -209,5 +215,48 @@ mod tests {
         assert_eq!(parsed["candidates"][0]["sessionId"], "s-busy");
         assert_eq!(parsed["candidates"][0]["cwd"], "/var/app");
         assert_eq!(parsed["candidates"][0]["busy"], true);
+    }
+
+    #[test]
+    fn tab_matches_distinguishes_same_ip_different_ports_and_users() {
+        let mut t1 = tab("s-2201", "ssh", "nat-web1");
+        t1.host = "1.2.3.4".into();
+        t1.port = 2201;
+        t1.username = "deploy".into();
+
+        let mut t2 = tab("s-2202", "ssh", "nat-web2");
+        t2.host = "1.2.3.4".into();
+        t2.port = 2202;
+        t2.username = "root".into();
+
+        let tabs = vec![t1, t2];
+        // 指定 host:port 精准复用目标端口标签
+        assert_eq!(
+            route_run(&tabs, None, Some("1.2.3.4:2201"), false),
+            RunRoute::Attach("s-2201".into())
+        );
+        assert_eq!(
+            route_run(&tabs, None, Some("1.2.3.4:2202"), false),
+            RunRoute::Attach("s-2202".into())
+        );
+        // 指定 user@host 或 user@host:port 精准命中
+        assert_eq!(
+            route_run(&tabs, None, Some("root@1.2.3.4"), false),
+            RunRoute::Attach("s-2202".into())
+        );
+        assert_eq!(
+            route_run(&tabs, None, Some("deploy@1.2.3.4:2201"), false),
+            RunRoute::Attach("s-2201".into())
+        );
+        // 不存在的端口不会误命中其它端口的标签
+        assert_eq!(
+            route_run(&tabs, None, Some("1.2.3.4:2203"), false),
+            RunRoute::Dial
+        );
+        // 裸 IP 在两端口都已打开时返回 Ambiguous
+        assert!(matches!(
+            route_run(&tabs, None, Some("1.2.3.4"), false),
+            RunRoute::Ambiguous(ids) if ids.len() == 2
+        ));
     }
 }
