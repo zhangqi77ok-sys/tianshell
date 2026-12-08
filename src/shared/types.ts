@@ -82,6 +82,8 @@ export interface TransferTask {
   total: number;
   status: 'running' | 'done' | 'error' | 'cancelled';
   error?: string;
+  speedBps?: number;
+  parallel?: number;
 }
 
 export interface DiskStat {

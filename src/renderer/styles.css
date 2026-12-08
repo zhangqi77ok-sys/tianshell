@@ -905,9 +905,41 @@ button.danger:hover:not(:disabled) { background: rgba(244, 63, 94, 0.1); border-
 .sftp-item-name.file-default { color: var(--ink); }
 .empty-muted { padding: 18px 16px; text-align: center; color: var(--muted); font-size: 11.5px; line-height: 1.5; }
 
-.transfer-bar { min-height: 26px; background: var(--surface); border-top: 1px solid var(--line); padding: 3px 10px; display: flex; align-items: center; gap: 10px; font-size: 11px; overflow-x: auto; }
-.transfer-list { display: flex; gap: 8px; }
-.tx-pill { display: flex; align-items: center; gap: 5px; padding: 2px 6px; background: var(--elevated); border: 1px solid var(--line); border-radius: 4px; font-size: 10.5px; }
+.transfer-bar { min-height: 28px; background: var(--surface); border-top: 1px solid var(--line); padding: 4px 10px; display: flex; align-items: center; gap: 10px; font-size: 11px; overflow-x: auto; }
+.transfer-summary-btn { background: transparent; border: 1px solid transparent; color: var(--ink); font-size: 11px; padding: 2px 6px; border-radius: 4px; cursor: pointer; white-space: nowrap; transition: border-color 0.12s ease, background 0.12s ease; }
+.transfer-summary-btn:hover { background: var(--elevated); border-color: var(--line); }
+.transfer-summary-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.transfer-list { display: flex; gap: 8px; align-items: center; }
+.tx-pill { display: inline-flex; align-items: center; gap: 5px; padding: 2px 7px; background: var(--elevated); border: 1px solid var(--line); border-radius: 4px; font-size: 10.5px; white-space: nowrap; }
+.tx-pill.status-done { border-color: rgba(74, 222, 128, 0.35); color: #86efac; }
+.tx-pill.status-error { border-color: rgba(248, 113, 113, 0.45); color: #fca5a5; }
+.tx-pill.status-cancelled { color: var(--muted); }
+.tx-badge-parallel { font-size: 9.5px; padding: 0 4px; border-radius: 3px; background: rgba(56, 189, 248, 0.18); color: #7dd3fc; font-weight: 600; }
+.tx-btn { background: var(--elevated); color: var(--ink); border: 1px solid var(--line); border-radius: 4px; padding: 2px 7px; font-size: 10.5px; cursor: pointer; transition: border-color 0.12s ease, background 0.12s ease; }
+.tx-btn:hover { border-color: var(--accent); background: rgba(56, 189, 248, 0.1); }
+.tx-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.tx-btn-danger:hover { border-color: #f87171; color: #fca5a5; }
+.transfer-drawer { background: var(--surface); border-top: 1px solid var(--line); max-height: 220px; display: flex; flex-direction: column; }
+.transfer-drawer-head { display: flex; align-items: center; justify-content: space-between; padding: 6px 10px; border-bottom: 1px solid var(--line); font-size: 11.5px; font-weight: 600; }
+.transfer-drawer-actions { display: flex; gap: 6px; }
+.transfer-drawer-body { overflow-y: auto; padding: 6px 10px; display: flex; flex-direction: column; gap: 6px; }
+.tx-row { display: grid; grid-template-columns: minmax(140px, 1.4fr) minmax(120px, 1fr) auto; align-items: center; gap: 10px; padding: 6px 8px; background: var(--elevated); border: 1px solid var(--line); border-radius: 6px; font-size: 11px; }
+.tx-row-main { min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.tx-row-name { display: flex; align-items: center; gap: 6px; color: var(--ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tx-row-sub { color: var(--muted); font-size: 10px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tx-row-prog { display: flex; flex-direction: column; gap: 3px; }
+.tx-progress-track { height: 5px; background: rgba(255, 255, 255, 0.08); border-radius: 99px; overflow: hidden; }
+.tx-progress-fill { height: 100%; background: var(--accent); transition: width 0.12s linear; }
+.tx-progress-fill.done { background: #4ade80; }
+.tx-progress-fill.error { background: #f87171; }
+.tx-progress-fill.cancelled { background: var(--muted); }
+.tx-row-meta { font-size: 10px; color: var(--muted); display: flex; justify-content: space-between; gap: 6px; }
+.tx-row-ops { display: flex; gap: 5px; align-items: center; }
+.sftp-batch-bar { display: flex; align-items: center; gap: 8px; padding: 5px 10px; background: rgba(56, 189, 248, 0.08); border-top: 1px solid rgba(56, 189, 248, 0.25); font-size: 11px; flex-wrap: wrap; }
+.sftp-batch-count { font-weight: 600; color: var(--accent); margin-right: 4px; }
+.btn-danger-soft { border-color: rgba(248, 113, 113, 0.4) !important; color: #fca5a5 !important; }
+.sftp-table th.col-check, .sftp-table td.col-check { width: 28px; padding-right: 4px; text-align: center; }
+.sftp-table input[type="checkbox"] { cursor: pointer; accent-color: var(--accent); }
 
 .inspector { width: 250px; flex: none; background: var(--surface); border-left: 1px solid var(--line); display: flex; flex-direction: column; min-height: 0; overflow-y: auto; }
 .inspector-section { padding: 10px 12px; border-bottom: 1px solid var(--line); }
@@ -1355,11 +1387,9 @@ dialog.editor-dialog.maximized {
   display: inline-flex !important;
 }
 
-/* 分屏模式下紧凑型表格适配：折叠非核心列，保证文件名与尺寸空间充裕 */
-.view-stack.split-term-sftp .sftp-table th:nth-child(2),
-.view-stack.split-term-sftp .sftp-table td:nth-child(2),
-.view-stack.split-term-sftp .sftp-table th:nth-child(4),
-.view-stack.split-term-sftp .sftp-table td:nth-child(4) {
+/* 分屏模式下紧凑型表格适配：按语义类名折叠权限与修改时间列，确保复选框与文件名列始终清晰可见 */
+.view-stack.split-term-sftp .sftp-table .col-perm,
+.view-stack.split-term-sftp .sftp-table .col-mtime {
   display: none !important;
 }
 

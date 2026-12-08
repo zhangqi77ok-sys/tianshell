@@ -23,6 +23,7 @@ pub mod ssh;
 pub mod state;
 pub mod store;
 pub mod terminal;
+pub mod transfer;
 pub mod tunnel;
 pub mod types;
 pub mod util;

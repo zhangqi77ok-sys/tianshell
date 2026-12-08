@@ -7,6 +7,8 @@ use rand::RngCore;
 use crate::util::hex_encode;
 
 pub const GRANT_TTL: Duration = Duration::from_secs(60);
+/// 已兑票的普通文件下载在 30 分钟内允许带 `Range` 头续传恢复，未带 `Range` 的二次重放仍被严格拒绝。
+pub const RESUME_GRANT_TTL: Duration = Duration::from_secs(30 * 60);
 const MAX_GRANTS: usize = 32;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -26,6 +28,11 @@ pub struct ArchiveRequest {
 /// 整个根目录也不打包：里面有 `/proc` 这类特殊文件，而且会占住这条 SFTP 连接。
 /// `--` 后面才是目录名。否则 `-safe`、`--exclude` 这类合法名字会被 tar 当成选项。
 pub fn archive_request(remote: &str) -> Result<ArchiveRequest, &'static str> {
+    archive_request_with_format(remote, true)
+}
+
+/// 生成目录打包命令，支持 `compress = true`（`.tar.gz`）或 `compress = false`（免压缩 `.tar` 极速直出）。
+pub fn archive_request_with_format(remote: &str, compress: bool) -> Result<ArchiveRequest, &'static str> {
     if remote.is_empty() {
         return Err("缺少 path 参数");
     }
@@ -47,9 +54,52 @@ pub fn archive_request(remote: &str) -> Result<ArchiveRequest, &'static str> {
     if name.is_empty() || name == "." || name == ".." {
         return Err("不会打包这个路径");
     }
+    let flag = if compress { "-czf" } else { "-cf" };
+    let ext = if compress { "tar.gz" } else { "tar" };
     Ok(ArchiveRequest {
-        command: format!("tar -czf - -C {} -- {}", shell_quote(parent), shell_quote(name)),
-        filename: format!("{name}.tar.gz"),
+        command: format!("tar {flag} - -C {} -- {}", shell_quote(parent), shell_quote(name)),
+        filename: format!("{name}.{ext}"),
+    })
+}
+
+/// 生成同一目录下多选文件/子目录的批量打包命令，严格校验每一项为安全单段文件名防止路径穿越与命令注入。
+pub fn archive_batch_request(dir: &str, items: &[String], compress: bool) -> Result<ArchiveRequest, &'static str> {
+    if dir.is_empty() || archive_path_rejected(dir) {
+        return Err("目录路径包含非法字符");
+    }
+    if items.is_empty() {
+        return Err("请至少选择一个文件或目录");
+    }
+    if items.len() > 500 {
+        return Err("单次批量打包最多选择 500 项");
+    }
+    let mut quoted = Vec::with_capacity(items.len());
+    for raw in items {
+        let name = raw.trim();
+        if name.is_empty()
+            || name == "."
+            || name == ".."
+            || name.contains('/')
+            || name.contains('\\')
+            || name.contains('\0')
+            || archive_path_rejected(name)
+        {
+            return Err("批量打包项包含非法文件名");
+        }
+        quoted.push(shell_quote(name));
+    }
+    let norm_dir = dir.trim_end_matches('/');
+    let base_dir = if norm_dir.is_empty() { "/" } else { norm_dir };
+    let label = base_dir
+        .rsplit('/')
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("selection");
+    let flag = if compress { "-czf" } else { "-cf" };
+    let ext = if compress { "tar.gz" } else { "tar" };
+    Ok(ArchiveRequest {
+        command: format!("tar {flag} - -C {} -- {}", shell_quote(base_dir), quoted.join(" ")),
+        filename: format!("{label}-{}items.{ext}", items.len()),
     })
 }
 
@@ -101,18 +151,23 @@ pub fn file_download_rejected(kind: DownloadKind, node: crate::sftp::ReadNode) -
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct IssuedGrant {
     pub session_id: String,
     pub path: String,
     pub kind: DownloadKind,
+    pub compress: bool,
+    pub items: Option<Vec<String>>,
 }
 
 struct StoredGrant {
     session_id: String,
     path: String,
     kind: DownloadKind,
+    compress: bool,
+    items: Option<Vec<String>>,
     expires_at: Instant,
+    redeemed: bool,
 }
 
 pub struct DownloadGrants {
@@ -131,6 +186,18 @@ impl DownloadGrants {
         kind: DownloadKind,
         now: Instant,
     ) -> Result<String, &'static str> {
+        self.issue_with_options(session_id, path, kind, true, None, now)
+    }
+
+    pub fn issue_with_options(
+        &mut self,
+        session_id: impl Into<String>,
+        path: impl Into<String>,
+        kind: DownloadKind,
+        compress: bool,
+        items: Option<Vec<String>>,
+        now: Instant,
+    ) -> Result<String, &'static str> {
         self.purge(now);
         if self.inner.len() >= MAX_GRANTS {
             return Err("一次性下载票太多，请等一会儿再下");
@@ -144,22 +211,52 @@ impl DownloadGrants {
                 session_id: session_id.into(),
                 path: path.into(),
                 kind,
+                compress,
+                items,
                 expires_at: now + GRANT_TTL,
+                redeemed: false,
             },
         );
         Ok(id)
     }
 
-    /// 取走这张票。过期、不存在或已经用过都失败，错误文案不包含票号。
+    /// 取走这张票（非 Range 请求严格一次性；过期、不存在或已用过均失败，错误文案不泄露票号）。
     pub fn redeem(&mut self, id: &str, now: Instant) -> Result<IssuedGrant, &'static str> {
+        self.redeem_for_http(id, false, now)
+    }
+
+    /// 按 HTTP 请求类型兑票：普通文件首次兑票后允许 30 分钟内携带 `Range` 头续传恢复，非 Range 重放依然严格拦截。
+    pub fn redeem_for_http(
+        &mut self,
+        id: &str,
+        is_range: bool,
+        now: Instant,
+    ) -> Result<IssuedGrant, &'static str> {
         self.purge(now);
-        let Some(grant) = self.inner.remove(id) else {
+        let Some(grant) = self.inner.get_mut(id) else {
             return Err("下载票无效、已过期或已经用过");
         };
+        if grant.kind == DownloadKind::Archive {
+            let taken = self.inner.remove(id).ok_or("下载票无效、已过期或已经用过")?;
+            return Ok(IssuedGrant {
+                session_id: taken.session_id,
+                path: taken.path,
+                kind: taken.kind,
+                compress: taken.compress,
+                items: taken.items,
+            });
+        }
+        if grant.redeemed && !is_range {
+            return Err("下载票无效、已过期或已经用过");
+        }
+        grant.redeemed = true;
+        grant.expires_at = now + RESUME_GRANT_TTL;
         Ok(IssuedGrant {
-            session_id: grant.session_id,
-            path: grant.path,
+            session_id: grant.session_id.clone(),
+            path: grant.path.clone(),
             kind: grant.kind,
+            compress: grant.compress,
+            items: grant.items.clone(),
         })
     }
 
@@ -188,7 +285,26 @@ mod tests {
         assert_eq!(first.session_id, "sess");
         assert_eq!(first.path, "/var/log/app.log");
         assert_eq!(first.kind, DownloadKind::File);
+        // 非 Range 重放仍被严格拒绝
         assert!(grants.redeem(&id, now).is_err());
+        // 携带 Range 头续传在 30 分钟窗口内允许恢复
+        let resumed = grants.redeem_for_http(&id, true, now + Duration::from_secs(120)).unwrap();
+        assert_eq!(resumed.path, "/var/log/app.log");
+    }
+
+    #[test]
+    fn archive_batch_and_uncompressed_formats_validate_safely() {
+        let tar = archive_request_with_format("/var/log", false).unwrap();
+        assert_eq!(tar.command, "tar -cf - -C '/var' -- 'log'");
+        assert_eq!(tar.filename, "log.tar");
+
+        let batch = archive_batch_request("/data", &["a.bin".into(), "sub".into()], false).unwrap();
+        assert_eq!(batch.command, "tar -cf - -C '/data' -- 'a.bin' 'sub'");
+        assert_eq!(batch.filename, "data-2items.tar");
+
+        assert!(archive_batch_request("/data", &["../evil".into()], true).is_err());
+        assert!(archive_batch_request("/data", &["a/b".into()], true).is_err());
+        assert!(archive_batch_request("/data", &[], true).is_err());
     }
 
     #[test]

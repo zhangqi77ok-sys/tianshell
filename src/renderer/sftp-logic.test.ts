@@ -1,14 +1,19 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
+  computeChunkPlan,
   deletePrompt,
   editorSaveBlock,
   failedLoadEffect,
+  formatEta,
+  formatSpeed,
   keepEditorOpen,
   chmodPrompt,
   parseOctalMode,
   planUploads,
   remoteChildPath,
+  remoteSubPath,
+  shouldRefreshOnUploadDone,
 } from './sftp-logic.ts';
 
 test('删除符号链接不会说成递归删除目录', () => {
@@ -65,8 +70,48 @@ test('上传计划放行任意大小文件，拒绝坏名字和重名，并指�
   assert.deepEqual(plan.send.map((item) => item.path), ['/data/new.txt', '/data/old.txt', '/data/big.iso']);
   assert.deepEqual(plan.overwrite, ['old.txt']);
   assert.equal(plan.skipped.length, 2);
-  assert.match(plan.skipped[0].reason, /斜杠/);
+  assert.match(plan.skipped[0].reason, /非法字符|\.\./);
   assert.match(plan.skipped[1].reason, /重名/);
+});
+
+test('文件夹上传保留层级结构并拒绝 .. 路径逃逸', () => {
+  assert.equal(remoteSubPath('/var/www', 'dist/assets/app.js'), '/var/www/dist/assets/app.js');
+  assert.equal(remoteSubPath('/', 'src\\index.ts'), '/src/index.ts');
+  assert.equal(remoteSubPath('/var/www', 'dist/../../etc/passwd'), null);
+  const plan = planUploads('/opt', ['dist'], [
+    { name: 'app.js', relativePath: 'dist/js/app.js', size: 1024 },
+    { name: 'evil.txt', relativePath: 'dist/../evil.txt', size: 12 },
+  ]);
+  assert.equal(plan.send.length, 1);
+  assert.equal(plan.send[0].path, '/opt/dist/js/app.js');
+  assert.equal(plan.send[0].ensureParent, true);
+  assert.deepEqual(plan.overwrite, ['dist']);
+  assert.equal(plan.skipped.length, 1);
+});
+
+test('分片计划、速率/ETA 格式化与精准刷新过滤正确生效', () => {
+  const chunks = computeChunkPlan(35 * 1024 * 1024, 16 * 1024 * 1024, [16 * 1024 * 1024]);
+  assert.deepEqual(chunks, [
+    { offset: 0, size: 16 * 1024 * 1024 },
+    { offset: 32 * 1024 * 1024, size: 3 * 1024 * 1024 },
+  ]);
+  assert.equal(formatSpeed(250 * 1024 * 1024), '250 MB/s');
+  assert.equal(formatSpeed(1.5 * 1024 * 1024 * 1024), '1.5 GB/s');
+  assert.equal(formatEta(500 * 1024 * 1024, 100 * 1024 * 1024), '剩余 5s');
+  assert.equal(formatEta(125 * 1024 * 1024, 1024 * 1024), '剩余 2m5s');
+
+  assert.equal(
+    shouldRefreshOnUploadDone({ sessionId: 's1', direction: 'upload', status: 'done', remotePath: '/data/a.bin' }, 's1', '/data'),
+    true,
+  );
+  assert.equal(
+    shouldRefreshOnUploadDone({ sessionId: 's2', direction: 'upload', status: 'done', remotePath: '/data/a.bin' }, 's1', '/data'),
+    false,
+  );
+  assert.equal(
+    shouldRefreshOnUploadDone({ sessionId: 's1', direction: 'upload', status: 'done', remotePath: '/other/a.bin' }, 's1', '/data'),
+    false,
+  );
 });
 
 test('权限只接受三位或四位八进制', () => {

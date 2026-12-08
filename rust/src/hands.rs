@@ -16,7 +16,8 @@ use crate::redact::{contains_secret, redact_secrets};
 use crate::screen::{parse_exec_cwd, strip_exec_cwd, wrap_exec};
 use crate::sftp::{
     self, parse_octal_mode, read_bytes_limited, remove_path_guarded, stat_entry,
-    transfer_download_path, transfer_upload_path, TransferOptions,
+    transfer_download_file_parallel, transfer_upload_file_parallel, transfer_upload_path,
+    TransferOptions,
 };
 use crate::ssh::{
     exec_command, parse_host_probe_output, resolve_targets, select_batch_hosts, truncate_output,
@@ -518,17 +519,33 @@ impl McpHandler {
                 .filter(|n| *n > 0)
                 .map(|n| usize::try_from(n).unwrap_or(usize::MAX)),
         };
-        let (report, conn_source) = self.with_host_ssh(&host, false, move |session| {
-            let res = if is_upload {
-                transfer_upload_path(session, &local_path, &remote_raw, &opts)
+        let chain = self.resolve_host_chain(&host)?;
+        let dial_hosts = self.hosts.clone();
+        let dial_chain = chain.clone();
+        let ((report, parallel), conn_source) = self.with_host_ssh(&host, false, move |session| {
+            let dial_extra = || {
+                let (extra, learned) = crate::ssh::connect_chain(&dial_chain).map_err(|err| err.to_string())?;
+                if !learned.is_empty() {
+                    let mut guard = crate::state::lock(&dial_hosts);
+                    for (id, fp) in learned {
+                        let _ = guard.remember_fingerprint(&id, &fp);
+                    }
+                }
+                Ok(extra)
+            };
+            let res = if is_upload && local_path.is_file() {
+                transfer_upload_file_parallel(session, &local_path, &remote_raw, &opts, dial_extra)
+            } else if is_upload {
+                transfer_upload_path(session, &local_path, &remote_raw, &opts).map(|r| (r, 1))
             } else {
-                transfer_download_path(session, &remote_raw, &local_path, &opts)
+                transfer_download_file_parallel(session, &remote_raw, &local_path, &opts, dial_extra)
             };
             res.map_err(|err| SshOpError::from_sftp("SFTP 直传错误", err))
         })?;
         let mut payload = serde_json::to_value(&report).unwrap_or_else(|_| json!({}));
         if let Some(obj) = payload.as_object_mut() {
             obj.insert("connection".into(), json!(conn_source));
+            obj.insert("parallel".into(), json!(parallel));
         }
         Ok(tool_text(json_text(&payload), false))
     }

@@ -6203,9 +6203,14 @@ WARNING: This link could potentially be dangerous`)) {
       method: "POST",
       body: JSON.stringify({ path: targetPath, mode })
     }),
-    sftpDownloadGrant: (sid, targetPath, kind) => apiRequest(`/api/sessions/${encodeURIComponent(sid)}/sftp/download-grant`, {
+    sftpDownloadGrant: (sid, targetPath, kind, opts) => apiRequest(`/api/sessions/${encodeURIComponent(sid)}/sftp/download-grant`, {
       method: "POST",
-      body: JSON.stringify({ path: targetPath, kind })
+      body: JSON.stringify({
+        path: targetPath,
+        kind,
+        ...opts?.compress !== void 0 ? { compress: opts.compress } : {},
+        ...opts?.items?.length ? { items: opts.items } : {}
+      })
     }),
     writeCursorMcp: () => apiRequest("/api/mcp/cursor", {
       method: "POST",
@@ -6215,9 +6220,32 @@ WARNING: This link could potentially be dangerous`)) {
       method: "POST",
       body: JSON.stringify({})
     }),
-    sftpUploadFile: async (sid, targetPath, file) => apiRequest(
-      `/api/sessions/${encodeURIComponent(sid)}/sftp/upload?path=${encodeURIComponent(targetPath)}&total=${file.size}`,
-      { method: "POST", body: file }
+    sftpUploadFile: async (sid, targetPath, file, opts) => {
+      const params = new URLSearchParams({
+        path: targetPath,
+        total: String(file.size)
+      });
+      if (opts?.ensureParent) params.set("ensureParent", "true");
+      return apiRequest(
+        `/api/sessions/${encodeURIComponent(sid)}/sftp/upload?${params.toString()}`,
+        { method: "POST", body: file, signal: opts?.signal }
+      );
+    },
+    sftpUploadInit: (sid, payload) => apiRequest(
+      `/api/sessions/${encodeURIComponent(sid)}/sftp/upload/init`,
+      { method: "POST", body: JSON.stringify(payload) }
+    ),
+    sftpUploadChunk: (sid, uploadId, offset, chunk, signal) => apiRequest(
+      `/api/sessions/${encodeURIComponent(sid)}/sftp/upload/${encodeURIComponent(uploadId)}/chunk?offset=${offset}`,
+      { method: "PUT", body: chunk, signal }
+    ),
+    sftpUploadComplete: (sid, uploadId) => apiRequest(
+      `/api/sessions/${encodeURIComponent(sid)}/sftp/upload/${encodeURIComponent(uploadId)}/complete`,
+      { method: "POST", body: JSON.stringify({}) }
+    ),
+    sftpUploadAbort: (sid, uploadId) => apiRequest(
+      `/api/sessions/${encodeURIComponent(sid)}/sftp/upload/${encodeURIComponent(uploadId)}`,
+      { method: "DELETE" }
     ),
     cancelTransfer: (tid) => apiRequest(`/api/transfers/${encodeURIComponent(tid)}/cancel`, { method: "POST" }),
     mcpInfo: () => apiRequest("/api/mcp")
@@ -6724,6 +6752,8 @@ WARNING: This link could potentially be dangerous`)) {
   }
 
   // src/renderer/sftp-logic.ts
+  var PARALLEL_UPLOAD_THRESHOLD_BYTES = 64 * 1024 * 1024;
+  var DEFAULT_PARALLEL_UPLOAD_CONCURRENCY = 4;
   function editorSaveBlock(truncated) {
     return truncated ? "\u8FD9\u4E2A\u6587\u4EF6\u53EA\u6253\u5F00\u4E86\u524D\u9762\u4E00\u6BB5\uFF0C\u5199\u56DE\u4F1A\u622A\u6389\u540E\u9762\u7684\u5185\u5BB9" : null;
   }
@@ -6740,28 +6770,99 @@ WARNING: This link could potentially be dangerous`)) {
     const base = !dir || dir === "/" ? "" : dir.replace(/\/+$/, "");
     return `${base}/${trimmed}`;
   }
+  function remoteSubPath(dir, relativePath) {
+    if (!relativePath || relativePath.includes("\0")) return null;
+    const normalized = relativePath.replace(/\\/g, "/").replace(/^\/+/, "");
+    if (!normalized) return null;
+    const parts = normalized.split("/");
+    for (const part of parts) {
+      const trimmed = part.trim();
+      if (!trimmed || trimmed === "." || trimmed === "..") return null;
+    }
+    const base = !dir || dir === "/" ? "" : dir.replace(/\/+$/, "");
+    return `${base}/${parts.join("/")}`;
+  }
   function planUploads(dir, existingNames, files) {
     const existing = new Set(existingNames);
-    const seen = /* @__PURE__ */ new Set();
+    const seenPaths = /* @__PURE__ */ new Set();
+    const overwriteSeen = /* @__PURE__ */ new Set();
     const send = [];
     const skipped = [];
     const overwrite = [];
     for (const file of files) {
-      const label = file.name.trim() || "\u672A\u547D\u540D";
-      const path = remoteChildPath(dir, file.name);
+      const relRaw = (file.relativePath ?? "").trim();
+      const isSubPath = relRaw.includes("/") || relRaw.includes("\\");
+      const label = relRaw || file.name.trim() || "\u672A\u547D\u540D";
+      const path = isSubPath ? remoteSubPath(dir, relRaw) : remoteChildPath(dir, file.name);
       if (!path) {
-        skipped.push({ name: label, reason: `${label} \u7684\u540D\u5B57\u4E0D\u80FD\u5E26\u659C\u6760\u6216 ..` });
+        skipped.push({ name: label, reason: `${label} \u7684\u8DEF\u5F84\u5305\u542B\u975E\u6CD5\u5B57\u7B26\u6216 ..` });
         continue;
       }
-      if (seen.has(file.name)) {
-        skipped.push({ name: file.name, reason: `${file.name} \u5728\u8FD9\u4E00\u6279\u91CC\u91CD\u540D\uFF0C\u5DF2\u8DF3\u8FC7` });
+      if (seenPaths.has(path)) {
+        skipped.push({ name: label, reason: `${label} \u5728\u8FD9\u4E00\u6279\u91CC\u91CD\u540D\uFF0C\u5DF2\u8DF3\u8FC7` });
         continue;
       }
-      seen.add(file.name);
-      if (existing.has(file.name)) overwrite.push(file.name);
-      send.push({ name: file.name, path });
+      seenPaths.add(path);
+      const topName = isSubPath ? relRaw.replace(/\\/g, "/").replace(/^\/+/, "").split("/")[0] : file.name;
+      if (existing.has(topName) && !overwriteSeen.has(topName)) {
+        overwriteSeen.add(topName);
+        overwrite.push(topName);
+      }
+      send.push({
+        name: file.name,
+        relativePath: isSubPath ? relRaw.replace(/\\/g, "/").replace(/^\/+/, "") : file.name,
+        path,
+        ensureParent: isSubPath
+      });
     }
     return { send, skipped, overwrite };
+  }
+  function computeChunkPlan(totalBytes, chunkSize, completedOffsets = []) {
+    if (totalBytes <= 0 || chunkSize <= 0) return [];
+    const done = new Set(completedOffsets);
+    const plan = [];
+    for (let offset = 0; offset < totalBytes; offset += chunkSize) {
+      if (done.has(offset)) continue;
+      plan.push({ offset, size: Math.min(chunkSize, totalBytes - offset) });
+    }
+    return plan;
+  }
+  function formatSpeed(bps) {
+    if (!Number.isFinite(bps) || bps <= 0) return "";
+    if (bps < 1024) return `${Math.round(bps)} B/s`;
+    const units = ["KB/s", "MB/s", "GB/s"];
+    let val = bps / 1024;
+    let u = 0;
+    while (val >= 1024 && u < units.length - 1) {
+      val /= 1024;
+      u += 1;
+    }
+    return `${val >= 100 ? val.toFixed(0) : val.toFixed(1)} ${units[u]}`;
+  }
+  function formatEta(remainingBytes, bps) {
+    if (!Number.isFinite(remainingBytes) || !Number.isFinite(bps) || remainingBytes <= 0 || bps <= 0) return "";
+    const sec = Math.ceil(remainingBytes / bps);
+    if (sec < 60) return `\u5269\u4F59 ${sec}s`;
+    const min = Math.floor(sec / 60);
+    const remSec = sec % 60;
+    if (min < 60) return remSec > 0 ? `\u5269\u4F59 ${min}m${remSec}s` : `\u5269\u4F59 ${min}m`;
+    const hr = Math.floor(min / 60);
+    const remMin = min % 60;
+    return remMin > 0 ? `\u5269\u4F59 ${hr}h${remMin}m` : `\u5269\u4F59 ${hr}h`;
+  }
+  function normPosixDir(dir) {
+    if (!dir || dir === "/") return "/";
+    const cleaned = dir.replace(/\/+$/, "");
+    return cleaned || "/";
+  }
+  function shouldRefreshOnUploadDone(task, boundSession, currentDir) {
+    if (!boundSession || task.direction !== "upload" || task.status !== "done") return false;
+    if (task.sessionId !== boundSession) return false;
+    const cur = normPosixDir(currentDir);
+    const remote = task.remotePath || "";
+    if (!remote.startsWith("/")) return false;
+    if (cur === "/") return true;
+    return remote === cur || remote.startsWith(`${cur}/`);
   }
   function deletePrompt(kind, name) {
     if (kind === "symlink") {
@@ -6969,6 +7070,10 @@ WARNING: This link could potentially be dangerous`)) {
     editPathBtn = document.getElementById("sftp-edit-path");
     goBtn = document.getElementById("sftp-go");
     archiveCurrentBtn = document.getElementById("sftp-archive-current");
+    archiveFastBtn = document.getElementById("sftp-archive-fast");
+    batchBar = document.getElementById("sftp-batch-bar");
+    batchCountEl = document.getElementById("sftp-batch-count");
+    selectAllEl = document.getElementById("sftp-select-all");
     dragOverlay = document.getElementById("sftp-drag-overlay");
     dragTarget = document.getElementById("sftp-drag-target");
     bodyEl = document.getElementById("sftp-body");
@@ -6977,6 +7082,15 @@ WARNING: This link could potentially be dangerous`)) {
     wrapEl = document.getElementById("sftp-table-wrap");
     txListEl = document.getElementById("transfer-list");
     txSumEl = document.getElementById("transfer-summary");
+    drawerEl = document.getElementById("transfer-drawer");
+    drawerBodyEl = document.getElementById("transfer-drawer-body");
+    drawerTitleEl = document.getElementById("transfer-drawer-title");
+    selectedPaths = /* @__PURE__ */ new Set();
+    activeUploads = /* @__PURE__ */ new Map();
+    retryableUploads = /* @__PURE__ */ new Map();
+    batchCancelGen = 0;
+    refreshTimer = null;
+    drawerOpen = false;
     editorDlg = document.getElementById("editor-dialog");
     editorContent = document.getElementById("editor-content");
     editorPathEl = document.getElementById("editor-path");
@@ -7030,10 +7144,25 @@ WARNING: This link could potentially be dangerous`)) {
       const switched = sid !== this.boundSession;
       this.boundSession = sid;
       const active = Boolean(sid);
-      for (const id of ["sftp-up", "sftp-path", "sftp-edit-path", "sftp-go", "sftp-mkdir", "sftp-upload", "sftp-archive-current", "sftp-refresh", "sftp-sync-term", "sftp-filter"]) {
+      for (const id of [
+        "sftp-up",
+        "sftp-path",
+        "sftp-edit-path",
+        "sftp-go",
+        "sftp-mkdir",
+        "sftp-upload",
+        "sftp-upload-folder",
+        "sftp-archive-current",
+        "sftp-archive-fast",
+        "sftp-refresh",
+        "sftp-sync-term",
+        "sftp-filter"
+      ]) {
         const el = document.getElementById(id);
         if (el) el.disabled = !active;
       }
+      this.selectedPaths.clear();
+      this.updateBatchBar();
       if (!sid) {
         this.currentDir = "/";
         this.listedNames = [];
@@ -7191,11 +7320,26 @@ WARNING: This link could potentially be dangerous`)) {
     }
     onTransferProgress(task) {
       this.transfers.set(task.id, task);
+      if (this.transfers.size > 100) {
+        const oldest = this.transfers.keys().next().value;
+        if (oldest) this.transfers.delete(oldest);
+      }
+      if (task.status === "done") {
+        this.retryableUploads.delete(task.id);
+      }
       this.renderTransfers();
-      if (task.status === "done" && task.direction === "upload") {
+      if (shouldRefreshOnUploadDone(task, this.boundSession, this.currentDir)) {
+        this.scheduleCurrentDirRefresh();
+      }
+    }
+    scheduleCurrentDirRefresh() {
+      if (this.refreshTimer !== null) window.clearTimeout(this.refreshTimer);
+      this.refreshTimer = window.setTimeout(() => {
+        this.refreshTimer = null;
+        if (!this.deps.getActiveSshId()) return;
         this.invalidateCache(this.currentDir);
         void this.load(this.currentDir, "notify", true);
-      }
+      }, 300);
     }
     sortEntries(entries) {
       const isAsc = this.sortOrder === "asc";
@@ -7237,18 +7381,33 @@ WARNING: This link could potentially be dangerous`)) {
       }
       this.applyFilter();
     }
+    visibleEntries() {
+      if (!this.filterQuery) return this.currentEntries;
+      const q = this.filterQuery.toLowerCase();
+      return this.currentEntries.filter((e) => e.name.toLowerCase().includes(q));
+    }
     applyFilter() {
-      let list = this.currentEntries;
-      if (this.filterQuery) {
-        const q = this.filterQuery.toLowerCase();
-        list = list.filter((e) => e.name.toLowerCase().includes(q));
-      }
-      const sorted = this.sortEntries(list);
+      const sorted = this.sortEntries(this.visibleEntries());
       this.updateSortIndicators();
       this.renderEntries(sorted);
     }
+    updateBatchBar() {
+      const count = this.selectedPaths.size;
+      if (this.batchBar) this.batchBar.classList.toggle("hidden", count === 0);
+      if (this.batchCountEl) this.batchCountEl.textContent = `\u5DF2\u9009 ${count} \u9879`;
+      if (this.selectAllEl) {
+        const total = this.visibleEntries().length;
+        this.selectAllEl.checked = total > 0 && count === total;
+        this.selectAllEl.indeterminate = count > 0 && count < total;
+      }
+    }
     renderEntries(entries) {
       this.bodyEl.textContent = "";
+      const visibleSet = new Set(entries.map((e) => e.path));
+      for (const p of Array.from(this.selectedPaths)) {
+        if (!visibleSet.has(p)) this.selectedPaths.delete(p);
+      }
+      this.updateBatchBar();
       if (!entries.length) {
         this.tableEl.classList.add("hidden");
         this.emptyEl.classList.remove("hidden");
@@ -7259,6 +7418,19 @@ WARNING: This link could potentially be dangerous`)) {
       this.emptyEl.classList.add("hidden");
       for (const entry of entries) {
         const tr = document.createElement("tr");
+        const checkTd = document.createElement("td");
+        checkTd.className = "col-check";
+        const cb = document.createElement("input");
+        cb.type = "checkbox";
+        cb.checked = this.selectedPaths.has(entry.path);
+        cb.addEventListener("click", (e) => e.stopPropagation());
+        cb.addEventListener("change", () => {
+          if (cb.checked) this.selectedPaths.add(entry.path);
+          else this.selectedPaths.delete(entry.path);
+          this.updateBatchBar();
+        });
+        checkTd.appendChild(cb);
+        tr.appendChild(checkTd);
         const nameTd = document.createElement("td");
         const nameBtn = document.createElement("span");
         const isDir = entry.kind === "dir";
@@ -7268,10 +7440,15 @@ WARNING: This link could potentially be dangerous`)) {
         nameBtn.className = `sftp-item-name ${meta.cls}`;
         nameTd.appendChild(nameBtn);
         tr.appendChild(nameTd);
-        for (const val of [entry.permissions, isDir ? "--" : formatBytes(entry.size), entry.mtimeMs ? new Date(entry.mtimeMs).toLocaleString() : "--"]) {
+        const cols = [
+          { val: entry.permissions, cls: "mono col-perm" },
+          { val: isDir ? "--" : formatBytes(entry.size), cls: "mono" },
+          { val: entry.mtimeMs ? new Date(entry.mtimeMs).toLocaleString() : "--", cls: "mono col-mtime" }
+        ];
+        for (const col of cols) {
           const td = document.createElement("td");
-          td.className = "mono";
-          td.textContent = val;
+          td.className = col.cls;
+          td.textContent = col.val;
           tr.appendChild(td);
         }
         const opsTd = document.createElement("td");
@@ -7478,16 +7655,57 @@ WARNING: This link could potentially be dangerous`)) {
       const name = remotePath.split("/").pop() || "file";
       await this.startGrantedDownload(remotePath, "file", name);
     }
-    async triggerArchiveDownload(remotePath) {
+    async triggerArchiveDownload(remotePath, compress = true) {
       const name = remotePath === "/" ? "root" : remotePath.split("/").filter(Boolean).pop() || "archive";
-      const started = await this.startGrantedDownload(remotePath, "archive", `${name}.tar.gz`);
-      if (started) this.deps.toast(`\u5F00\u59CB\u6D41\u5F0F\u6253\u5305\u4E0B\u8F7D ${name}.tar.gz`);
+      const ext = compress ? "tar.gz" : "tar";
+      const started = await this.startGrantedDownload(remotePath, "archive", `${name}.${ext}`, { compress });
+      if (started) this.deps.toast(compress ? `\u5F00\u59CB\u6D41\u5F0F\u6253\u5305\u4E0B\u8F7D ${name}.${ext}` : `\u5F00\u59CB\u514D\u538B\u7F29\u9AD8\u901F\u76F4\u51FA ${name}.${ext}`);
     }
-    async startGrantedDownload(remotePath, kind, filename) {
+    async downloadSelectedItems(compress) {
+      const items = this.currentEntries.filter((e) => this.selectedPaths.has(e.path)).map((e) => e.name);
+      if (!items.length) return;
+      const base = this.currentDir === "/" ? "root" : this.currentDir.split("/").filter(Boolean).pop() || "selection";
+      const ext = compress ? "tar.gz" : "tar";
+      const filename = `${base}-${items.length}items.${ext}`;
+      const started = await this.startGrantedDownload(this.currentDir, "archive", filename, { compress, items });
+      if (started) this.deps.toast(`\u5F00\u59CB\u6279\u91CF\u4E0B\u8F7D ${items.length} \u9879 (${filename})`);
+    }
+    async deleteSelectedItems() {
+      const sid = this.deps.getActiveSshId();
+      const targets = this.currentEntries.filter((e) => this.selectedPaths.has(e.path));
+      if (!sid || !targets.length) return;
+      const preview = targets.slice(0, 6).map((e) => e.name).join("\u3001");
+      const more = targets.length > 6 ? ` \u7B49 ${targets.length} \u9879` : "";
+      const ok = await this.deps.confirm(
+        `\u5220\u9664\u5DF2\u9009\u7684 ${targets.length} \u4E2A\u6587\u4EF6/\u76EE\u5F55\uFF1F`,
+        `\u5C06\u6C38\u4E45\u5220\u9664\uFF08\u76EE\u5F55\u9012\u5F52\u5220\u9664\uFF0C\u8F6F\u94FE\u4EC5\u5220\u94FE\u63A5\uFF09\uFF1A${preview}${more}`,
+        "\u786E\u8BA4\u5220\u9664"
+      );
+      if (!ok) return;
+      let deleted = 0;
+      let failed = 0;
+      let firstErr = "";
+      for (const entry of targets) {
+        try {
+          await webApi.sftpDelete(sid, entry.path);
+          deleted += 1;
+        } catch (err) {
+          failed += 1;
+          if (!firstErr) firstErr = err instanceof Error ? err.message : "\u5220\u9664\u5931\u8D25";
+        }
+      }
+      this.selectedPaths.clear();
+      this.updateBatchBar();
+      this.invalidateCache(this.currentDir);
+      await this.load(this.currentDir, "notify", true);
+      if (failed === 0) this.deps.toast(`\u5DF2\u5220\u9664 ${deleted} \u9879`);
+      else this.deps.toast(`${firstErr}\uFF08\u5DF2\u5220 ${deleted} \u9879\uFF0C\u5931\u8D25 ${failed} \u9879\uFF09`, "error");
+    }
+    async startGrantedDownload(remotePath, kind, filename, opts) {
       const sid = this.deps.getActiveSshId();
       if (!sid) return false;
       try {
-        const ticket = await webApi.sftpDownloadGrant(sid, remotePath, kind);
+        const ticket = await webApi.sftpDownloadGrant(sid, remotePath, kind, opts);
         const href = ticket.href;
         if (!href.startsWith("/api/downloads/") || href.includes("token=")) {
           this.deps.toast("\u4E0B\u8F7D\u5730\u5740\u65E0\u6548", "error");
@@ -7564,24 +7782,35 @@ WARNING: This link could potentially be dangerous`)) {
       }
     }
     async uploadFiles(files) {
+      if (!files?.length) return;
+      const prepared = Array.from(files).map((file) => ({
+        file,
+        relativePath: file.webkitRelativePath || void 0
+      }));
+      await this.uploadPreparedFiles(prepared);
+    }
+    async uploadPreparedFiles(entries) {
       const sid = this.deps.getActiveSshId();
-      if (!sid || !files?.length) return;
+      if (!sid || !entries.length) return;
       const dir = this.currentDir;
-      const batch = Array.from(files);
-      const plan = planUploads(dir, this.listedNames, batch.map((file) => ({ name: file.name, size: file.size })));
+      const plan = planUploads(
+        dir,
+        this.listedNames,
+        entries.map(({ file, relativePath }) => ({ name: file.name, size: file.size, relativePath }))
+      );
       for (const item of plan.skipped) this.deps.toast(item.reason, "error");
       let send = plan.send;
       if (plan.overwrite.length) {
         const preview = plan.overwrite.slice(0, 6).join("\u3001");
         const more = plan.overwrite.length > 6 ? ` \u7B49 ${plan.overwrite.length} \u4E2A` : "";
         const ok = await this.deps.confirm(
-          `\u8986\u76D6 ${plan.overwrite.length} \u4E2A\u540C\u540D\u6587\u4EF6\uFF1F`,
-          `\u8FD9\u4E9B\u6587\u4EF6\u4F1A\u88AB\u66FF\u6362\uFF1A${preview}${more}`,
+          `\u8986\u76D6 ${plan.overwrite.length} \u4E2A\u540C\u540D\u6587\u4EF6/\u76EE\u5F55\uFF1F`,
+          `\u4EE5\u4E0B\u76EE\u6807\u5DF2\u5B58\u5728\u5C06\u88AB\u66FF\u6362\u6216\u5408\u5E76\u5199\u5165\uFF1A${preview}${more}`,
           "\u8986\u76D6"
         );
         if (!ok) {
           const skip = new Set(plan.overwrite);
-          send = send.filter((item) => !skip.has(item.name));
+          send = send.filter((item) => !skip.has(item.relativePath.split("/")[0]));
           if (!send.length) {
             this.deps.toast("\u6CA1\u6709\u4E0A\u4F20\uFF0C\u540C\u540D\u6587\u4EF6\u4FDD\u6301\u539F\u6837");
             return;
@@ -7589,59 +7818,349 @@ WARNING: This link could potentially be dangerous`)) {
         }
       }
       if (!send.length) return;
-      const byName = new Map(batch.map((file) => [file.name, file]));
+      const byRel = new Map(
+        entries.map(({ file, relativePath }) => [
+          relativePath ? relativePath.replace(/\\/g, "/").replace(/^\/+/, "") : file.name,
+          file
+        ])
+      );
+      const batchGen = this.batchCancelGen;
       let failed = 0;
+      let cancelled = 0;
       let firstError = "";
       let uploaded = 0;
-      for (const item of send) {
-        const file = byName.get(item.name);
-        if (!file) continue;
-        try {
-          await webApi.sftpUploadFile(sid, item.path, file);
-          uploaded += 1;
-        } catch (err) {
-          failed += 1;
-          if (!firstError) firstError = err instanceof Error ? err.message : "\u4E0A\u4F20\u5931\u8D25";
+      let cursor = 0;
+      const workerCount = Math.min(3, send.length);
+      const workers = Array.from({ length: workerCount }, async () => {
+        while (cursor < send.length) {
+          if (this.batchCancelGen !== batchGen) break;
+          const item = send[cursor++];
+          const file = byRel.get(item.relativePath);
+          if (!file) continue;
+          const res = await this.executeOneUpload(sid, item.path, file, item.ensureParent, void 0, batchGen);
+          if (res === "done") uploaded += 1;
+          else if (res === "cancelled") cancelled += 1;
+          else {
+            failed += 1;
+            if (!firstError) firstError = res;
+          }
         }
-      }
-      if (failed === 0) {
+      });
+      await Promise.all(workers);
+      if (failed === 0 && cancelled === 0) {
         this.deps.toast(`\u5DF2\u4E0A\u4F20 ${uploaded} \u4E2A\u6587\u4EF6`);
+        return;
+      }
+      if (failed === 0 && cancelled > 0) {
+        this.deps.toast(uploaded > 0 ? `\u5DF2\u4E0A\u4F20 ${uploaded} \u4E2A\uFF0C\u5DF2\u53D6\u6D88 ${cancelled} \u4E2A` : "\u4E0A\u4F20\u5DF2\u53D6\u6D88");
         return;
       }
       this.deps.toast(uploaded > 0 ? `${firstError}\uFF08${uploaded} \u4E2A\u5DF2\u4E0A\u4F20\uFF0C${failed} \u4E2A\u5931\u8D25\uFF09` : firstError, "error");
     }
-    renderTransfers() {
-      const list = Array.from(this.transfers.values()).slice(-4).reverse();
-      this.txSumEl.textContent = list.some((t) => t.status === "running") ? "\u6B63\u5728\u4F20\u8F93\u6587\u4EF6\u2026" : `\u6700\u8FD1\u4F20\u8F93 (${list.length})`;
-      this.txListEl.textContent = "";
-      for (const t of list) {
-        const pill = document.createElement("span");
-        pill.className = "tx-pill mono";
-        let statusText;
-        if (t.status === "done") {
-          statusText = "\u5B8C\u6210";
-        } else if (t.status === "cancelled") {
-          statusText = "\u5DF2\u53D6\u6D88";
-        } else if (t.status === "error") {
-          statusText = t.error ? `\u5931\u8D25: ${t.error.slice(0, 32)}` : "\u5931\u8D25";
-          if (t.error) pill.title = t.error;
-        } else if (t.total > 0) {
-          const pct = Math.min(100, Math.round(t.transferred / t.total * 100));
-          statusText = `${pct}%`;
-        } else {
-          statusText = formatBytes(t.transferred || 0);
+    async executeOneUpload(sid, remotePath, file, ensureParent, resumeId, batchGen) {
+      if (file.size >= PARALLEL_UPLOAD_THRESHOLD_BYTES) {
+        return this.uploadLargeChunked(sid, remotePath, file, ensureParent, resumeId, batchGen);
+      }
+      const localKey = `local-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      const controller = new AbortController();
+      this.activeUploads.set(localKey, { controller, sid, path: remotePath });
+      try {
+        await webApi.sftpUploadFile(sid, remotePath, file, { signal: controller.signal, ensureParent });
+        return "done";
+      } catch (err) {
+        if (controller.signal.aborted || this.batchCancelGen !== batchGen) {
+          return "cancelled";
         }
-        pill.textContent = `${t.direction === "upload" ? "\u2191" : "\u2193"} ${t.filename} \xB7 ${statusText}`;
+        const msg = err instanceof Error ? err.message : "\u4E0A\u4F20\u5931\u8D25";
+        this.rememberRetryable(sid, remotePath, file, ensureParent, void 0);
+        return msg;
+      } finally {
+        this.activeUploads.delete(localKey);
+      }
+    }
+    async uploadLargeChunked(sid, remotePath, file, ensureParent, resumeId, batchGen) {
+      const controller = new AbortController();
+      let uploadId = resumeId;
+      try {
+        const init = await webApi.sftpUploadInit(sid, {
+          path: remotePath,
+          total: file.size,
+          ensureParent,
+          resumeId
+        });
+        uploadId = init.uploadId;
+        this.activeUploads.set(uploadId, { controller, uploadId, sid, path: remotePath });
+        const plan = computeChunkPlan(file.size, init.chunkSize, init.completedOffsets);
+        let idx = 0;
+        let chunkErr = null;
+        const runWorker = async () => {
+          while (idx < plan.length && !chunkErr && !controller.signal.aborted && this.batchCancelGen === batchGen) {
+            const slice = plan[idx++];
+            const blob = file.slice(slice.offset, slice.offset + slice.size);
+            let lastErr = null;
+            for (let attempt = 0; attempt < 3; attempt++) {
+              if (controller.signal.aborted || this.batchCancelGen !== batchGen) return;
+              try {
+                await webApi.sftpUploadChunk(sid, uploadId, slice.offset, blob, controller.signal);
+                lastErr = null;
+                break;
+              } catch (err) {
+                lastErr = err instanceof Error ? err : new Error("\u5206\u7247\u4E0A\u4F20\u5931\u8D25");
+                if (controller.signal.aborted) return;
+                await new Promise((r) => setTimeout(r, 300 * (attempt + 1)));
+              }
+            }
+            if (lastErr) {
+              chunkErr = lastErr;
+              return;
+            }
+          }
+        };
+        const concurrency = Math.min(DEFAULT_PARALLEL_UPLOAD_CONCURRENCY, Math.max(1, plan.length));
+        await Promise.all(Array.from({ length: concurrency }, () => runWorker()));
+        if (controller.signal.aborted || this.batchCancelGen !== batchGen) {
+          if (uploadId) void webApi.sftpUploadAbort(sid, uploadId);
+          return "cancelled";
+        }
+        if (chunkErr) throw chunkErr;
+        await webApi.sftpUploadComplete(sid, uploadId);
+        this.retryableUploads.delete(uploadId);
+        return "done";
+      } catch (err) {
+        if (controller.signal.aborted || this.batchCancelGen !== batchGen) {
+          if (uploadId) void webApi.sftpUploadAbort(sid, uploadId);
+          return "cancelled";
+        }
+        const msg = err instanceof Error ? err.message : "\u5927\u6587\u4EF6\u4E0A\u4F20\u5931\u8D25";
+        this.rememberRetryable(sid, remotePath, file, ensureParent, uploadId);
+        if (uploadId) {
+          const existing = this.transfers.get(uploadId);
+          if (existing && existing.status === "running") {
+            this.transfers.set(uploadId, { ...existing, status: "error", error: msg });
+            this.renderTransfers();
+          }
+        }
+        return msg;
+      } finally {
+        if (uploadId) this.activeUploads.delete(uploadId);
+      }
+    }
+    rememberRetryable(sid, remotePath, file, ensureParent, resumeId) {
+      if (resumeId) {
+        this.retryableUploads.set(resumeId, { sid, path: remotePath, file, ensureParent, resumeId });
+        return;
+      }
+      for (const [id, task] of Array.from(this.transfers.entries()).reverse()) {
+        if (task.direction === "upload" && task.sessionId === sid && task.remotePath === remotePath) {
+          this.retryableUploads.set(id, { sid, path: remotePath, file, ensureParent });
+          return;
+        }
+      }
+    }
+    cancelOneTransfer(taskId) {
+      const task = this.transfers.get(taskId);
+      void webApi.cancelTransfer(taskId);
+      const activeById = this.activeUploads.get(taskId);
+      if (activeById) {
+        activeById.controller.abort();
+        if (activeById.uploadId) void webApi.sftpUploadAbort(activeById.sid, activeById.uploadId);
+        return;
+      }
+      if (task && task.direction === "upload") {
+        for (const entry of this.activeUploads.values()) {
+          if (entry.sid === task.sessionId && entry.path === task.remotePath) {
+            entry.controller.abort();
+          }
+        }
+      }
+    }
+    cancelAllTransfers() {
+      this.batchCancelGen += 1;
+      for (const entry of this.activeUploads.values()) {
+        entry.controller.abort();
+        if (entry.uploadId) void webApi.sftpUploadAbort(entry.sid, entry.uploadId);
+      }
+      for (const task of this.transfers.values()) {
+        if (task.status === "running") void webApi.cancelTransfer(task.id);
+      }
+    }
+    async retryUploadTask(taskId) {
+      const item = this.retryableUploads.get(taskId);
+      if (!item) return;
+      const res = await this.executeOneUpload(item.sid, item.path, item.file, item.ensureParent, item.resumeId, this.batchCancelGen);
+      if (res === "done") this.deps.toast(`\u91CD\u8BD5\u4E0A\u4F20\u6210\u529F: ${item.file.name}`);
+      else if (res !== "cancelled") this.deps.toast(res, "error");
+    }
+    formatTaskStatus(t) {
+      if (t.status === "done") return "\u5B8C\u6210";
+      if (t.status === "cancelled") return "\u5DF2\u53D6\u6D88";
+      if (t.status === "error") return t.error ? `\u5931\u8D25: ${t.error.slice(0, 28)}` : "\u5931\u8D25";
+      const parts = [];
+      if (t.total > 0) {
+        const pct = Math.min(100, Math.round(t.transferred / t.total * 100));
+        parts.push(`${pct}%`);
+      } else {
+        parts.push(formatBytes(t.transferred || 0));
+      }
+      if (t.speedBps && t.speedBps > 0) {
+        parts.push(formatSpeed(t.speedBps));
+        if (t.total > t.transferred) {
+          const eta = formatEta(t.total - t.transferred, t.speedBps);
+          if (eta) parts.push(eta);
+        }
+      }
+      return parts.join(" \xB7 ");
+    }
+    renderTransfers() {
+      const all = Array.from(this.transfers.values()).reverse();
+      const running = all.filter((t) => t.status === "running");
+      const totalBps = running.reduce((acc, t) => acc + (t.speedBps || 0), 0);
+      const chevron = this.drawerOpen ? "\u25BE" : "\u25B4";
+      if (running.length > 0) {
+        const spd = totalBps > 0 ? ` \xB7 ${formatSpeed(totalBps)}` : "";
+        this.txSumEl.textContent = `\u4F20\u8F93\u4E2D (${running.length})${spd} ${chevron}`;
+      } else if (all.length > 0) {
+        this.txSumEl.textContent = `\u6700\u8FD1\u4F20\u8F93 (${all.length}) ${chevron}`;
+      } else {
+        this.txSumEl.textContent = "\u6CA1\u6709\u6B63\u5728\u4F20\u8F93\u7684\u6587\u4EF6";
+      }
+      this.txListEl.textContent = "";
+      for (const t of all.slice(0, 4)) {
+        const pill = document.createElement("span");
+        pill.className = `tx-pill mono status-${t.status}`;
+        if (t.error) pill.title = t.error;
+        const text = document.createElement("span");
+        text.textContent = `${t.direction === "upload" ? "\u2191" : "\u2193"} ${t.filename} \xB7 ${this.formatTaskStatus(t)}`;
+        pill.appendChild(text);
+        if (t.parallel && t.parallel > 1 && t.status === "running") {
+          const badge = document.createElement("span");
+          badge.className = "tx-badge-parallel";
+          badge.textContent = `\xD7${t.parallel}`;
+          pill.appendChild(badge);
+        }
         if (t.status === "running") {
           const cancel = document.createElement("button");
           cancel.type = "button";
+          cancel.className = "tx-btn tx-btn-danger";
           cancel.textContent = "\xD7";
-          cancel.style.padding = "0 4px";
-          cancel.addEventListener("click", () => void webApi.cancelTransfer(t.id));
+          cancel.title = "\u53D6\u6D88\u4F20\u8F93";
+          cancel.addEventListener("click", () => this.cancelOneTransfer(t.id));
           pill.appendChild(cancel);
+        } else if ((t.status === "error" || t.status === "cancelled") && this.retryableUploads.has(t.id)) {
+          const retry = document.createElement("button");
+          retry.type = "button";
+          retry.className = "tx-btn";
+          retry.textContent = "\u91CD\u8BD5";
+          retry.addEventListener("click", () => void this.retryUploadTask(t.id));
+          pill.appendChild(retry);
         }
         this.txListEl.appendChild(pill);
       }
+      this.renderTransferDrawer(all);
+    }
+    renderTransferDrawer(all) {
+      if (!this.drawerEl || !this.drawerBodyEl) return;
+      this.drawerEl.classList.toggle("hidden", !this.drawerOpen);
+      if (this.drawerTitleEl) this.drawerTitleEl.textContent = `\u4F20\u8F93\u961F\u5217 (${all.length})`;
+      if (!this.drawerOpen) return;
+      this.drawerBodyEl.textContent = "";
+      if (!all.length) {
+        const empty = document.createElement("div");
+        empty.className = "empty-muted";
+        empty.textContent = "\u5F53\u524D\u6CA1\u6709\u4F20\u8F93\u8BB0\u5F55\u3002";
+        this.drawerBodyEl.appendChild(empty);
+        return;
+      }
+      for (const t of all) {
+        const row = document.createElement("div");
+        row.className = "tx-row mono";
+        const main = document.createElement("div");
+        main.className = "tx-row-main";
+        const nameRow = document.createElement("div");
+        nameRow.className = "tx-row-name";
+        nameRow.textContent = `${t.direction === "upload" ? "\u2191" : "\u2193"} ${t.filename}`;
+        if (t.parallel && t.parallel > 1) {
+          const badge = document.createElement("span");
+          badge.className = "tx-badge-parallel";
+          badge.textContent = `\xD7${t.parallel} \u8DEF`;
+          nameRow.appendChild(badge);
+        }
+        const sub = document.createElement("div");
+        sub.className = "tx-row-sub";
+        sub.textContent = t.error ? `${t.remotePath} \xB7 ${t.error}` : t.remotePath;
+        sub.title = sub.textContent;
+        main.append(nameRow, sub);
+        const prog = document.createElement("div");
+        prog.className = "tx-row-prog";
+        const track = document.createElement("div");
+        track.className = "tx-progress-track";
+        const fill = document.createElement("div");
+        const pct = t.status === "done" ? 100 : t.total > 0 ? Math.min(100, Math.round(t.transferred / t.total * 100)) : 0;
+        fill.className = `tx-progress-fill ${t.status}`;
+        fill.style.width = `${pct}%`;
+        track.appendChild(fill);
+        const meta = document.createElement("div");
+        meta.className = "tx-row-meta";
+        const bytesSpan = document.createElement("span");
+        bytesSpan.textContent = t.total > 0 ? `${formatBytes(t.transferred)} / ${formatBytes(t.total)}` : formatBytes(t.transferred || 0);
+        const stateSpan = document.createElement("span");
+        stateSpan.textContent = this.formatTaskStatus(t);
+        meta.append(bytesSpan, stateSpan);
+        prog.append(track, meta);
+        const ops = document.createElement("div");
+        ops.className = "tx-row-ops";
+        if (t.status === "running") {
+          const cancelBtn = document.createElement("button");
+          cancelBtn.type = "button";
+          cancelBtn.className = "tx-btn tx-btn-danger";
+          cancelBtn.textContent = "\u53D6\u6D88";
+          cancelBtn.addEventListener("click", () => this.cancelOneTransfer(t.id));
+          ops.appendChild(cancelBtn);
+        } else if ((t.status === "error" || t.status === "cancelled") && this.retryableUploads.has(t.id)) {
+          const retryBtn = document.createElement("button");
+          retryBtn.type = "button";
+          retryBtn.className = "tx-btn";
+          retryBtn.textContent = "\u91CD\u8BD5";
+          retryBtn.addEventListener("click", () => void this.retryUploadTask(t.id));
+          ops.appendChild(retryBtn);
+        }
+        row.append(main, prog, ops);
+        this.drawerBodyEl.appendChild(row);
+      }
+    }
+    async collectDroppedFiles(dt) {
+      if (!dt) return [];
+      const items = dt.items;
+      const withEntry = items && Array.from(items).filter((i) => typeof i.webkitGetAsEntry === "function");
+      if (!withEntry || !withEntry.length) {
+        return Array.from(dt.files ?? []).map((file) => ({ file }));
+      }
+      const out = [];
+      const walk = async (entry, prefix) => {
+        if (entry.isFile && entry.file) {
+          const file = await new Promise((resolve) => {
+            entry.file((f) => resolve(f), () => resolve(null));
+          });
+          if (file) out.push({ file, relativePath: prefix ? `${prefix}/${file.name}` : void 0 });
+        } else if (entry.isDirectory && entry.createReader) {
+          const reader = entry.createReader();
+          const nextPrefix = prefix ? `${prefix}/${entry.name}` : entry.name;
+          while (true) {
+            const batch = await new Promise((resolve) => {
+              reader.readEntries((list) => resolve(list), () => resolve([]));
+            });
+            if (!batch.length) break;
+            for (const child of batch) await walk(child, nextPrefix);
+          }
+        }
+      };
+      const roots = [];
+      for (const item of withEntry) {
+        const entry = item.webkitGetAsEntry?.();
+        if (entry) roots.push(entry);
+      }
+      for (const root of roots) await walk(root, "");
+      return out;
     }
     bindEvents() {
       document.getElementById("sftp-sync-term")?.addEventListener("click", () => {
@@ -7687,12 +8206,52 @@ WARNING: This link could potentially be dangerous`)) {
           this.deps.toast(err instanceof Error ? err.message : "\u65B0\u5EFA\u76EE\u5F55\u5931\u8D25", "error");
         }
       });
-      this.archiveCurrentBtn?.addEventListener("click", () => this.triggerArchiveDownload(this.currentDir));
+      this.archiveCurrentBtn?.addEventListener("click", () => void this.triggerArchiveDownload(this.currentDir, true));
+      this.archiveFastBtn?.addEventListener("click", () => void this.triggerArchiveDownload(this.currentDir, false));
+      this.selectAllEl?.addEventListener("change", () => {
+        if (this.selectAllEl?.checked) {
+          for (const e of this.visibleEntries()) this.selectedPaths.add(e.path);
+        } else {
+          this.selectedPaths.clear();
+        }
+        this.applyFilter();
+      });
+      document.getElementById("sftp-batch-targz")?.addEventListener("click", () => void this.downloadSelectedItems(true));
+      document.getElementById("sftp-batch-tar")?.addEventListener("click", () => void this.downloadSelectedItems(false));
+      document.getElementById("sftp-batch-delete")?.addEventListener("click", () => void this.deleteSelectedItems());
+      document.getElementById("sftp-batch-clear")?.addEventListener("click", () => {
+        this.selectedPaths.clear();
+        this.applyFilter();
+      });
+      this.txSumEl?.addEventListener("click", () => {
+        this.drawerOpen = !this.drawerOpen;
+        this.renderTransfers();
+      });
+      document.getElementById("transfer-drawer-close")?.addEventListener("click", () => {
+        this.drawerOpen = false;
+        this.renderTransfers();
+      });
+      document.getElementById("transfer-cancel-all")?.addEventListener("click", () => this.cancelAllTransfers());
+      document.getElementById("transfer-clear-done")?.addEventListener("click", () => {
+        for (const [id, task] of Array.from(this.transfers.entries())) {
+          if (task.status !== "running") {
+            this.transfers.delete(id);
+            this.retryableUploads.delete(id);
+          }
+        }
+        this.renderTransfers();
+      });
       const fileInput = document.getElementById("sftp-file-input");
+      const folderInput = document.getElementById("sftp-folder-input");
       document.getElementById("sftp-upload")?.addEventListener("click", () => fileInput.click());
+      document.getElementById("sftp-upload-folder")?.addEventListener("click", () => folderInput?.click());
       fileInput.addEventListener("change", () => {
         void this.uploadFiles(fileInput.files);
         fileInput.value = "";
+      });
+      folderInput?.addEventListener("change", () => {
+        void this.uploadFiles(folderInput.files);
+        folderInput.value = "";
       });
       let dragCounter = 0;
       this.wrapEl.addEventListener("dragenter", (e) => {
@@ -7723,7 +8282,10 @@ WARNING: This link could potentially be dangerous`)) {
         e.preventDefault();
         dragCounter = 0;
         this.dragOverlay?.classList.add("hidden");
-        void this.uploadFiles(e.dataTransfer?.files ?? null);
+        void (async () => {
+          const dropped = await this.collectDroppedFiles(e.dataTransfer);
+          if (dropped.length) await this.uploadPreparedFiles(dropped);
+        })();
       });
       this.editorContent.addEventListener("input", () => {
         this.updateEditorGutter();

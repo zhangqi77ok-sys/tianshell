@@ -1,7 +1,7 @@
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use axum::body::Body;
@@ -9,7 +9,7 @@ use axum::extract::{DefaultBodyLimit, FromRequestParts, Path as IdPath, Query, R
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post};
+use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use bytes::Bytes;
 use futures_util::StreamExt;
@@ -20,7 +20,10 @@ use tokio_stream::wrappers::ReceiverStream;
 use uuid::Uuid;
 use crate::auth::{authorize, host_is_local, origin_ok, token_matches};
 use crate::bindings::BindingStore;
-use crate::download_grant::{archive_failure, archive_request, DownloadGrants, DownloadKind};
+use crate::download_grant::{
+    archive_batch_request, archive_failure, archive_request_with_format, DownloadGrants,
+    DownloadKind,
+};
 use crate::mcp_config::{cursor_user_mcp_path, sync_detected_mcp_clients, write_cursor_mcp_file};
 use crate::history::CommandHistory;
 use crate::hub::SessionHub;
@@ -28,17 +31,28 @@ use crate::mcp::{tool_names, McpHandler, WorkbenchMcp};
 use crate::mcp_http::{self, TokenQuery};
 use crate::paths::resolve_data_dir;
 use crate::runtime::{self, remove_runtime, write_runtime};
-use crate::sftp::{self, chmod, list_dir, mkdir, read_text_limited, remove_path, rename, write_stream};
+use crate::sftp::{
+    self, abort_staged_upload, chmod, finalize_staged_upload, list_dir, mkdir, open_staged_upload,
+    read_text_limited, remove_path, rename, write_staged_chunk, write_stream_with_options,
+};
 use crate::ssh::resolve_targets;
 use crate::state::{lock, AppState, SseHub};
 use crate::store::{HostStore, SettingsStore, SnippetStore, TunnelStore};
+use crate::transfer::{
+    choose_worker_count, parse_http_range, stream_sftp_download_parallel,
+    stream_sftp_download_single, ChunkUploadRegistry, ChunkUploadSession, RangeParse, SpeedMeter,
+    StreamDownloadResult, TransferPool, DEFAULT_PARALLEL_WORKERS, PARALLEL_THRESHOLD_BYTES,
+    UPLOAD_CHUNK_BYTES,
+};
 use crate::tunnel::TunnelManager;
 use crate::util::{hex_encode, restrict_user_dir, restrict_user_file};
 use crate::vault::load_or_create_master_key;
 
 const JSON_API_BODY_LIMIT: usize = 16 * 1024 * 1024;
 const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(100);
-const UPLOAD_STREAM_BUFFER_CHUNKS: usize = 16;
+const UPLOAD_STREAM_BUFFER_CHUNKS: usize = 64;
+const DOWNLOAD_STREAM_BUFFER_CHUNKS: usize = 32;
+const ARCHIVE_READ_BUFFER_BYTES: usize = 256 * 1024;
 const UPLOAD_CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(200);
 
 pub struct ServerOptions {
@@ -122,6 +136,8 @@ pub fn start_workbench(options: ServerOptions) -> Result<RunningServer, String> 
             token: token.clone(),
         })),
         transfers: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+        transfer_pool: Arc::new(TransferPool::new()),
+        chunk_uploads: Arc::new(ChunkUploadRegistry::new()),
         download_grants: Arc::new(std::sync::Mutex::new(DownloadGrants::new())),
         sse: Arc::new(SseHub::default()),
         mcp_sessions: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
@@ -260,11 +276,18 @@ fn router(state: AppState) -> Router {
         .route("/api/downloads/:id", get(redeem_download))
         .route("/api/mcp/cursor", post(write_cursor_mcp))
         .route("/api/mcp/sync-all", post(sync_all_mcp))
-        // SFTP 上传走 O(1) 内存流式管道，单独禁用请求体体积上限，支持任意大小文件上传。
+        // SFTP 上传走独立连接池 + O(1) 滑动窗口流式管道，单独禁用请求体体积上限，支持任意大小与并行分片续传。
         .route(
             "/api/sessions/:id/sftp/upload",
             post(sftp_upload).layer(DefaultBodyLimit::disable()),
         )
+        .route("/api/sessions/:id/sftp/upload/init", post(sftp_upload_init))
+        .route(
+            "/api/sessions/:id/sftp/upload/:upload_id/chunk",
+            put(sftp_upload_chunk).layer(DefaultBodyLimit::disable()),
+        )
+        .route("/api/sessions/:id/sftp/upload/:upload_id/complete", post(sftp_upload_complete))
+        .route("/api/sessions/:id/sftp/upload/:upload_id", delete(sftp_upload_abort))
         .route("/api/transfers/:id/cancel", post(cancel_transfer))
         .route("/api/mcp", get(mcp_info))
         .fallback(fallback)
@@ -272,11 +295,13 @@ fn router(state: AppState) -> Router {
         .with_state(state)
 }
 
-/// 将异步 HTTP 数据流桥接为阻塞 `std::io::Read`，配合有界通道实现自动背压与恒定内存占用。
+/// 将异步 HTTP 数据流桥接为阻塞 `std::io::Read`：首块阻塞等待，随后非阻塞攒批聚合已到达分片，
+/// 高速网络下直接拼出 MB 级批次喂饱 libssh2 流水线，慢速网络下零额外等待。
 struct ChannelReader {
     rx: tokio::sync::mpsc::Receiver<Result<Bytes, std::io::Error>>,
     current: Bytes,
     pos: usize,
+    pending_err: Option<std::io::Error>,
 }
 
 impl ChannelReader {
@@ -285,12 +310,27 @@ impl ChannelReader {
             rx,
             current: Bytes::new(),
             pos: 0,
+            pending_err: None,
         }
+    }
+
+    fn copy_current_into(&mut self, dst: &mut [u8]) -> usize {
+        let avail = &self.current[self.pos..];
+        let n = avail.len().min(dst.len());
+        dst[..n].copy_from_slice(&avail[..n]);
+        self.pos += n;
+        n
     }
 }
 
 impl Read for ChannelReader {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if let Some(err) = self.pending_err.take() {
+            return Err(err);
+        }
+        if buf.is_empty() {
+            return Ok(0);
+        }
         while self.pos >= self.current.len() {
             match self.rx.blocking_recv() {
                 Some(Ok(chunk)) if chunk.is_empty() => continue,
@@ -302,11 +342,24 @@ impl Read for ChannelReader {
                 None => return Ok(0),
             }
         }
-        let avail = &self.current[self.pos..];
-        let n = avail.len().min(buf.len());
-        buf[..n].copy_from_slice(&avail[..n]);
-        self.pos += n;
-        Ok(n)
+        let mut written = self.copy_current_into(buf);
+        // 顺手非阻塞聚合通道里已就绪的后续分片，避免 hyper 16KB 小包把 SFTP 写入拆碎。
+        while written < buf.len() && self.pos >= self.current.len() {
+            match self.rx.try_recv() {
+                Ok(Ok(chunk)) if chunk.is_empty() => continue,
+                Ok(Ok(chunk)) => {
+                    self.current = chunk;
+                    self.pos = 0;
+                    written += self.copy_current_into(&mut buf[written..]);
+                }
+                Ok(Err(err)) => {
+                    self.pending_err = Some(err);
+                    break;
+                }
+                Err(_) => break,
+            }
+        }
+        Ok(written)
     }
 }
 
@@ -721,102 +774,253 @@ async fn simple_sftp(state: AppState, id: String, op: impl FnOnce(&ssh2::Session
     }
 }
 
-async fn sftp_download(_auth: Authed, State(state): State<AppState>, IdPath(id): IdPath<String>, Query(query): Query<PathQuery>) -> Response {
+async fn sftp_download(
+    _auth: Authed,
+    State(state): State<AppState>,
+    IdPath(id): IdPath<String>,
+    Query(query): Query<PathQuery>,
+    headers: HeaderMap,
+) -> Response {
     if let Some(response) = reject_download_token(&query) {
         return with_private_download(response);
     }
-    with_private_download(stream_file_download(state, id, query.path.unwrap_or_default()).await)
+    let range_hdr = headers
+        .get(axum::http::header::RANGE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    with_private_download(stream_file_download(state, id, query.path.unwrap_or_default(), range_hdr).await)
 }
 
-async fn stream_file_download(state: AppState, id: String, remote: String) -> Response {
+struct DownloadReady {
+    total_size: u64,
+    start: u64,
+    end: u64,
+    is_partial: bool,
+    etag: String,
+}
+
+enum DownloadInitErr {
+    BadRequest(String),
+    RangeNotSatisfiable(u64),
+}
+
+type DownloadReadySlot = Arc<std::sync::Mutex<Option<tokio::sync::oneshot::Sender<Result<DownloadReady, DownloadInitErr>>>>>;
+type ArchiveReadySlot = Arc<std::sync::Mutex<Option<tokio::sync::oneshot::Sender<Result<(), String>>>>>;
+
+fn resolve_ssh_host_id(state: &AppState, session_id: &str) -> Result<String, String> {
+    match state.hub.host_id(session_id) {
+        Ok(Some(host_id)) => Ok(host_id),
+        Ok(None) => Err("会话未连接到 SSH 主机".into()),
+        Err(err) => Err(err),
+    }
+}
+
+/// 从独立 `TransferPool` 获取一条健康 SSH 连接；若复用的连接在探活时已失效，自动重拨一次新连接。
+fn acquire_healthy_transfer_conn(
+    state: &AppState,
+    host_id: &str,
+) -> Result<(ssh2::Session, String, Vec<crate::ssh::SshTarget>), String> {
+    let (sess, key, chain, reused) = state.transfer_pool.acquire(&state.hosts, host_id)?;
+    if reused && sess.sftp().is_err() {
+        let (fresh, _) = state.transfer_pool.acquire_from_chain(&state.hosts, &chain, "")?;
+        return Ok((fresh, key, chain));
+    }
+    Ok((sess, key, chain))
+}
+
+async fn stream_file_download(
+    state: AppState,
+    id: String,
+    remote: String,
+    range_header: Option<String>,
+) -> Response {
     if remote.is_empty() {
         return json_err(StatusCode::BAD_REQUEST, "缺少 path 参数");
     }
+    let host_id = match resolve_ssh_host_id(&state, &id) {
+        Ok(hid) => hid,
+        Err(err) => return json_err(StatusCode::BAD_REQUEST, err),
+    };
     let filename = base_name(&remote);
     let tid = Uuid::new_v4().to_string();
     let cancel = Arc::new(AtomicBool::new(false));
     lock(&state.transfers).insert(tid.clone(), cancel.clone());
-    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<Result<Option<u64>, String>>();
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<Result<DownloadReady, DownloadInitErr>>();
     let ready_slot = Arc::new(std::sync::Mutex::new(Some(ready_tx)));
-    let (chunk_tx, chunk_rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(8);
-    let hub = state.hub.clone();
+    let (chunk_tx, chunk_rx) =
+        tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(DOWNLOAD_STREAM_BUFFER_CHUNKS);
+    let state_task = state.clone();
     let session_id = id.clone();
     let remote_path = remote.clone();
     let fname = filename.clone();
-    let tid_progress = tid.clone();
+    let tid_task = tid.clone();
     let slot = ready_slot.clone();
-    let state_for_task = state.clone();
+
     tokio::task::spawn_blocking(move || {
-        let hub_job = hub.clone();
-        let slot_job = slot.clone();
-        let session_job = session_id.clone();
-        let remote_job = remote_path.clone();
-        let fname_job = fname.clone();
-        let tid_job = tid_progress.clone();
-        let chunk_tx_err = chunk_tx.clone();
-        let outcome = with_ssh_unbounded(&state_for_task, &session_id, move |session| {
-            let sftp = session.sftp().map_err(|err| err.to_string())?;
-            let stat = sftp.stat(Path::new(&remote_job)).map_err(|err| err.to_string())?;
-            if let Some(message) = crate::download_grant::file_download_rejected(DownloadKind::File, crate::sftp::read_node(stat.perm)) {
-                return Err(message.to_string());
-            }
-            let total_size = stat.size.unwrap_or(0);
-            let mut file = sftp.open(Path::new(&remote_job)).map_err(|err| err.to_string())?;
-            if let Some(sender) = lock(&slot_job).take() {
-                let _ = sender.send(Ok(stat.size));
-            }
-            let mut buf = [0u8; 32_768];
-            let mut sent = 0u64;
-            let mut last_emit = Instant::now() - PROGRESS_EMIT_INTERVAL;
-            loop {
-                if cancel.load(Ordering::Relaxed) {
-                    abort_download_stream(&chunk_tx, "用户已取消下载");
-                    hub_job.broadcast(json!({"type": "transfer:progress", "task": transfer_task(&tid_job, &session_job, "download", &fname_job, &remote_job, sent, total_size.max(sent), "cancelled", None)}));
-                    return Ok(());
-                }
-                let n = file.read(&mut buf).map_err(|err| err.to_string())?;
-                if n == 0 {
-                    break;
-                }
-                sent += n as u64;
-                if chunk_tx.blocking_send(Ok(Bytes::copy_from_slice(&buf[..n]))).is_err() {
-                    return Ok(());
-                }
-                if last_emit.elapsed() >= PROGRESS_EMIT_INTERVAL {
-                    hub_job.broadcast(json!({"type": "transfer:progress", "task": transfer_task(&tid_job, &session_job, "download", &fname_job, &remote_job, sent, total_size, "running", None)}));
-                    last_emit = Instant::now();
-                }
-            }
-            hub_job.broadcast(json!({"type": "transfer:progress", "task": transfer_task(&tid_job, &session_job, "download", &fname_job, &remote_job, sent, total_size.max(sent).max(1), "done", None)}));
-            Ok(())
-        });
-        if let Err(err) = outcome {
-            if let Some(sender) = lock(&slot).take() {
-                let _ = sender.send(Err(err.clone()));
-            } else {
-                // HTTP 200 流已开始，注入流错误防止浏览器把截断文件当已完成落盘
-                abort_download_stream(&chunk_tx_err, &err);
-            }
-            hub.broadcast(json!({"type": "transfer:progress", "task": transfer_task(&tid_progress, &session_id, "download", &fname, &remote_path, 0, 0, "error", Some(err))}));
-        }
-        lock(&state_for_task.transfers).remove(&tid_progress);
+        run_file_download_task(
+            &state_task,
+            &host_id,
+            &session_id,
+            &remote_path,
+            &fname,
+            &tid_task,
+            range_header.as_deref(),
+            &cancel,
+            &slot,
+            &chunk_tx,
+        );
+        lock(&state_task.transfers).remove(&tid_task);
     });
+
     match ready_rx.await {
-        Ok(Ok(size)) => {
-            let body = Body::from_stream(ReceiverStream::new(chunk_rx));
-            let mut builder = Response::builder()
-                .status(StatusCode::OK)
-                .header("content-type", "application/octet-stream")
-                .header("content-disposition", format!("attachment; filename*=UTF-8''{}", encode_filename(&filename)));
-            if let Some(len) = size {
-                builder = builder.header("content-length", len.to_string());
-            }
-            builder
-                .body(body)
-                .unwrap_or_else(|_| json_err(StatusCode::INTERNAL_SERVER_ERROR, "无法开始下载"))
-        }
-        Ok(Err(err)) => json_err(StatusCode::BAD_REQUEST, err),
+        Ok(Ok(meta)) => build_download_response(meta, &filename, chunk_rx),
+        Ok(Err(DownloadInitErr::RangeNotSatisfiable(total))) => Response::builder()
+            .status(StatusCode::RANGE_NOT_SATISFIABLE)
+            .header("content-range", format!("bytes */{total}"))
+            .body(Body::empty())
+            .unwrap_or_else(|_| json_err(StatusCode::RANGE_NOT_SATISFIABLE, "请求范围越界")),
+        Ok(Err(DownloadInitErr::BadRequest(err))) => json_err(StatusCode::BAD_REQUEST, err),
         Err(_) => json_err(StatusCode::BAD_REQUEST, "下载没有开始"),
+    }
+}
+
+fn build_download_response(
+    meta: DownloadReady,
+    filename: &str,
+    chunk_rx: tokio::sync::mpsc::Receiver<Result<Bytes, std::io::Error>>,
+) -> Response {
+    let body = Body::from_stream(ReceiverStream::new(chunk_rx));
+    let content_len = if meta.total_size == 0 {
+        0
+    } else {
+        meta.end.saturating_sub(meta.start).saturating_add(1)
+    };
+    let status = if meta.is_partial { StatusCode::PARTIAL_CONTENT } else { StatusCode::OK };
+    let mut builder = Response::builder()
+        .status(status)
+        .header("content-type", "application/octet-stream")
+        .header("accept-ranges", "bytes")
+        .header("etag", &meta.etag)
+        .header("content-length", content_len.to_string())
+        .header(
+            "content-disposition",
+            format!("attachment; filename*=UTF-8''{}", encode_filename(filename)),
+        );
+    if meta.is_partial {
+        builder = builder.header(
+            "content-range",
+            format!("bytes {}-{}/{}", meta.start, meta.end, meta.total_size),
+        );
+    }
+    builder
+        .body(body)
+        .unwrap_or_else(|_| json_err(StatusCode::INTERNAL_SERVER_ERROR, "无法开始下载"))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_file_download_task(
+    state: &AppState,
+    host_id: &str,
+    session_id: &str,
+    remote_path: &str,
+    filename: &str,
+    tid: &str,
+    range_header: Option<&str>,
+    cancel: &AtomicBool,
+    slot: &DownloadReadySlot,
+    chunk_tx: &tokio::sync::mpsc::Sender<Result<Bytes, std::io::Error>>,
+) {
+    let (primary, pool_key, chain) = match acquire_healthy_transfer_conn(state, host_id) {
+        Ok(tuple) => tuple,
+        Err(err) => {
+            send_download_init_err(slot, DownloadInitErr::BadRequest(err.clone()));
+            emit_transfer_event(&state.hub, TransferEvent::error(tid, session_id, "download", filename, remote_path, 0, 0, err));
+            return;
+        }
+    };
+    let stat = match primary.sftp().and_then(|s| s.stat(Path::new(remote_path))) {
+        Ok(st) => st,
+        Err(err) => {
+            let msg = err.to_string();
+            send_download_init_err(slot, DownloadInitErr::BadRequest(msg.clone()));
+            emit_transfer_event(&state.hub, TransferEvent::error(tid, session_id, "download", filename, remote_path, 0, 0, msg));
+            return;
+        }
+    };
+    if let Some(msg) = crate::download_grant::file_download_rejected(DownloadKind::File, crate::sftp::read_node(stat.perm)) {
+        state.transfer_pool.checkin(pool_key, primary);
+        send_download_init_err(slot, DownloadInitErr::BadRequest(msg.to_string()));
+        return;
+    }
+    let total_size = stat.size.unwrap_or(0);
+    let etag = format!("\"ts-{}-{}\"", total_size, stat.mtime.unwrap_or(0));
+    let (start, end, is_partial) = match range_header.map(|h| parse_http_range(h, total_size)) {
+        Some(RangeParse::Unsatisfiable) => {
+            state.transfer_pool.checkin(pool_key, primary);
+            send_download_init_err(slot, DownloadInitErr::RangeNotSatisfiable(total_size));
+            return;
+        }
+        Some(RangeParse::Single(r)) => (r.start, r.end, true),
+        None | Some(RangeParse::Ignored) => (0, total_size.saturating_sub(1), false),
+    };
+    let read_len = if total_size == 0 { 0 } else { end.saturating_sub(start).saturating_add(1) };
+    if let Some(sender) = lock(slot).take() {
+        let _ = sender.send(Ok(DownloadReady { total_size, start, end, is_partial, etag }));
+    }
+
+    let mut sessions = vec![primary];
+    let target_workers = choose_worker_count(read_len, DEFAULT_PARALLEL_WORKERS);
+    if read_len >= PARALLEL_THRESHOLD_BYTES && target_workers > 1 {
+        for _ in 1..target_workers {
+            if let Ok((extra, _)) = state.transfer_pool.acquire_from_chain(&state.hosts, &chain, &pool_key) {
+                sessions.push(extra);
+            } else {
+                break;
+            }
+        }
+    }
+    let parallel = sessions.len();
+    let mut speed = SpeedMeter::new(Instant::now());
+    let mut last_emit = Instant::now() - PROGRESS_EMIT_INTERVAL;
+    let outcome = if parallel > 1 {
+        stream_sftp_download_parallel(&sessions, remote_path, start, read_len, cancel, chunk_tx, |sent| {
+            if last_emit.elapsed() >= PROGRESS_EMIT_INTERVAL {
+                let bps = speed.sample(sent, Instant::now());
+                emit_transfer_event(&state.hub, TransferEvent::running(tid, session_id, "download", filename, remote_path, sent, read_len, bps, parallel));
+                last_emit = Instant::now();
+            }
+        })
+    } else {
+        stream_sftp_download_single(&sessions[0], remote_path, start, read_len, cancel, chunk_tx, |sent| {
+            if last_emit.elapsed() >= PROGRESS_EMIT_INTERVAL {
+                let bps = speed.sample(sent, Instant::now());
+                emit_transfer_event(&state.hub, TransferEvent::running(tid, session_id, "download", filename, remote_path, sent, read_len, bps, 1));
+                last_emit = Instant::now();
+            }
+        })
+    };
+
+    match outcome {
+        StreamDownloadResult::Completed(sent) => {
+            for sess in sessions {
+                state.transfer_pool.checkin(pool_key.clone(), sess);
+            }
+            emit_transfer_event(&state.hub, TransferEvent::done(tid, session_id, "download", filename, remote_path, sent, read_len.max(sent), parallel));
+        }
+        StreamDownloadResult::Cancelled(sent) => {
+            abort_download_stream(chunk_tx, "用户已取消下载");
+            emit_transfer_event(&state.hub, TransferEvent::cancelled(tid, session_id, "download", filename, remote_path, sent, read_len.max(sent)));
+        }
+        StreamDownloadResult::Failed(sent, err) => {
+            abort_download_stream(chunk_tx, &err);
+            emit_transfer_event(&state.hub, TransferEvent::error(tid, session_id, "download", filename, remote_path, sent, read_len.max(sent), err));
+        }
+    }
+}
+
+fn send_download_init_err(slot: &DownloadReadySlot, err: DownloadInitErr) {
+    if let Some(sender) = lock(slot).take() {
+        let _ = sender.send(Err(err));
     }
 }
 
@@ -829,164 +1033,68 @@ async fn sftp_archive_download(
     if let Some(response) = reject_download_token(&query) {
         return with_private_download(response);
     }
-    with_private_download(stream_archive_download(state, id, query.path.unwrap_or_default()).await)
+    let compress = query.compress.unwrap_or(true);
+    with_private_download(stream_archive_download(state, id, query.path.unwrap_or_default(), compress, None).await)
 }
 
-async fn stream_archive_download(state: AppState, id: String, remote: String) -> Response {
-    let packed = match archive_request(&remote) {
+async fn stream_archive_download(
+    state: AppState,
+    id: String,
+    remote: String,
+    compress: bool,
+    items: Option<Vec<String>>,
+) -> Response {
+    let packed = match &items {
+        Some(list) => archive_batch_request(&remote, list, compress),
+        None => archive_request_with_format(&remote, compress),
+    };
+    let packed = match packed {
         Ok(packed) => packed,
         Err(message) => return json_err(StatusCode::BAD_REQUEST, message),
     };
+    let host_id = match resolve_ssh_host_id(&state, &id) {
+        Ok(hid) => hid,
+        Err(err) => return json_err(StatusCode::BAD_REQUEST, err),
+    };
     let filename = packed.filename.clone();
-
     let tid = Uuid::new_v4().to_string();
     let cancel = Arc::new(AtomicBool::new(false));
     lock(&state.transfers).insert(tid.clone(), cancel.clone());
     let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
     let ready_slot = Arc::new(std::sync::Mutex::new(Some(ready_tx)));
-    let (chunk_tx, chunk_rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(8);
-    let hub = state.hub.clone();
+    let (chunk_tx, chunk_rx) =
+        tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(DOWNLOAD_STREAM_BUFFER_CHUNKS);
+    let state_task = state.clone();
     let session_id = id.clone();
-    let remote_path = remote.to_string();
+    let remote_path = remote.clone();
     let fname = filename.clone();
-    let tid_progress = tid.clone();
+    let tid_task = tid.clone();
     let slot = ready_slot.clone();
-    let state_for_task = state.clone();
 
     tokio::task::spawn_blocking(move || {
-        let hub_job = hub.clone();
-        let slot_job = slot.clone();
-        let session_job = session_id.clone();
-        let remote_job = remote_path.clone();
-        let fname_job = fname.clone();
-        let tid_job = tid_progress.clone();
-        let chunk_tx_err = chunk_tx.clone();
-        let outcome = with_ssh_unbounded(&state_for_task, &session_id, move |session| {
-            // 用户看到的路径可能是指向目录的符号链接。按原路径打包只会收进链接本身。
-            let source = crate::sftp::archive_tree(session, &remote_job).map_err(|err| err.to_string())?;
-            let command = archive_request(&source).map_err(|message| message.to_string())?.command;
-            session.set_blocking(true);
-            let mut channel = session.channel_session().map_err(|err| err.to_string())?;
-            channel.exec(&command).map_err(|err| format!("执行远端打包失败: {err}"))?;
-            session.set_blocking(false);
-            let mut buf = [0u8; 32_768];
-            let mut err_buf = [0u8; 1024];
-            let mut stderr = String::new();
-            let mut sent = 0u64;
-            let mut started = false;
-            let mut last_emit = Instant::now() - PROGRESS_EMIT_INTERVAL;
-            loop {
-                if cancel.load(Ordering::Relaxed) {
-                    session.set_blocking(true);
-                    if started {
-                        abort_download_stream(&chunk_tx, "用户已取消打包下载");
-                    }
-                    hub_job.broadcast(json!({
-                        "type": "transfer:progress",
-                        "task": transfer_task(&tid_job, &session_job, "download", &fname_job, &remote_job, sent, sent, "cancelled", None)
-                    }));
-                    return Ok(());
-                }
-                let mut idle = true;
-                match channel.read(&mut buf) {
-                    Ok(0) => {}
-                    Ok(n) => {
-                        idle = false;
-                        if !started {
-                            started = true;
-                            if let Some(sender) = lock(&slot_job).take() {
-                                let _ = sender.send(Ok(()));
-                            }
-                        }
-                        sent += n as u64;
-                        if chunk_tx.blocking_send(Ok(Bytes::copy_from_slice(&buf[..n]))).is_err() {
-                            session.set_blocking(true);
-                            return Ok(());
-                        }
-                        if last_emit.elapsed() >= PROGRESS_EMIT_INTERVAL {
-                            hub_job.broadcast(json!({
-                                "type": "transfer:progress",
-                                "task": transfer_task(&tid_job, &session_job, "download", &fname_job, &remote_job, sent, 0, "running", None)
-                            }));
-                            last_emit = Instant::now();
-                        }
-                    }
-                    Err(err) if err.kind() == ErrorKind::WouldBlock => {}
-                    Err(err) => {
-                        session.set_blocking(true);
-                        return Err(err.to_string());
-                    }
-                }
-                {
-                    let mut stderr_stream = channel.stderr();
-                    match stderr_stream.read(&mut err_buf) {
-                        Ok(0) => {}
-                        Ok(n) => {
-                            idle = false;
-                            if stderr.len() < 1024 {
-                                let take = n.min(1024 - stderr.len());
-                                stderr.push_str(&String::from_utf8_lossy(&err_buf[..take]));
-                            }
-                        }
-                        Err(err) if err.kind() == ErrorKind::WouldBlock => {}
-                        Err(err) => {
-                            session.set_blocking(true);
-                            return Err(err.to_string());
-                        }
-                    }
-                }
-                if channel.eof() && idle {
-                    break;
-                }
-                if idle {
-                    std::thread::sleep(Duration::from_millis(20));
-                }
-            }
-            session.set_blocking(true);
-            channel.wait_close().ok();
-            let exit_code = channel.exit_status().unwrap_or(-1);
-            if let Some(message) = archive_failure(exit_code, &stderr) {
-                if !started {
-                    return Err(message);
-                }
-                abort_download_stream(&chunk_tx, &message);
-                hub_job.broadcast(json!({
-                    "type": "transfer:progress",
-                    "task": transfer_task(&tid_job, &session_job, "download", &fname_job, &remote_job, sent, sent, "error", Some(message))
-                }));
-                return Ok(());
-            }
-            if !started {
-                if let Some(sender) = lock(&slot_job).take() {
-                    let _ = sender.send(Ok(()));
-                }
-            }
-            hub_job.broadcast(json!({
-                "type": "transfer:progress",
-                "task": transfer_task(&tid_job, &session_job, "download", &fname_job, &remote_job, sent, sent.max(1), "done", None)
-            }));
-            Ok(())
-        });
-        if let Err(err) = outcome {
-            if let Some(sender) = lock(&slot).take() {
-                let _ = sender.send(Err(err.clone()));
-            } else {
-                abort_download_stream(&chunk_tx_err, &err);
-            }
-            hub.broadcast(json!({
-                "type": "transfer:progress",
-                "task": transfer_task(&tid_progress, &session_id, "download", &fname, &remote_path, 0, 0, "error", Some(err))
-            }));
-        }
-        lock(&state_for_task.transfers).remove(&tid_progress);
+        run_archive_download_task(
+            &state_task,
+            &host_id,
+            &session_id,
+            &remote_path,
+            &fname,
+            &tid_task,
+            compress,
+            items.as_deref(),
+            &cancel,
+            &slot,
+            &chunk_tx,
+        );
+        lock(&state_task.transfers).remove(&tid_task);
     });
 
     match ready_rx.await {
         Ok(Ok(())) => {
             let body = Body::from_stream(ReceiverStream::new(chunk_rx));
+            let content_type = if compress { "application/gzip" } else { "application/x-tar" };
             Response::builder()
                 .status(StatusCode::OK)
-                .header("content-type", "application/gzip")
+                .header("content-type", content_type)
                 .header(
                     "content-disposition",
                     format!("attachment; filename*=UTF-8''{}", encode_filename(&filename)),
@@ -996,6 +1104,146 @@ async fn stream_archive_download(state: AppState, id: String, remote: String) ->
         }
         Ok(Err(err)) => json_err(StatusCode::BAD_REQUEST, err),
         Err(_) => json_err(StatusCode::BAD_REQUEST, "归档下载没有开始"),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_archive_download_task(
+    state: &AppState,
+    host_id: &str,
+    session_id: &str,
+    remote_path: &str,
+    filename: &str,
+    tid: &str,
+    compress: bool,
+    items: Option<&[String]>,
+    cancel: &AtomicBool,
+    slot: &ArchiveReadySlot,
+    chunk_tx: &tokio::sync::mpsc::Sender<Result<Bytes, std::io::Error>>,
+) {
+    let (session, pool_key, _) = match acquire_healthy_transfer_conn(state, host_id) {
+        Ok(tuple) => tuple,
+        Err(err) => {
+            if let Some(sender) = lock(slot).take() {
+                let _ = sender.send(Err(err.clone()));
+            }
+            emit_transfer_event(&state.hub, TransferEvent::error(tid, session_id, "download", filename, remote_path, 0, 0, err));
+            return;
+        }
+    };
+    let mut sent = 0u64;
+    let mut started = false;
+    let outcome: Result<bool, String> = (|| {
+        let command = match items {
+            Some(list) => archive_batch_request(remote_path, list, compress)
+                .map_err(|m| m.to_string())?
+                .command,
+            None => {
+                let source = crate::sftp::archive_tree(&session, remote_path).map_err(|err| err.to_string())?;
+                archive_request_with_format(&source, compress)
+                    .map_err(|m| m.to_string())?
+                    .command
+            }
+        };
+        session.set_blocking(true);
+        let mut channel = session.channel_session().map_err(|err| err.to_string())?;
+        channel.exec(&command).map_err(|err| format!("执行远端打包失败: {err}"))?;
+        session.set_blocking(false);
+        let mut buf = vec![0u8; ARCHIVE_READ_BUFFER_BYTES];
+        let mut err_buf = [0u8; 1024];
+        let mut stderr = String::new();
+        let mut speed = SpeedMeter::new(Instant::now());
+        let mut last_emit = Instant::now() - PROGRESS_EMIT_INTERVAL;
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                session.set_blocking(true);
+                if started {
+                    abort_download_stream(chunk_tx, "用户已取消打包下载");
+                }
+                emit_transfer_event(&state.hub, TransferEvent::cancelled(tid, session_id, "download", filename, remote_path, sent, sent));
+                return Ok(false);
+            }
+            let mut idle = true;
+            match channel.read(&mut buf) {
+                Ok(0) => {}
+                Ok(n) => {
+                    idle = false;
+                    if !started {
+                        started = true;
+                        if let Some(sender) = lock(slot).take() {
+                            let _ = sender.send(Ok(()));
+                        }
+                    }
+                    sent = sent.saturating_add(n as u64);
+                    if chunk_tx.blocking_send(Ok(Bytes::copy_from_slice(&buf[..n]))).is_err() {
+                        session.set_blocking(true);
+                        cancel.store(true, Ordering::Relaxed);
+                        emit_transfer_event(&state.hub, TransferEvent::cancelled(tid, session_id, "download", filename, remote_path, sent, sent));
+                        return Ok(false);
+                    }
+                    if last_emit.elapsed() >= PROGRESS_EMIT_INTERVAL {
+                        let bps = speed.sample(sent, Instant::now());
+                        emit_transfer_event(&state.hub, TransferEvent::running(tid, session_id, "download", filename, remote_path, sent, 0, bps, 1));
+                        last_emit = Instant::now();
+                    }
+                }
+                Err(err) if err.kind() == ErrorKind::WouldBlock => {}
+                Err(err) => {
+                    session.set_blocking(true);
+                    return Err(err.to_string());
+                }
+            }
+            {
+                let mut stderr_stream = channel.stderr();
+                match stderr_stream.read(&mut err_buf) {
+                    Ok(0) => {}
+                    Ok(n) => {
+                        idle = false;
+                        if stderr.len() < 1024 {
+                            let take = n.min(1024 - stderr.len());
+                            stderr.push_str(&String::from_utf8_lossy(&err_buf[..take]));
+                        }
+                    }
+                    Err(err) if err.kind() == ErrorKind::WouldBlock => {}
+                    Err(err) => {
+                        session.set_blocking(true);
+                        return Err(err.to_string());
+                    }
+                }
+            }
+            if channel.eof() && idle {
+                break;
+            }
+            if idle {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        session.set_blocking(true);
+        channel.wait_close().ok();
+        let exit_code = channel.exit_status().unwrap_or(-1);
+        if let Some(message) = archive_failure(exit_code, &stderr) {
+            return Err(message);
+        }
+        if !started {
+            if let Some(sender) = lock(slot).take() {
+                let _ = sender.send(Ok(()));
+            }
+        }
+        emit_transfer_event(&state.hub, TransferEvent::done(tid, session_id, "download", filename, remote_path, sent, sent.max(1), 1));
+        Ok(true)
+    })();
+
+    match outcome {
+        Ok(true) => state.transfer_pool.checkin(pool_key, session),
+        Ok(false) => {}
+        Err(err) => {
+            if let Some(sender) = lock(slot).take() {
+                let _ = sender.send(Err(err.clone()));
+            } else {
+                abort_download_stream(chunk_tx, &err);
+            }
+            emit_transfer_event(&state.hub, TransferEvent::error(tid, session_id, "download", filename, remote_path, sent, sent, err));
+        }
     }
 }
 
@@ -1028,10 +1276,12 @@ fn spawn_upload_feeder(body: Body, cancel: Arc<AtomicBool>) -> (tokio::task::Joi
 
 struct UploadTaskMeta {
     session_id: String,
+    host_id: String,
     remote_path: String,
     filename: String,
     tid: String,
     total_hint: u64,
+    ensure_parent: bool,
 }
 
 fn execute_sftp_upload(
@@ -1041,47 +1291,46 @@ fn execute_sftp_upload(
     cancel: Arc<AtomicBool>,
 ) -> Result<(String, u64), String> {
     let hub = state.hub.clone();
-    hub.broadcast(json!({
-        "type": "transfer:progress",
-        "task": transfer_task(&meta.tid, &meta.session_id, "upload", &meta.filename, &meta.remote_path, 0, meta.total_hint, "running", None)
-    }));
-    let hub_job = hub.clone();
-    let session_job = meta.session_id.clone();
-    let remote_job = meta.remote_path.clone();
-    let fname_job = meta.filename.clone();
-    let tid_job = meta.tid.clone();
-    let total_hint = meta.total_hint;
-    let outcome = with_ssh_unbounded(&state, &meta.session_id, move |session| {
+    emit_transfer_event(&hub, TransferEvent::running(&meta.tid, &meta.session_id, "upload", &meta.filename, &meta.remote_path, 0, meta.total_hint, 0, 1));
+    let mut last_sent = 0u64;
+    let outcome: Result<u64, String> = (|| {
+        let (session, pool_key, _) = acquire_healthy_transfer_conn(&state, &meta.host_id)?;
+        let mut speed = SpeedMeter::new(Instant::now());
         let mut last_emit = Instant::now() - PROGRESS_EMIT_INTERVAL;
-        write_stream(session, &remote_job, &mut reader, total_hint, |sent, total| {
-            if cancel.load(Ordering::Relaxed) {
-                return false;
-            }
-            if last_emit.elapsed() >= PROGRESS_EMIT_INTERVAL {
-                hub_job.broadcast(json!({
-                    "type": "transfer:progress",
-                    "task": transfer_task(&tid_job, &session_job, "upload", &fname_job, &remote_job, sent, total, "running", None)
-                }));
-                last_emit = Instant::now();
-            }
-            true
-        })
-        .map_err(|err| err.to_string())
-    });
+        let written = write_stream_with_options(
+            &session,
+            &meta.remote_path,
+            &mut reader,
+            meta.total_hint,
+            meta.ensure_parent,
+            |sent, total| {
+                last_sent = sent;
+                if cancel.load(Ordering::Relaxed) {
+                    return false;
+                }
+                if last_emit.elapsed() >= PROGRESS_EMIT_INTERVAL {
+                    let bps = speed.sample(sent, Instant::now());
+                    emit_transfer_event(&hub, TransferEvent::running(&meta.tid, &meta.session_id, "upload", &meta.filename, &meta.remote_path, sent, total, bps, 1));
+                    last_emit = Instant::now();
+                }
+                true
+            },
+        )
+        .map_err(|err| err.to_string())?;
+        state.transfer_pool.checkin(pool_key, session);
+        Ok(written)
+    })();
     match &outcome {
         Ok(written) => {
             let done_total = meta.total_hint.max(*written);
-            hub.broadcast(json!({
-                "type": "transfer:progress",
-                "task": transfer_task(&meta.tid, &meta.session_id, "upload", &meta.filename, &meta.remote_path, *written, done_total, "done", None)
-            }));
+            emit_transfer_event(&hub, TransferEvent::done(&meta.tid, &meta.session_id, "upload", &meta.filename, &meta.remote_path, *written, done_total, 1));
         }
         Err(err) => {
-            let status = if err.contains("取消") { "cancelled" } else { "error" };
-            hub.broadcast(json!({
-                "type": "transfer:progress",
-                "task": transfer_task(&meta.tid, &meta.session_id, "upload", &meta.filename, &meta.remote_path, 0, meta.total_hint, status, Some(err.clone()))
-            }));
+            if err.contains("取消") {
+                emit_transfer_event(&hub, TransferEvent::cancelled(&meta.tid, &meta.session_id, "upload", &meta.filename, &meta.remote_path, last_sent, meta.total_hint));
+            } else {
+                emit_transfer_event(&hub, TransferEvent::error(&meta.tid, &meta.session_id, "upload", &meta.filename, &meta.remote_path, last_sent, meta.total_hint, err.clone()));
+            }
         }
     }
     lock(&state.transfers).remove(&meta.tid);
@@ -1100,12 +1349,10 @@ async fn sftp_upload(
     if remote.is_empty() {
         return json_err(StatusCode::BAD_REQUEST, "缺少 path 参数");
     }
-    // 启动流式转发前先确认会话有效且为 SSH，避免白白读取整段上传流。
-    match state.hub.host_id(&id) {
-        Ok(Some(_)) => {}
-        Ok(None) => return json_err(StatusCode::BAD_REQUEST, "会话未连接到 SSH 主机"),
+    let host_id = match resolve_ssh_host_id(&state, &id) {
+        Ok(hid) => hid,
         Err(err) => return json_err(StatusCode::BAD_REQUEST, err),
-    }
+    };
     let total_hint = headers
         .get(axum::http::header::CONTENT_LENGTH)
         .and_then(|v| v.to_str().ok())
@@ -1118,10 +1365,12 @@ async fn sftp_upload(
     let (feeder, reader) = spawn_upload_feeder(body, cancel.clone());
     let meta = UploadTaskMeta {
         session_id: id,
+        host_id,
         filename: base_name(&remote),
         remote_path: remote,
         tid,
         total_hint,
+        ensure_parent: query.ensure_parent.unwrap_or(false),
     };
     let cancel_worker = cancel.clone();
     let result = block(move || execute_sftp_upload(state, meta, reader, cancel_worker)).await;
@@ -1131,6 +1380,255 @@ async fn sftp_upload(
         Ok((tid, written)) => json_ok(json!({"tid": tid, "bytes": written})),
         Err(err) => json_err(StatusCode::BAD_REQUEST, err),
     }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ChunkUploadInitBody {
+    path: Option<String>,
+    total: Option<u64>,
+    ensure_parent: Option<bool>,
+    resume_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct ChunkQuery {
+    offset: Option<u64>,
+}
+
+/// 初始化大文件多连接分片上传（支持断点续传恢复已有暂存文件）。
+async fn sftp_upload_init(
+    _auth: Authed,
+    State(state): State<AppState>,
+    IdPath(id): IdPath<String>,
+    Json(body): Json<ChunkUploadInitBody>,
+) -> Response {
+    let remote = body.path.unwrap_or_default();
+    if remote.is_empty() {
+        return json_err(StatusCode::BAD_REQUEST, "缺少 path 参数");
+    }
+    let total = body.total.unwrap_or(0);
+    let host_id = match resolve_ssh_host_id(&state, &id) {
+        Ok(hid) => hid,
+        Err(err) => return json_err(StatusCode::BAD_REQUEST, err),
+    };
+    // 优先尝试按 resumeId 或同路径同大小的未完成会话做断点续传
+    let existing = body
+        .resume_id
+        .as_deref()
+        .and_then(|rid| state.chunk_uploads.get(rid))
+        .filter(|s| s.session_id == id && s.remote_path == remote && s.total == total)
+        .or_else(|| state.chunk_uploads.find_resumable(&id, &remote, total));
+    if let Some(session) = existing {
+        session.cancel.store(false, Ordering::Relaxed);
+        session.touch();
+        lock(&state.transfers).insert(session.upload_id.clone(), session.cancel.clone());
+        return json_ok(json!({
+            "uploadId": session.upload_id,
+            "chunkSize": session.chunk_size,
+            "completedOffsets": session.completed_list(),
+            "resumed": true,
+        }));
+    }
+    let ensure_parent = body.ensure_parent.unwrap_or(false);
+    let state_task = state.clone();
+    let remote_task = remote.clone();
+    let host_task = host_id.clone();
+    let staged = match block(move || {
+        let (sess, key, _) = acquire_healthy_transfer_conn(&state_task, &host_task)?;
+        let staged = open_staged_upload(&sess, &remote_task, ensure_parent).map_err(|err| err.to_string())?;
+        state_task.transfer_pool.checkin(key, sess);
+        Ok(staged)
+    })
+    .await
+    {
+        Ok(s) => s,
+        Err(err) => return json_err(StatusCode::BAD_REQUEST, err),
+    };
+    let upload_id = Uuid::new_v4().to_string();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let filename = base_name(&remote);
+    let chunk_session = Arc::new(ChunkUploadSession {
+        upload_id: upload_id.clone(),
+        session_id: id.clone(),
+        host_id,
+        remote_path: remote.clone(),
+        target_path: staged.target_path,
+        staging_path: staged.staging_path,
+        target_mode: staged.target_mode,
+        filename: filename.clone(),
+        total,
+        chunk_size: UPLOAD_CHUNK_BYTES,
+        cancel: cancel.clone(),
+        transferred: Arc::new(AtomicU64::new(0)),
+        completed_offsets: std::sync::Mutex::new(std::collections::BTreeSet::new()),
+        last_activity: std::sync::Mutex::new(Instant::now()),
+        speed: std::sync::Mutex::new(SpeedMeter::new(Instant::now())),
+        last_emit: std::sync::Mutex::new(Instant::now() - PROGRESS_EMIT_INTERVAL),
+    });
+    if let Err(err) = state.chunk_uploads.insert(chunk_session) {
+        return json_err(StatusCode::TOO_MANY_REQUESTS, err);
+    }
+    lock(&state.transfers).insert(upload_id.clone(), cancel);
+    emit_transfer_event(&state.hub, TransferEvent::running(&upload_id, &id, "upload", &filename, &remote, 0, total, 0, DEFAULT_PARALLEL_WORKERS));
+    json_ok(json!({
+        "uploadId": upload_id,
+        "chunkSize": UPLOAD_CHUNK_BYTES,
+        "completedOffsets": [],
+        "resumed": false,
+    }))
+}
+
+/// 并发写入大文件的单个分片（每片独立走 TransferPool 连接定位写入，天然支持 4 路并发与单片重试）。
+async fn sftp_upload_chunk(
+    _auth: Authed,
+    State(state): State<AppState>,
+    IdPath((id, upload_id)): IdPath<(String, String)>,
+    Query(query): Query<ChunkQuery>,
+    body: Body,
+) -> Response {
+    let Some(offset) = query.offset else {
+        return json_err(StatusCode::BAD_REQUEST, "缺少 offset 参数");
+    };
+    let Some(chunk_session) = state.chunk_uploads.get(&upload_id) else {
+        return json_err(StatusCode::NOT_FOUND, "分片上传会话不存在或已过期");
+    };
+    if chunk_session.session_id != id {
+        return json_err(StatusCode::BAD_REQUEST, "上传会话与当前 SSH 会话不匹配");
+    }
+    if chunk_session.cancel.load(Ordering::Relaxed) {
+        return json_err(StatusCode::BAD_REQUEST, "上传已取消");
+    }
+    let (feeder, mut reader) = spawn_upload_feeder(body, chunk_session.cancel.clone());
+    let state_task = state.clone();
+    let cs = chunk_session.clone();
+    let result = block(move || {
+        let (sess, key, _) = acquire_healthy_transfer_conn(&state_task, &cs.host_id)?;
+        let mut chunk_sent = 0u64;
+        let write_res = write_staged_chunk(&sess, &cs.staging_path, offset, &mut reader, false, |delta| {
+            if cs.cancel.load(Ordering::Relaxed) {
+                return false;
+            }
+            chunk_sent = chunk_sent.saturating_add(delta);
+            let sent = cs.transferred.fetch_add(delta, Ordering::Relaxed) + delta;
+            let mut emit_guard = lock(&cs.last_emit);
+            if emit_guard.elapsed() >= PROGRESS_EMIT_INTERVAL {
+                let bps = lock(&cs.speed).sample(sent, Instant::now());
+                emit_transfer_event(
+                    &state_task.hub,
+                    TransferEvent::running(
+                        &cs.upload_id,
+                        &cs.session_id,
+                        "upload",
+                        &cs.filename,
+                        &cs.remote_path,
+                        sent.min(cs.total),
+                        cs.total,
+                        bps,
+                        DEFAULT_PARALLEL_WORKERS,
+                    ),
+                );
+                *emit_guard = Instant::now();
+            }
+            true
+        })
+        .map_err(|err| err.to_string());
+        match write_res {
+            Ok(written) => {
+                state_task.transfer_pool.checkin(key, sess);
+                cs.mark_chunk_done(offset);
+                Ok(written)
+            }
+            Err(err) => {
+                // 分片中途失败时回退本次累计字节，避免前端单片重试导致进度虚高。
+                if chunk_sent > 0 {
+                    cs.transferred.fetch_sub(chunk_sent, Ordering::Relaxed);
+                }
+                Err(err)
+            }
+        }
+    })
+    .await;
+    feeder.abort();
+    match result {
+        Ok(written) => json_ok(json!({"offset": offset, "bytes": written})),
+        Err(err) => {
+            if chunk_session.cancel.load(Ordering::Relaxed) || err.contains("取消") {
+                let sent = chunk_session.transferred.load(Ordering::Relaxed);
+                emit_transfer_event(&state.hub, TransferEvent::cancelled(&chunk_session.upload_id, &chunk_session.session_id, "upload", &chunk_session.filename, &chunk_session.remote_path, sent, chunk_session.total));
+            }
+            json_err(StatusCode::BAD_REQUEST, err)
+        }
+    }
+}
+
+/// 原子提交已完成全部分片的大文件上传。
+async fn sftp_upload_complete(
+    _auth: Authed,
+    State(state): State<AppState>,
+    IdPath((id, upload_id)): IdPath<(String, String)>,
+) -> Response {
+    let Some(cs) = state.chunk_uploads.remove(&upload_id) else {
+        return json_err(StatusCode::NOT_FOUND, "分片上传会话不存在或已过期");
+    };
+    if cs.session_id != id {
+        return json_err(StatusCode::BAD_REQUEST, "上传会话与当前 SSH 会话不匹配");
+    }
+    lock(&state.transfers).remove(&upload_id);
+    if cs.cancel.load(Ordering::Relaxed) {
+        return json_err(StatusCode::BAD_REQUEST, "上传已取消");
+    }
+    let state_task = state.clone();
+    let cs_task = cs.clone();
+    let result = block(move || {
+        let (sess, key, _) = acquire_healthy_transfer_conn(&state_task, &cs_task.host_id)?;
+        finalize_staged_upload(&sess, &cs_task.staging_path, &cs_task.target_path, cs_task.target_mode)
+            .map_err(|err| err.to_string())?;
+        state_task.transfer_pool.checkin(key, sess);
+        Ok(())
+    })
+    .await;
+    match result {
+        Ok(()) => {
+            emit_transfer_event(&state.hub, TransferEvent::done(&cs.upload_id, &cs.session_id, "upload", &cs.filename, &cs.remote_path, cs.total, cs.total, DEFAULT_PARALLEL_WORKERS));
+            json_ok(json!({"tid": cs.upload_id, "bytes": cs.total}))
+        }
+        Err(err) => {
+            let sent = cs.transferred.load(Ordering::Relaxed);
+            emit_transfer_event(&state.hub, TransferEvent::error(&cs.upload_id, &cs.session_id, "upload", &cs.filename, &cs.remote_path, sent, cs.total, err.clone()));
+            json_err(StatusCode::BAD_REQUEST, err)
+        }
+    }
+}
+
+/// 取消并清理分片上传暂存文件。
+async fn sftp_upload_abort(
+    _auth: Authed,
+    State(state): State<AppState>,
+    IdPath((id, upload_id)): IdPath<(String, String)>,
+) -> Response {
+    let Some(cs) = state.chunk_uploads.remove(&upload_id) else {
+        return json_ok(json!(true));
+    };
+    if cs.session_id != id {
+        return json_err(StatusCode::BAD_REQUEST, "上传会话与当前 SSH 会话不匹配");
+    }
+    cs.cancel.store(true, Ordering::Relaxed);
+    lock(&state.transfers).remove(&upload_id);
+    let sent = cs.transferred.load(Ordering::Relaxed);
+    emit_transfer_event(&state.hub, TransferEvent::cancelled(&cs.upload_id, &cs.session_id, "upload", &cs.filename, &cs.remote_path, sent, cs.total));
+    let state_task = state.clone();
+    let host_id = cs.host_id.clone();
+    let staging = cs.staging_path.clone();
+    let _ = block(move || {
+        if let Ok((sess, key, _)) = acquire_healthy_transfer_conn(&state_task, &host_id) {
+            abort_staged_upload(&sess, &staging);
+            state_task.transfer_pool.checkin(key, sess);
+        }
+        Ok(())
+    })
+    .await;
+    json_ok(json!(true))
 }
 
 async fn cancel_transfer(_auth: Authed, State(state): State<AppState>, IdPath(id): IdPath<String>) -> Response {
@@ -1159,14 +1657,6 @@ fn with_ssh<T: Send + 'static>(
     op: impl FnOnce(&ssh2::Session) -> Result<T, String> + Send + 'static,
 ) -> Result<T, String> {
     state.hub.with_ssh(session_id, op)
-}
-
-fn with_ssh_unbounded<T: Send + 'static>(
-    state: &AppState,
-    session_id: &str,
-    op: impl FnOnce(&ssh2::Session) -> Result<T, String> + Send + 'static,
-) -> Result<T, String> {
-    state.hub.with_ssh_unbounded(session_id, op)
 }
 
 /// 向正在输出的 HTTP 下载流注入 IO 中断错误，防止浏览器把取消或断流后的残缺字节当作完整文件保存。
@@ -1230,43 +1720,83 @@ fn json_err(status: StatusCode, message: impl Into<String>) -> Response {
     (status, Json(json!({"ok": false, "error": message.into()}))).into_response()
 }
 
-fn transfer_task(
-    id: &str,
-    session_id: &str,
-    direction: &str,
-    filename: &str,
-    remote_path: &str,
+struct TransferEvent<'a> {
+    id: &'a str,
+    session_id: &'a str,
+    direction: &'a str,
+    filename: &'a str,
+    remote_path: &'a str,
     transferred: u64,
     total: u64,
-    status: &str,
+    status: &'a str,
+    speed_bps: u64,
+    parallel: usize,
     error: Option<String>,
-) -> Value {
-    json!({
-        "id": id,
-        "sessionId": session_id,
-        "direction": direction,
-        "filename": filename,
-        "remotePath": remote_path,
-        "transferred": transferred,
-        "total": total,
-        "status": status,
-        "error": error
-    })
+}
+
+impl<'a> TransferEvent<'a> {
+    #[allow(clippy::too_many_arguments)]
+    fn running(id: &'a str, session_id: &'a str, direction: &'a str, filename: &'a str, remote_path: &'a str, transferred: u64, total: u64, speed_bps: u64, parallel: usize) -> Self {
+        Self { id, session_id, direction, filename, remote_path, transferred, total, status: "running", speed_bps, parallel, error: None }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn done(id: &'a str, session_id: &'a str, direction: &'a str, filename: &'a str, remote_path: &'a str, transferred: u64, total: u64, parallel: usize) -> Self {
+        Self { id, session_id, direction, filename, remote_path, transferred, total, status: "done", speed_bps: 0, parallel, error: None }
+    }
+
+    fn cancelled(id: &'a str, session_id: &'a str, direction: &'a str, filename: &'a str, remote_path: &'a str, transferred: u64, total: u64) -> Self {
+        Self { id, session_id, direction, filename, remote_path, transferred, total, status: "cancelled", speed_bps: 0, parallel: 1, error: None }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn error(id: &'a str, session_id: &'a str, direction: &'a str, filename: &'a str, remote_path: &'a str, transferred: u64, total: u64, error: String) -> Self {
+        Self { id, session_id, direction, filename, remote_path, transferred, total, status: "error", speed_bps: 0, parallel: 1, error: Some(error) }
+    }
+}
+
+fn emit_transfer_event(hub: &SessionHub, ev: TransferEvent<'_>) {
+    let mut task = json!({
+        "id": ev.id,
+        "sessionId": ev.session_id,
+        "direction": ev.direction,
+        "filename": ev.filename,
+        "remotePath": ev.remote_path,
+        "transferred": ev.transferred,
+        "total": ev.total,
+        "status": ev.status,
+        "error": ev.error,
+        "speedBps": ev.speed_bps,
+        "parallel": ev.parallel,
+    });
+    if ev.status != "running" {
+        if let Some(obj) = task.as_object_mut() {
+            obj.remove("speedBps");
+        }
+    }
+    hub.broadcast(json!({ "type": "transfer:progress", "task": task }));
 }
 
 #[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
 struct PathQuery {
     path: Option<String>,
     /// 只用来拒绝把长期令牌放进下载地址。不要记录、不要写回响应。
     token: Option<String>,
     /// 前端流式上传时可选声明的文件总大小（用于进度条展示，不作上限拦截）。
     total: Option<u64>,
+    /// 文件夹上传时自动递归创建缺失父目录。
+    ensure_parent: Option<bool>,
+    /// 归档下载是否启用 gzip 压缩（默认 true；false 表示无压缩 `.tar` 极速直出）。
+    compress: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
 struct GrantBody {
     path: Option<String>,
     kind: Option<String>,
+    compress: Option<bool>,
+    items: Option<Vec<String>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1309,28 +1839,36 @@ async fn issue_download_grant(
         Some("file") | None => DownloadKind::File,
         Some(_) => return json_err(StatusCode::BAD_REQUEST, "kind 只能是 file 或 archive"),
     };
+    let compress = body.compress.unwrap_or(true);
+    let items = body.items.filter(|list| !list.is_empty());
     if kind == DownloadKind::Archive {
-        if let Err(message) = archive_request(&remote) {
+        let valid = match &items {
+            Some(list) => archive_batch_request(&remote, list, compress).map(|_| ()),
+            None => archive_request_with_format(&remote, compress).map(|_| ()),
+        };
+        if let Err(message) = valid {
             return json_err(StatusCode::BAD_REQUEST, message);
         }
     }
-    if state.hub.host_id(&id).is_err() {
-        return json_err(StatusCode::BAD_REQUEST, "找不到这个会话");
-    }
+    let host_id = match resolve_ssh_host_id(&state, &id) {
+        Ok(hid) => hid,
+        Err(err) => return json_err(StatusCode::BAD_REQUEST, err),
+    };
     let remote_check = remote.clone();
-    let id_check = id.clone();
     let state_check = state.clone();
     if let Err(err) = block(move || {
-        with_ssh(&state_check, &id_check, move |session| {
-            let sftp = session.sftp().map_err(|err| err.to_string())?;
-            let stat = sftp
-                .stat(std::path::Path::new(&remote_check))
-                .map_err(|err| format!("远端路径不可用：{err}"))?;
-            if let Some(message) = crate::download_grant::file_download_rejected(kind, crate::sftp::read_node(stat.perm)) {
-                return Err(message.to_string());
-            }
-            Ok(())
-        })
+        // 签发下载票走独立 TransferPool，防止其它并发传输阻塞下载前置校验。
+        let (session, key, _) = acquire_healthy_transfer_conn(&state_check, &host_id)?;
+        let sftp = session.sftp().map_err(|err| err.to_string())?;
+        let stat = sftp
+            .stat(std::path::Path::new(&remote_check))
+            .map_err(|err| format!("远端路径不可用：{err}"))?;
+        if let Some(message) = crate::download_grant::file_download_rejected(kind, crate::sftp::read_node(stat.perm)) {
+            state_check.transfer_pool.checkin(key, session);
+            return Err(message.to_string());
+        }
+        state_check.transfer_pool.checkin(key, session);
+        Ok(())
     })
     .await
     {
@@ -1338,7 +1876,7 @@ async fn issue_download_grant(
     }
     let grant_id = {
         let mut grants = lock(&state.download_grants);
-        match grants.issue(&id, &remote, kind, Instant::now()) {
+        match grants.issue_with_options(&id, &remote, kind, compress, items, Instant::now()) {
             Ok(grant_id) => grant_id,
             Err(message) => return json_err(StatusCode::TOO_MANY_REQUESTS, message),
         }
@@ -1353,16 +1891,23 @@ async fn redeem_download(State(state): State<AppState>, headers: HeaderMap, IdPa
     if !origin_ok(&headers) {
         return json_err(StatusCode::FORBIDDEN, "拒绝跨站来源");
     }
+    let range_hdr = headers
+        .get(axum::http::header::RANGE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let is_range = range_hdr.as_deref().is_some_and(|v| !v.trim().is_empty());
     let grant = {
         let mut grants = lock(&state.download_grants);
-        match grants.redeem(&id, Instant::now()) {
+        match grants.redeem_for_http(&id, is_range, Instant::now()) {
             Ok(grant) => grant,
             Err(message) => return json_err(StatusCode::UNAUTHORIZED, message),
         }
     };
     let response = match grant.kind {
-        DownloadKind::File => stream_file_download(state, grant.session_id, grant.path).await,
-        DownloadKind::Archive => stream_archive_download(state, grant.session_id, grant.path).await,
+        DownloadKind::File => stream_file_download(state, grant.session_id, grant.path, range_hdr).await,
+        DownloadKind::Archive => {
+            stream_archive_download(state, grant.session_id, grant.path, grant.compress, grant.items).await
+        }
     };
     with_private_download(response)
 }
@@ -1573,20 +2118,27 @@ mod tests {
         .unwrap();
         assert_eq!(collected, b"hello-streaming-world");
 
-        let (err_tx, err_rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(2);
+        let (err_tx, err_rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(4);
+        err_tx.send(Ok(Bytes::from_static(b"part1-"))).await.unwrap();
+        err_tx.send(Ok(Bytes::from_static(b"part2"))).await.unwrap();
         err_tx
             .send(Err(std::io::Error::new(ErrorKind::BrokenPipe, "client aborted")))
             .await
             .unwrap();
         drop(err_tx);
-        let read_err = tokio::task::spawn_blocking(move || {
+        let (first_batch, second_err) = tokio::task::spawn_blocking(move || {
             let mut reader = ChannelReader::new(err_rx);
-            let mut buf = [0u8; 8];
-            reader.read(&mut buf)
+            let mut buf = [0u8; 64];
+            let n = reader.read(&mut buf).unwrap();
+            let first = buf[..n].to_vec();
+            let err = reader.read(&mut buf).unwrap_err();
+            (first, err)
         })
         .await
         .unwrap();
-        assert_eq!(read_err.unwrap_err().kind(), ErrorKind::BrokenPipe);
+        // 已入队的多个小分片应在单次 read 中聚合返回，同时尾随错误在下次 read 中完整上报
+        assert_eq!(first_batch, b"part1-part2");
+        assert_eq!(second_err.kind(), ErrorKind::BrokenPipe);
     }
 
     #[test]

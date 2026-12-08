@@ -1,10 +1,17 @@
 use std::ffi::{c_char, c_int, CString};
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::Mutex;
+use std::time::Instant;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use ssh2::Session;
 use thiserror::Error;
+use crate::transfer::{
+    choose_worker_count, plan_segments, AdaptiveWindow, DEFAULT_PARALLEL_WORKERS,
+    MAX_UPLOAD_WINDOW_BYTES, PARALLEL_BLOCK_BYTES, PARALLEL_THRESHOLD_BYTES,
+};
 
 extern "C" {
     fn libssh2_sftp_posix_rename_ex(
@@ -577,6 +584,14 @@ struct PosixOutcome {
 }
 
 fn commit_staged_upload(sftp: &ssh2::Sftp, sess: &Session, temp: &str, target: &WriteTarget) -> Result<(), SftpError> {
+    // 目标为新建文件时优先复用已有 SFTP 会话执行标准 rename，省去一次额外的 libssh2_sftp_init 往返。
+    if target.mode.is_none()
+        && sftp
+            .rename(Path::new(temp), Path::new(&target.path), Some(ssh2::RenameFlags::empty()))
+            .is_ok()
+    {
+        return Ok(());
+    }
     let outcome = posix_rename_outcome(sess, temp, &target.path)?;
     match staged_commit(target.mode.is_some(), outcome.attempt) {
         StagedCommit::Done => Ok(()),
@@ -981,18 +996,23 @@ pub(crate) fn resolve_download_dest_file(
     Ok(local_path.to_path_buf())
 }
 
-/// 分块流式拷贝：先缓读至多 4KB 做私钥头检测，再以 64KB 分块直写；`remaining_budget` 为 `None` 时不限大小。
+/// 分块流式拷贝：先缓读至多 4KB 做私钥头检测，再使用自适应大窗口（256KB -> 2MB）直写；`remaining_budget` 为 `None` 时不限大小。
 pub(crate) fn copy_stream_checked<R: Read, W: Write>(
     reader: &mut R,
     writer: &mut W,
     remaining_budget: Option<u64>,
 ) -> Result<u64, SftpError> {
-    let mut buf = [0u8; STREAM_CHUNK_BYTES];
+    let mut window = AdaptiveWindow::for_download();
+    let mut buf = vec![0u8; window.current()];
     let mut probe = Vec::with_capacity(PRIVATE_KEY_PROBE_BYTES);
     let mut probe_flushed = false;
     let mut total = 0u64;
 
     loop {
+        if buf.len() != window.current() {
+            buf.resize(window.current(), 0);
+        }
+        let started = Instant::now();
         let n = reader.read(&mut buf)?;
         if n == 0 {
             break;
@@ -1005,15 +1025,16 @@ pub(crate) fn copy_stream_checked<R: Read, W: Write>(
         }
         if probe_flushed {
             writer.write_all(&buf[..n])?;
-            continue;
+        } else {
+            let need = PRIVATE_KEY_PROBE_BYTES - probe.len();
+            let take = need.min(n);
+            probe.extend_from_slice(&buf[..take]);
+            if probe.len() == PRIVATE_KEY_PROBE_BYTES {
+                flush_checked_probe(&probe, &buf[take..n], writer)?;
+                probe_flushed = true;
+            }
         }
-        let need = PRIVATE_KEY_PROBE_BYTES - probe.len();
-        let take = need.min(n);
-        probe.extend_from_slice(&buf[..take]);
-        if probe.len() == PRIVATE_KEY_PROBE_BYTES {
-            flush_checked_probe(&probe, &buf[take..n], writer)?;
-            probe_flushed = true;
-        }
+        window.record(n, started.elapsed());
     }
     if !probe_flushed && !probe.is_empty() {
         flush_checked_probe(&probe, &[], writer)?;
@@ -1099,15 +1120,134 @@ fn commit_local_file(staging: &Path, dest: &Path, overwrite: bool) -> Result<(),
     }
 }
 
-/// 通过 SFTP 将任意读取流按 64KB 分块写入远端临时文件并原子提交，不限制文件大小，O(1) 内存占用。
+/// 远端分片上传暂存目标信息，供并发分片写入与最终原子提交使用。
+#[derive(Debug, Clone)]
+pub struct StagedUpload {
+    pub target_path: String,
+    pub staging_path: String,
+    pub target_mode: Option<u32>,
+}
+
+/// 准备远端临时上传文件（可选递归建父目录），不触动原有目标文件。
+pub fn open_staged_upload(sess: &Session, file_path: &str, ensure_parent: bool) -> Result<StagedUpload, SftpError> {
+    let sftp = sess.sftp()?;
+    if ensure_parent {
+        let parent = parent_posix(file_path);
+        if parent != "." && parent != "/" {
+            ensure_remote_dir(&sftp, &parent)?;
+        }
+    }
+    let target = follow_write_target(file_path, |path| classify_node(&sftp, path))?;
+    let staging_path = staged_upload_path(&target.path, &uuid::Uuid::new_v4().simple().to_string())?;
+    let mode = staging_mode(target.mode);
+    let _file = sftp.open_mode(
+        Path::new(&staging_path),
+        ssh2::OpenFlags::WRITE | ssh2::OpenFlags::EXCLUSIVE,
+        mode as i32,
+        ssh2::OpenType::File,
+    )?;
+    Ok(StagedUpload {
+        target_path: target.path,
+        staging_path,
+        target_mode: target.mode,
+    })
+}
+
+/// 在远端暂存文件的指定偏移位置执行滑动窗口流式写入（支持多连接分片并行与断点续传）。
+pub fn write_staged_chunk<R: Read>(
+    sess: &Session,
+    staging_path: &str,
+    offset: u64,
+    reader: &mut R,
+    check_private_key: bool,
+    mut on_delta: impl FnMut(u64) -> bool,
+) -> Result<u64, SftpError> {
+    let sftp = sess.sftp()?;
+    let mut file = sftp.open_mode(
+        Path::new(staging_path),
+        ssh2::OpenFlags::WRITE,
+        0o600,
+        ssh2::OpenType::File,
+    )?;
+    file.seek(SeekFrom::Start(offset))?;
+    if check_private_key && offset == 0 {
+        let mut head = [0u8; PRIVATE_KEY_PROBE_BYTES];
+        let mut head_len = 0usize;
+        while head_len < PRIVATE_KEY_PROBE_BYTES {
+            let n = reader.read(&mut head[head_len..])?;
+            if n == 0 {
+                break;
+            }
+            head_len += n;
+        }
+        if looks_like_private_key(&head[..head_len]) {
+            return Err(SftpError::Rejected("安全拦截：拒绝传输私钥内容".into()));
+        }
+        let mut chained = std::io::Cursor::new(&head[..head_len]).chain(reader);
+        return copy_stream_pipelined(&mut chained, &mut file, &mut on_delta);
+    }
+    copy_stream_pipelined(reader, &mut file, &mut on_delta)
+}
+
+/// 恢复原文件权限并原子提交暂存上传文件，失败自动清理临时文件。
+pub fn finalize_staged_upload(
+    sess: &Session,
+    staging_path: &str,
+    target_path: &str,
+    target_mode: Option<u32>,
+) -> Result<(), SftpError> {
+    let sftp = sess.sftp()?;
+    let target = WriteTarget {
+        path: target_path.to_string(),
+        mode: target_mode,
+    };
+    if let Some(orig_mode) = target_mode {
+        if let Err(err) = restore_staged_mode(&sftp, staging_path, orig_mode) {
+            let _ = sftp.unlink(Path::new(staging_path));
+            return Err(err);
+        }
+    }
+    if let Err(err) = commit_staged_upload(&sftp, sess, staging_path, &target) {
+        let _ = sftp.unlink(Path::new(staging_path));
+        return Err(err);
+    }
+    Ok(())
+}
+
+/// 尽力清理取消或失败的分片暂存文件。
+pub fn abort_staged_upload(sess: &Session, staging_path: &str) {
+    if let Ok(sftp) = sess.sftp() {
+        let _ = sftp.unlink(Path::new(staging_path));
+    }
+}
+
+/// 通过 SFTP 将任意读取流使用自适应滑动窗口写入远端临时文件并原子提交，不限制文件大小，O(1) 内存占用。
 pub fn write_stream<R: Read>(
     sess: &Session,
     file_path: &str,
     reader: &mut R,
     total_hint: u64,
+    on_progress: impl FnMut(u64, u64) -> bool,
+) -> Result<u64, SftpError> {
+    write_stream_with_options(sess, file_path, reader, total_hint, false, on_progress)
+}
+
+/// 带 `ensure_parent`（文件夹上传自动递归建目录）选项的高速滑动窗口流式上传。
+pub fn write_stream_with_options<R: Read>(
+    sess: &Session,
+    file_path: &str,
+    reader: &mut R,
+    total_hint: u64,
+    ensure_parent: bool,
     mut on_progress: impl FnMut(u64, u64) -> bool,
 ) -> Result<u64, SftpError> {
     let sftp = sess.sftp()?;
+    if ensure_parent {
+        let parent = parent_posix(file_path);
+        if parent != "." && parent != "/" {
+            ensure_remote_dir(&sftp, &parent)?;
+        }
+    }
     let target = follow_write_target(file_path, |path| classify_node(&sftp, path))?;
     let temp = staged_upload_path(&target.path, &uuid::Uuid::new_v4().simple().to_string())?;
     let mode = staging_mode(target.mode);
@@ -1146,22 +1286,67 @@ fn copy_stream_with_progress<R: Read, W: Write>(
     total_hint: u64,
     on_progress: &mut impl FnMut(u64, u64) -> bool,
 ) -> Result<u64, SftpError> {
-    let mut buf = [0u8; STREAM_CHUNK_BYTES];
     let mut sent = 0u64;
+    copy_stream_pipelined(reader, writer, &mut |delta| {
+        sent = sent.saturating_add(delta);
+        on_progress(sent, total_hint.max(sent))
+    })
+}
+
+/// 自适应滑动窗口补水写循环：借助 `writer.write()` 返回的部分 ACK 字节立即补充新数据，
+/// 保证底层 `libssh2` SFTP 流水线永不排空，最高自动扩展至 4MB 窗口。
+fn copy_stream_pipelined<R: Read, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
+    on_delta: &mut impl FnMut(u64) -> bool,
+) -> Result<u64, SftpError> {
+    let mut window = AdaptiveWindow::for_upload();
+    let mut pending: Vec<u8> = Vec::with_capacity(window.current());
+    let mut head = 0usize;
+    let mut eof = false;
+    let mut sent = 0u64;
+
     loop {
-        let n = reader.read(&mut buf)?;
-        if n == 0 {
-            break;
+        let avail = pending.len().saturating_sub(head);
+        let target_win = window.current().min(MAX_UPLOAD_WINDOW_BYTES);
+        // 余量低于半窗时及时压缩并补水，保持未确认前缀不动以契合 libssh2 `already` 流水线复用机制。
+        if !eof && (avail == 0 || avail < target_win / 2) {
+            if head > 0 {
+                pending.drain(..head);
+                head = 0;
+            }
+            let room = target_win.saturating_sub(pending.len());
+            if room > 0 {
+                let old_len = pending.len();
+                pending.resize(old_len + room, 0);
+                let n = reader.read(&mut pending[old_len..])?;
+                pending.truncate(old_len + n);
+                if n == 0 {
+                    eof = true;
+                }
+            }
         }
-        writer.write_all(&buf[..n])?;
-        sent = sent.saturating_add(n as u64);
-        if !on_progress(sent, total_hint.max(sent)) {
+        if head >= pending.len() {
+            if eof {
+                break;
+            }
+            continue;
+        }
+        let started = Instant::now();
+        let written = writer.write(&pending[head..])?;
+        if written == 0 {
+            return Err(std::io::Error::new(std::io::ErrorKind::WriteZero, "远端写入返回 0 字节").into());
+        }
+        head += written;
+        sent = sent.saturating_add(written as u64);
+        window.record(written, started.elapsed());
+        if !on_delta(written as u64) {
             return Err(SftpError::Rejected("传输已取消".into()));
         }
     }
     writer.flush()?;
     // 结束前再确认一次取消状态，避免 EOF 与取消信号并发导致误提交半成品。
-    if !on_progress(sent, total_hint.max(sent)) {
+    if !on_delta(0) {
         return Err(SftpError::Rejected("传输已取消".into()));
     }
     Ok(sent)
@@ -1249,6 +1434,248 @@ pub fn ensure_remote_dir(sftp: &ssh2::Sftp, dir_path: &str) -> Result<usize, Sft
         }
     }
     Ok(created)
+}
+
+/// 尝试按目标并发度拨号额外 SSH 连接；远端拒连时平滑停止，确保至少保留主连接继续传输。
+fn dial_extra_sessions(
+    target_workers: usize,
+    dial_extra: &(impl Fn() -> Result<Session, String> + Sync),
+) -> Vec<Session> {
+    let mut extras = Vec::new();
+    for _ in 1..target_workers {
+        match dial_extra() {
+            Ok(sess) => extras.push(sess),
+            Err(_) => break,
+        }
+    }
+    extras
+}
+
+struct ParallelCoord<'a> {
+    segments: &'a [crate::transfer::Segment],
+    next_idx: AtomicUsize,
+    failed: AtomicBool,
+    first_err: Mutex<Option<SftpError>>,
+    bytes: AtomicU64,
+}
+
+impl<'a> ParallelCoord<'a> {
+    fn new(segments: &'a [crate::transfer::Segment]) -> Self {
+        Self {
+            segments,
+            next_idx: AtomicUsize::new(0),
+            failed: AtomicBool::new(false),
+            first_err: Mutex::new(None),
+            bytes: AtomicU64::new(0),
+        }
+    }
+
+    fn fail(&self, err: SftpError) {
+        self.failed.store(true, Ordering::Relaxed);
+        if let Ok(mut guard) = self.first_err.lock() {
+            if guard.is_none() {
+                *guard = Some(err);
+            }
+        }
+    }
+}
+
+fn run_parallel_upload_worker(
+    sess: &Session,
+    local_file: &Path,
+    staging_path: &str,
+    coord: &ParallelCoord<'_>,
+) {
+    let step: Result<(), SftpError> = (|| {
+        let mut src = std::fs::File::open(local_file)?;
+        let sftp_w = sess.sftp()?;
+        let mut remote_file = sftp_w.open_mode(
+            Path::new(staging_path),
+            ssh2::OpenFlags::WRITE,
+            0o600,
+            ssh2::OpenType::File,
+        )?;
+        while !coord.failed.load(Ordering::Relaxed) {
+            let idx = coord.next_idx.fetch_add(1, Ordering::Relaxed);
+            let Some(seg) = coord.segments.get(idx) else { break };
+            src.seek(SeekFrom::Start(seg.offset))?;
+            remote_file.seek(SeekFrom::Start(seg.offset))?;
+            let mut slice = (&mut src).take(seg.len);
+            copy_stream_pipelined(&mut slice, &mut remote_file, &mut |delta| {
+                coord.bytes.fetch_add(delta, Ordering::Relaxed);
+                !coord.failed.load(Ordering::Relaxed)
+            })?;
+        }
+        Ok(())
+    })();
+    if let Err(err) = step {
+        coord.fail(err);
+    }
+}
+
+fn run_parallel_download_worker(
+    sess: &Session,
+    clean_remote: &str,
+    staging: &Path,
+    coord: &ParallelCoord<'_>,
+) {
+    let step: Result<(), SftpError> = (|| {
+        let sftp_w = sess.sftp()?;
+        let mut rf = sftp_w.open(Path::new(clean_remote))?;
+        let mut lf = std::fs::OpenOptions::new().write(true).open(staging)?;
+        let mut win = AdaptiveWindow::for_download();
+        let mut buf = vec![0u8; win.current()];
+        while !coord.failed.load(Ordering::Relaxed) {
+            let idx = coord.next_idx.fetch_add(1, Ordering::Relaxed);
+            let Some(seg) = coord.segments.get(idx) else { break };
+            rf.seek(SeekFrom::Start(seg.offset))?;
+            lf.seek(SeekFrom::Start(seg.offset))?;
+            let mut left = seg.len;
+            while left > 0 {
+                if buf.len() != win.current() {
+                    buf.resize(win.current(), 0);
+                }
+                let want = (left as usize).min(buf.len());
+                let started = Instant::now();
+                let n = rf.read(&mut buf[..want])?;
+                if n == 0 {
+                    return Err(SftpError::Rejected("远端文件在并行下载期间发生截断".into()));
+                }
+                lf.write_all(&buf[..n])?;
+                left -= n as u64;
+                coord.bytes.fetch_add(n as u64, Ordering::Relaxed);
+                win.record(n, started.elapsed());
+            }
+        }
+        Ok(())
+    })();
+    if let Err(err) = step {
+        coord.fail(err);
+    }
+}
+
+/// 本地大文件（>= 64MB）多连接并行分段上传到远端 SFTP；额外连接被拒绝时自动降级，始终保留首 4KB 私钥拦截与原子提交。
+pub fn transfer_upload_file_parallel(
+    primary: &Session,
+    local_file: &Path,
+    remote_path: &str,
+    opts: &TransferOptions,
+    dial_extra: impl Fn() -> Result<Session, String> + Sync,
+) -> Result<(TransferReport, usize), SftpError> {
+    let total = std::fs::metadata(local_file)?.len();
+    if total < PARALLEL_THRESHOLD_BYTES || opts.max_bytes.is_some_and(|max| total > max) {
+        return Ok((transfer_upload_path(primary, local_file, remote_path, opts)?, 1));
+    }
+    let sftp = primary.sftp()?;
+    let remote_is_dir = matches!(sftp.stat(Path::new(remote_path)), Ok(st) if st.is_dir());
+    let dest = resolve_upload_dest_file(local_file, remote_path, remote_is_dir)?;
+    let mut report = TransferReport {
+        direction: "upload".into(),
+        local_path: local_file.to_string_lossy().to_string(),
+        remote_path: dest.clone(),
+        ..TransferReport::default()
+    };
+    if !opts.overwrite && sftp.lstat(Path::new(&dest)).is_ok() {
+        report.skipped.push(format!("{dest} (已存在)"));
+        return Ok((report, 1));
+    }
+    let mut head = [0u8; PRIVATE_KEY_PROBE_BYTES];
+    let head_n = std::fs::File::open(local_file)?.read(&mut head)?;
+    if looks_like_private_key(&head[..head_n]) {
+        return Err(SftpError::Rejected("安全拦截：拒绝传输私钥内容".into()));
+    }
+    let parent = parent_posix(&dest);
+    if parent != "." && parent != "/" {
+        report.dirs_created += ensure_remote_dir(&sftp, &parent)?;
+    }
+    drop(sftp);
+    let staged = open_staged_upload(primary, &dest, false)?;
+    let extras = dial_extra_sessions(choose_worker_count(total, DEFAULT_PARALLEL_WORKERS), &dial_extra);
+    let workers = 1 + extras.len();
+    let segments = plan_segments(0, total, PARALLEL_BLOCK_BYTES * 2);
+    let coord = ParallelCoord::new(&segments);
+    std::thread::scope(|scope| {
+        for extra in &extras {
+            scope.spawn(|| run_parallel_upload_worker(extra, local_file, &staged.staging_path, &coord));
+        }
+        run_parallel_upload_worker(primary, local_file, &staged.staging_path, &coord);
+    });
+    if let Some(err) = coord.first_err.into_inner().ok().flatten() {
+        abort_staged_upload(primary, &staged.staging_path);
+        return Err(err);
+    }
+    finalize_staged_upload(primary, &staged.staging_path, &staged.target_path, staged.target_mode)?;
+    report.files_transferred = 1;
+    report.total_bytes = coord.bytes.load(Ordering::Relaxed);
+    Ok((report, workers))
+}
+
+/// 远端大文件（>= 64MB）多连接并行分段下载到本地文件；额外连接被拒绝时自动降级，始终保留首 4KB 私钥拦截与原子替换。
+pub fn transfer_download_file_parallel(
+    primary: &Session,
+    remote_path: &str,
+    local_path: &Path,
+    opts: &TransferOptions,
+    dial_extra: impl Fn() -> Result<Session, String> + Sync,
+) -> Result<(TransferReport, usize), SftpError> {
+    let clean_remote = validate_remote_transfer_path(remote_path, false)?;
+    let sftp = primary.sftp()?;
+    let stat = sftp.stat(Path::new(&clean_remote))?;
+    let total = stat.size.unwrap_or(0);
+    if read_node(stat.perm) != ReadNode::Regular
+        || total < PARALLEL_THRESHOLD_BYTES
+        || opts.max_bytes.is_some_and(|max| total > max)
+    {
+        drop(sftp);
+        return Ok((transfer_download_path(primary, remote_path, local_path, opts)?, 1));
+    }
+    let dest = resolve_download_dest_file(local_path, &clean_remote, local_path.is_dir())?;
+    let mut report = TransferReport {
+        direction: "download".into(),
+        local_path: dest.to_string_lossy().to_string(),
+        remote_path: clean_remote.clone(),
+        ..TransferReport::default()
+    };
+    if !opts.overwrite && dest.exists() {
+        report.skipped.push(format!("{} (已存在)", dest.display()));
+        return Ok((report, 1));
+    }
+    let mut head = [0u8; PRIVATE_KEY_PROBE_BYTES];
+    let head_n = sftp.open(Path::new(&clean_remote))?.read(&mut head)?;
+    if looks_like_private_key(&head[..head_n]) {
+        return Err(SftpError::Rejected("安全拦截：拒绝传输私钥内容".into()));
+    }
+    drop(sftp);
+    let parent = dest.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    let name = dest
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty())
+        .ok_or_else(|| SftpError::Rejected("无效的本地目标路径".into()))?;
+    let staging = parent.join(format!(".{name}.tianshell-dl-{}", uuid::Uuid::new_v4().simple()));
+    std::fs::OpenOptions::new().write(true).create_new(true).open(&staging)?.set_len(total)?;
+    let extras = dial_extra_sessions(choose_worker_count(total, DEFAULT_PARALLEL_WORKERS), &dial_extra);
+    let workers = 1 + extras.len();
+    let segments = plan_segments(0, total, PARALLEL_BLOCK_BYTES * 2);
+    let coord = ParallelCoord::new(&segments);
+    std::thread::scope(|scope| {
+        for extra in &extras {
+            scope.spawn(|| run_parallel_download_worker(extra, &clean_remote, &staging, &coord));
+        }
+        run_parallel_download_worker(primary, &clean_remote, &staging, &coord);
+    });
+    if let Some(err) = coord.first_err.into_inner().ok().flatten() {
+        let _ = std::fs::remove_file(&staging);
+        return Err(err);
+    }
+    if let Err(err) = commit_local_file(&staging, &dest, opts.overwrite) {
+        let _ = std::fs::remove_file(&staging);
+        return Err(err);
+    }
+    report.files_transferred = 1;
+    report.total_bytes = coord.bytes.load(Ordering::Relaxed);
+    Ok((report, workers))
 }
 
 /// 流式上传本地文件或目录到远端 SFTP，绕开 LLM 上下文与 base64 编码开销。
@@ -2655,18 +3082,36 @@ mod tests {
         assert_eq!(empty_written, 0);
         assert!(empty_out.is_empty());
 
-        // 超过单块 64KB 的多块流式写入应完整落盘且持续回报进度
-        let big = vec![b'A'; STREAM_CHUNK_BYTES * 2 + 17];
-        let mut out = Vec::new();
+        // 模拟 libssh2 每次仅 ACK 30KB 的滑动窗口补水写，验证 700KB 多块流式写入字节完全一致且无重复/遗漏
+        struct PartialAckWriter {
+            out: Vec<u8>,
+            max_per_write: usize,
+        }
+        impl Write for PartialAckWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                let take = buf.len().min(self.max_per_write);
+                self.out.extend_from_slice(&buf[..take]);
+                Ok(take)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let big: Vec<u8> = (0..700_000usize).map(|i| (i % 251) as u8).collect();
+        let mut ack_writer = PartialAckWriter {
+            out: Vec::new(),
+            max_per_write: 30_000,
+        };
         let mut ticks = 0usize;
-        let written = copy_stream_with_progress(&mut &big[..], &mut out, big.len() as u64, &mut |_, _| {
+        let written = copy_stream_with_progress(&mut &big[..], &mut ack_writer, big.len() as u64, &mut |_, _| {
             ticks += 1;
             true
         })
         .unwrap();
         assert_eq!(written as usize, big.len());
-        assert_eq!(out, big);
-        assert!(ticks >= 3);
+        assert_eq!(ack_writer.out, big);
+        assert!(ticks >= 20);
 
         // 取消回调返回 false 时必须中止并返回取消错误
         let mut cancelled_out = Vec::new();

@@ -1,13 +1,19 @@
 /** 文件视图里和 DOM 无关的决定，方便锁住编辑、上传和权限。 */
 
+export const PARALLEL_UPLOAD_THRESHOLD_BYTES = 64 * 1024 * 1024;
+export const DEFAULT_PARALLEL_UPLOAD_CONCURRENCY = 4;
+
 export interface NamedSize {
   name: string;
   size: number;
+  relativePath?: string;
 }
 
 export interface UploadItem {
   name: string;
   path: string;
+  relativePath: string;
+  ensureParent: boolean;
 }
 
 export interface UploadSkip {
@@ -45,29 +51,124 @@ export function remoteChildPath(dir: string, name: string): string | null {
   return `${base}/${trimmed}`;
 }
 
-/** 名字不合法或同一批里重名的文件不送出（不对文件大小设限）。已存在的名字单独列出来等确认。 */
+/** 解析含相对子目录的路径（用于文件夹上传），拒绝 `..`、`.`、空段与空字节逃逸。 */
+export function remoteSubPath(dir: string, relativePath: string): string | null {
+  if (!relativePath || relativePath.includes('\0')) return null;
+  const normalized = relativePath.replace(/\\/g, '/').replace(/^\/+/, '');
+  if (!normalized) return null;
+  const parts = normalized.split('/');
+  for (const part of parts) {
+    const trimmed = part.trim();
+    if (!trimmed || trimmed === '.' || trimmed === '..') return null;
+  }
+  const base = !dir || dir === '/' ? '' : dir.replace(/\/+$/, '');
+  return `${base}/${parts.join('/')}`;
+}
+
+/** 名字不合法或同一批里重名的文件不送出（支持单文件及带相对子路径的文件夹上传，不对文件大小设限）。 */
 export function planUploads(dir: string, existingNames: readonly string[], files: readonly NamedSize[]): UploadPlan {
   const existing = new Set(existingNames);
-  const seen = new Set<string>();
+  const seenPaths = new Set<string>();
+  const overwriteSeen = new Set<string>();
   const send: UploadItem[] = [];
   const skipped: UploadSkip[] = [];
   const overwrite: string[] = [];
   for (const file of files) {
-    const label = file.name.trim() || '未命名';
-    const path = remoteChildPath(dir, file.name);
+    const relRaw = (file.relativePath ?? '').trim();
+    const isSubPath = relRaw.includes('/') || relRaw.includes('\\');
+    const label = relRaw || file.name.trim() || '未命名';
+    const path = isSubPath ? remoteSubPath(dir, relRaw) : remoteChildPath(dir, file.name);
     if (!path) {
-      skipped.push({ name: label, reason: `${label} 的名字不能带斜杠或 ..` });
+      skipped.push({ name: label, reason: `${label} 的路径包含非法字符或 ..` });
       continue;
     }
-    if (seen.has(file.name)) {
-      skipped.push({ name: file.name, reason: `${file.name} 在这一批里重名，已跳过` });
+    if (seenPaths.has(path)) {
+      skipped.push({ name: label, reason: `${label} 在这一批里重名，已跳过` });
       continue;
     }
-    seen.add(file.name);
-    if (existing.has(file.name)) overwrite.push(file.name);
-    send.push({ name: file.name, path });
+    seenPaths.add(path);
+    const topName = isSubPath ? relRaw.replace(/\\/g, '/').replace(/^\/+/, '').split('/')[0] : file.name;
+    if (existing.has(topName) && !overwriteSeen.has(topName)) {
+      overwriteSeen.add(topName);
+      overwrite.push(topName);
+    }
+    send.push({
+      name: file.name,
+      relativePath: isSubPath ? relRaw.replace(/\\/g, '/').replace(/^\/+/, '') : file.name,
+      path,
+      ensureParent: isSubPath,
+    });
   }
   return { send, skipped, overwrite };
+}
+
+export interface ChunkSlice {
+  offset: number;
+  size: number;
+}
+
+/** 计算尚未完成的分片偏移计划（支持断点续传跳过已落盘分片）。 */
+export function computeChunkPlan(
+  totalBytes: number,
+  chunkSize: number,
+  completedOffsets: readonly number[] = [],
+): ChunkSlice[] {
+  if (totalBytes <= 0 || chunkSize <= 0) return [];
+  const done = new Set(completedOffsets);
+  const plan: ChunkSlice[] = [];
+  for (let offset = 0; offset < totalBytes; offset += chunkSize) {
+    if (done.has(offset)) continue;
+    plan.push({ offset, size: Math.min(chunkSize, totalBytes - offset) });
+  }
+  return plan;
+}
+
+/** 格式化实时传输速率。 */
+export function formatSpeed(bps: number): string {
+  if (!Number.isFinite(bps) || bps <= 0) return '';
+  if (bps < 1024) return `${Math.round(bps)} B/s`;
+  const units = ['KB/s', 'MB/s', 'GB/s'];
+  let val = bps / 1024;
+  let u = 0;
+  while (val >= 1024 && u < units.length - 1) {
+    val /= 1024;
+    u += 1;
+  }
+  return `${val >= 100 ? val.toFixed(0) : val.toFixed(1)} ${units[u]}`;
+}
+
+/** 计算并格式化预计剩余时间（ETA）。 */
+export function formatEta(remainingBytes: number, bps: number): string {
+  if (!Number.isFinite(remainingBytes) || !Number.isFinite(bps) || remainingBytes <= 0 || bps <= 0) return '';
+  const sec = Math.ceil(remainingBytes / bps);
+  if (sec < 60) return `剩余 ${sec}s`;
+  const min = Math.floor(sec / 60);
+  const remSec = sec % 60;
+  if (min < 60) return remSec > 0 ? `剩余 ${min}m${remSec}s` : `剩余 ${min}m`;
+  const hr = Math.floor(min / 60);
+  const remMin = min % 60;
+  return remMin > 0 ? `剩余 ${hr}h${remMin}m` : `剩余 ${hr}h`;
+}
+
+function normPosixDir(dir: string): string {
+  if (!dir || dir === '/') return '/';
+  const cleaned = dir.replace(/\/+$/, '');
+  return cleaned || '/';
+}
+
+/** 仅当上传任务属于当前活跃会话，且目标落盘在当前浏览目录（或其直接子目录）时才触发列表刷新。 */
+export function shouldRefreshOnUploadDone(
+  task: { sessionId: string; direction: string; status: string; remotePath: string },
+  boundSession: string | null,
+  currentDir: string,
+): boolean {
+  if (!boundSession || task.direction !== 'upload' || task.status !== 'done') return false;
+  if (task.sessionId !== boundSession) return false;
+  const cur = normPosixDir(currentDir);
+  const remote = task.remotePath || '';
+  if (!remote.startsWith('/')) return false;
+  if (cur === '/') return true;
+  return remote === cur || remote.startsWith(`${cur}/`);
 }
 
 export interface DeletePrompt {

@@ -129,10 +129,20 @@ export const webApi = {
       method: 'POST',
       body: JSON.stringify({ path: targetPath, mode }),
     }),
-  sftpDownloadGrant: (sid: string, targetPath: string, kind: 'file' | 'archive') =>
+  sftpDownloadGrant: (
+    sid: string,
+    targetPath: string,
+    kind: 'file' | 'archive',
+    opts?: { compress?: boolean; items?: string[] },
+  ) =>
     apiRequest<{ href: string }>(`/api/sessions/${encodeURIComponent(sid)}/sftp/download-grant`, {
       method: 'POST',
-      body: JSON.stringify({ path: targetPath, kind }),
+      body: JSON.stringify({
+        path: targetPath,
+        kind,
+        ...(opts?.compress !== undefined ? { compress: opts.compress } : {}),
+        ...(opts?.items?.length ? { items: opts.items } : {}),
+      }),
     }),
   writeCursorMcp: () =>
     apiRequest<{ action: 'created' | 'updated' | 'unchanged'; path: string; synced?: McpClientSyncItem[] }>('/api/mcp/cursor', {
@@ -144,10 +154,50 @@ export const webApi = {
       method: 'POST',
       body: JSON.stringify({}),
     }),
-  sftpUploadFile: async (sid: string, targetPath: string, file: File) =>
-    apiRequest<{ tid: string }>(
-      `/api/sessions/${encodeURIComponent(sid)}/sftp/upload?path=${encodeURIComponent(targetPath)}&total=${file.size}`,
-      { method: 'POST', body: file },
+  sftpUploadFile: async (
+    sid: string,
+    targetPath: string,
+    file: File,
+    opts?: { signal?: AbortSignal; ensureParent?: boolean },
+  ) => {
+    const params = new URLSearchParams({
+      path: targetPath,
+      total: String(file.size),
+    });
+    if (opts?.ensureParent) params.set('ensureParent', 'true');
+    return apiRequest<{ tid: string; bytes?: number }>(
+      `/api/sessions/${encodeURIComponent(sid)}/sftp/upload?${params.toString()}`,
+      { method: 'POST', body: file, signal: opts?.signal },
+    );
+  },
+  sftpUploadInit: (
+    sid: string,
+    payload: { path: string; total: number; ensureParent?: boolean; resumeId?: string },
+  ) =>
+    apiRequest<{ uploadId: string; chunkSize: number; completedOffsets: number[]; resumed: boolean }>(
+      `/api/sessions/${encodeURIComponent(sid)}/sftp/upload/init`,
+      { method: 'POST', body: JSON.stringify(payload) },
+    ),
+  sftpUploadChunk: (
+    sid: string,
+    uploadId: string,
+    offset: number,
+    chunk: Blob,
+    signal?: AbortSignal,
+  ) =>
+    apiRequest<{ offset: number; bytes: number }>(
+      `/api/sessions/${encodeURIComponent(sid)}/sftp/upload/${encodeURIComponent(uploadId)}/chunk?offset=${offset}`,
+      { method: 'PUT', body: chunk, signal },
+    ),
+  sftpUploadComplete: (sid: string, uploadId: string) =>
+    apiRequest<{ tid: string; bytes: number }>(
+      `/api/sessions/${encodeURIComponent(sid)}/sftp/upload/${encodeURIComponent(uploadId)}/complete`,
+      { method: 'POST', body: JSON.stringify({}) },
+    ),
+  sftpUploadAbort: (sid: string, uploadId: string) =>
+    apiRequest<boolean>(
+      `/api/sessions/${encodeURIComponent(sid)}/sftp/upload/${encodeURIComponent(uploadId)}`,
+      { method: 'DELETE' },
     ),
   cancelTransfer: (tid: string) =>
     apiRequest<boolean>(`/api/transfers/${encodeURIComponent(tid)}/cancel`, { method: 'POST' }),

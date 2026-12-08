@@ -8,6 +8,7 @@ use crate::history::CommandHistory;
 use crate::hub::SessionHub;
 use crate::mcp::McpHandler;
 use crate::store::{HostStore, SettingsStore, SnippetStore, TunnelStore};
+use crate::transfer::{ChunkUploadRegistry, TransferPool};
 use crate::tunnel::TunnelManager;
 
 #[derive(Clone)]
@@ -24,6 +25,8 @@ pub struct AppState {
     pub tunnels: Arc<TunnelManager>,
     pub mcp: Arc<McpHandler>,
     pub transfers: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
+    pub transfer_pool: Arc<TransferPool>,
+    pub chunk_uploads: Arc<ChunkUploadRegistry>,
     pub download_grants: Arc<Mutex<DownloadGrants>>,
     pub sse: Arc<SseHub>,
     pub mcp_sessions: Arc<Mutex<std::collections::HashSet<String>>>,

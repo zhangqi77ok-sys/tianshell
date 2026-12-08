@@ -1,7 +1,21 @@
 import type { SftpEntry, TransferTask } from '../shared/types.js';
 import { webApi } from './api-client.js';
 import { editorWriteGuard } from './session-logic.js';
-import { chmodPrompt, deletePrompt, editorSaveBlock, failedLoadEffect, keepEditorOpen, parseOctalMode, planUploads } from './sftp-logic.js';
+import {
+  chmodPrompt,
+  computeChunkPlan,
+  DEFAULT_PARALLEL_UPLOAD_CONCURRENCY,
+  deletePrompt,
+  editorSaveBlock,
+  failedLoadEffect,
+  formatEta,
+  formatSpeed,
+  keepEditorOpen,
+  PARALLEL_UPLOAD_THRESHOLD_BYTES,
+  parseOctalMode,
+  planUploads,
+  shouldRefreshOnUploadDone,
+} from './sftp-logic.js';
 import { resolveSftpHostState } from './sftp-split-logic.js';
 
 export interface SftpControllerDeps {
@@ -90,6 +104,10 @@ export class SftpController {
   private readonly editPathBtn = document.getElementById('sftp-edit-path') as HTMLButtonElement;
   private readonly goBtn = document.getElementById('sftp-go') as HTMLButtonElement;
   private readonly archiveCurrentBtn = document.getElementById('sftp-archive-current') as HTMLButtonElement | null;
+  private readonly archiveFastBtn = document.getElementById('sftp-archive-fast') as HTMLButtonElement | null;
+  private readonly batchBar = document.getElementById('sftp-batch-bar') as HTMLDivElement | null;
+  private readonly batchCountEl = document.getElementById('sftp-batch-count') as HTMLSpanElement | null;
+  private readonly selectAllEl = document.getElementById('sftp-select-all') as HTMLInputElement | null;
   private readonly dragOverlay = document.getElementById('sftp-drag-overlay') as HTMLDivElement | null;
   private readonly dragTarget = document.getElementById('sftp-drag-target') as HTMLDivElement | null;
   private readonly bodyEl = document.getElementById('sftp-body') as HTMLTableSectionElement;
@@ -97,7 +115,16 @@ export class SftpController {
   private readonly emptyEl = document.getElementById('sftp-empty') as HTMLDivElement;
   private readonly wrapEl = document.getElementById('sftp-table-wrap') as HTMLDivElement;
   private readonly txListEl = document.getElementById('transfer-list') as HTMLDivElement;
-  private readonly txSumEl = document.getElementById('transfer-summary') as HTMLSpanElement;
+  private readonly txSumEl = document.getElementById('transfer-summary') as HTMLElement;
+  private readonly drawerEl = document.getElementById('transfer-drawer') as HTMLDivElement | null;
+  private readonly drawerBodyEl = document.getElementById('transfer-drawer-body') as HTMLDivElement | null;
+  private readonly drawerTitleEl = document.getElementById('transfer-drawer-title') as HTMLSpanElement | null;
+  private readonly selectedPaths = new Set<string>();
+  private readonly activeUploads = new Map<string, { controller: AbortController; uploadId?: string; sid: string; path: string }>();
+  private readonly retryableUploads = new Map<string, { sid: string; path: string; file: File; ensureParent: boolean; resumeId?: string }>();
+  private batchCancelGen = 0;
+  private refreshTimer: number | null = null;
+  private drawerOpen = false;
   private readonly editorDlg = document.getElementById('editor-dialog') as HTMLDialogElement;
   private readonly editorContent = document.getElementById('editor-content') as HTMLTextAreaElement;
   private readonly editorPathEl = document.getElementById('editor-path') as HTMLParagraphElement;
@@ -159,10 +186,16 @@ export class SftpController {
     const switched = sid !== this.boundSession;
     this.boundSession = sid;
     const active = Boolean(sid);
-    for (const id of ['sftp-up', 'sftp-path', 'sftp-edit-path', 'sftp-go', 'sftp-mkdir', 'sftp-upload', 'sftp-archive-current', 'sftp-refresh', 'sftp-sync-term', 'sftp-filter']) {
+    for (const id of [
+      'sftp-up', 'sftp-path', 'sftp-edit-path', 'sftp-go', 'sftp-mkdir',
+      'sftp-upload', 'sftp-upload-folder', 'sftp-archive-current', 'sftp-archive-fast',
+      'sftp-refresh', 'sftp-sync-term', 'sftp-filter',
+    ]) {
       const el = document.getElementById(id) as HTMLButtonElement | HTMLInputElement | null;
       if (el) el.disabled = !active;
     }
+    this.selectedPaths.clear();
+    this.updateBatchBar();
     if (!sid) {
       this.currentDir = '/';
       this.listedNames = [];
@@ -332,11 +365,28 @@ export class SftpController {
 
   onTransferProgress(task: TransferTask): void {
     this.transfers.set(task.id, task);
+    if (this.transfers.size > 100) {
+      const oldest = this.transfers.keys().next().value;
+      if (oldest) this.transfers.delete(oldest);
+    }
+    if (task.status === 'done') {
+      this.retryableUploads.delete(task.id);
+    }
     this.renderTransfers();
-    if (task.status === 'done' && task.direction === 'upload') {
+    // 仅在当前活跃会话且目标位于当前目录（或子目录）时防抖刷新，防止后台标签误刷或百文件风暴。
+    if (shouldRefreshOnUploadDone(task, this.boundSession, this.currentDir)) {
+      this.scheduleCurrentDirRefresh();
+    }
+  }
+
+  private scheduleCurrentDirRefresh(): void {
+    if (this.refreshTimer !== null) window.clearTimeout(this.refreshTimer);
+    this.refreshTimer = window.setTimeout(() => {
+      this.refreshTimer = null;
+      if (!this.deps.getActiveSshId()) return;
       this.invalidateCache(this.currentDir);
       void this.load(this.currentDir, 'notify', true);
-    }
+    }, 300);
   }
 
   private sortEntries(entries: SftpEntry[]): SftpEntry[] {
@@ -384,19 +434,37 @@ export class SftpController {
     this.applyFilter();
   }
 
+  private visibleEntries(): SftpEntry[] {
+    if (!this.filterQuery) return this.currentEntries;
+    const q = this.filterQuery.toLowerCase();
+    return this.currentEntries.filter((e) => e.name.toLowerCase().includes(q));
+  }
+
   private applyFilter(): void {
-    let list = this.currentEntries;
-    if (this.filterQuery) {
-      const q = this.filterQuery.toLowerCase();
-      list = list.filter((e) => e.name.toLowerCase().includes(q));
-    }
-    const sorted = this.sortEntries(list);
+    const sorted = this.sortEntries(this.visibleEntries());
     this.updateSortIndicators();
     this.renderEntries(sorted);
   }
 
+  private updateBatchBar(): void {
+    const count = this.selectedPaths.size;
+    if (this.batchBar) this.batchBar.classList.toggle('hidden', count === 0);
+    if (this.batchCountEl) this.batchCountEl.textContent = `已选 ${count} 项`;
+    if (this.selectAllEl) {
+      const total = this.visibleEntries().length;
+      this.selectAllEl.checked = total > 0 && count === total;
+      this.selectAllEl.indeterminate = count > 0 && count < total;
+    }
+  }
+
   private renderEntries(entries: SftpEntry[]): void {
     this.bodyEl.textContent = '';
+    // 清理已不在当前目录中的勾选状态
+    const visibleSet = new Set(entries.map((e) => e.path));
+    for (const p of Array.from(this.selectedPaths)) {
+      if (!visibleSet.has(p)) this.selectedPaths.delete(p);
+    }
+    this.updateBatchBar();
     if (!entries.length) {
       this.tableEl.classList.add('hidden');
       this.emptyEl.classList.remove('hidden');
@@ -407,6 +475,20 @@ export class SftpController {
     this.emptyEl.classList.add('hidden');
     for (const entry of entries) {
       const tr = document.createElement('tr');
+      const checkTd = document.createElement('td');
+      checkTd.className = 'col-check';
+      const cb = document.createElement('input');
+      cb.type = 'checkbox';
+      cb.checked = this.selectedPaths.has(entry.path);
+      cb.addEventListener('click', (e) => e.stopPropagation());
+      cb.addEventListener('change', () => {
+        if (cb.checked) this.selectedPaths.add(entry.path);
+        else this.selectedPaths.delete(entry.path);
+        this.updateBatchBar();
+      });
+      checkTd.appendChild(cb);
+      tr.appendChild(checkTd);
+
       const nameTd = document.createElement('td');
       const nameBtn = document.createElement('span');
       const isDir = entry.kind === 'dir';
@@ -417,10 +499,15 @@ export class SftpController {
       nameTd.appendChild(nameBtn);
       tr.appendChild(nameTd);
 
-      for (const val of [entry.permissions, isDir ? '--' : formatBytes(entry.size), entry.mtimeMs ? new Date(entry.mtimeMs).toLocaleString() : '--']) {
+      const cols: Array<{ val: string; cls: string }> = [
+        { val: entry.permissions, cls: 'mono col-perm' },
+        { val: isDir ? '--' : formatBytes(entry.size), cls: 'mono' },
+        { val: entry.mtimeMs ? new Date(entry.mtimeMs).toLocaleString() : '--', cls: 'mono col-mtime' },
+      ];
+      for (const col of cols) {
         const td = document.createElement('td');
-        td.className = 'mono';
-        td.textContent = val;
+        td.className = col.cls;
+        td.textContent = col.val;
         tr.appendChild(td);
       }
 
@@ -648,17 +735,65 @@ export class SftpController {
     await this.startGrantedDownload(remotePath, 'file', name);
   }
 
-  private async triggerArchiveDownload(remotePath: string): Promise<void> {
+  private async triggerArchiveDownload(remotePath: string, compress = true): Promise<void> {
     const name = remotePath === '/' ? 'root' : (remotePath.split('/').filter(Boolean).pop() || 'archive');
-    const started = await this.startGrantedDownload(remotePath, 'archive', `${name}.tar.gz`);
-    if (started) this.deps.toast(`开始流式打包下载 ${name}.tar.gz`);
+    const ext = compress ? 'tar.gz' : 'tar';
+    const started = await this.startGrantedDownload(remotePath, 'archive', `${name}.${ext}`, { compress });
+    if (started) this.deps.toast(compress ? `开始流式打包下载 ${name}.${ext}` : `开始免压缩高速直出 ${name}.${ext}`);
   }
 
-  private async startGrantedDownload(remotePath: string, kind: 'file' | 'archive', filename: string): Promise<boolean> {
+  private async downloadSelectedItems(compress: boolean): Promise<void> {
+    const items = this.currentEntries.filter((e) => this.selectedPaths.has(e.path)).map((e) => e.name);
+    if (!items.length) return;
+    const base = this.currentDir === '/' ? 'root' : (this.currentDir.split('/').filter(Boolean).pop() || 'selection');
+    const ext = compress ? 'tar.gz' : 'tar';
+    const filename = `${base}-${items.length}items.${ext}`;
+    const started = await this.startGrantedDownload(this.currentDir, 'archive', filename, { compress, items });
+    if (started) this.deps.toast(`开始批量下载 ${items.length} 项 (${filename})`);
+  }
+
+  private async deleteSelectedItems(): Promise<void> {
+    const sid = this.deps.getActiveSshId();
+    const targets = this.currentEntries.filter((e) => this.selectedPaths.has(e.path));
+    if (!sid || !targets.length) return;
+    const preview = targets.slice(0, 6).map((e) => e.name).join('、');
+    const more = targets.length > 6 ? ` 等 ${targets.length} 项` : '';
+    const ok = await this.deps.confirm(
+      `删除已选的 ${targets.length} 个文件/目录？`,
+      `将永久删除（目录递归删除，软链仅删链接）：${preview}${more}`,
+      '确认删除',
+    );
+    if (!ok) return;
+    let deleted = 0;
+    let failed = 0;
+    let firstErr = '';
+    for (const entry of targets) {
+      try {
+        await webApi.sftpDelete(sid, entry.path);
+        deleted += 1;
+      } catch (err) {
+        failed += 1;
+        if (!firstErr) firstErr = err instanceof Error ? err.message : '删除失败';
+      }
+    }
+    this.selectedPaths.clear();
+    this.updateBatchBar();
+    this.invalidateCache(this.currentDir);
+    await this.load(this.currentDir, 'notify', true);
+    if (failed === 0) this.deps.toast(`已删除 ${deleted} 项`);
+    else this.deps.toast(`${firstErr}（已删 ${deleted} 项，失败 ${failed} 项）`, 'error');
+  }
+
+  private async startGrantedDownload(
+    remotePath: string,
+    kind: 'file' | 'archive',
+    filename: string,
+    opts?: { compress?: boolean; items?: string[] },
+  ): Promise<boolean> {
     const sid = this.deps.getActiveSshId();
     if (!sid) return false;
     try {
-      const ticket = await webApi.sftpDownloadGrant(sid, remotePath, kind);
+      const ticket = await webApi.sftpDownloadGrant(sid, remotePath, kind, opts);
       const href = ticket.href;
       if (!href.startsWith('/api/downloads/') || href.includes('token=')) {
         this.deps.toast('下载地址无效', 'error');
@@ -740,24 +875,36 @@ export class SftpController {
   }
 
   private async uploadFiles(files: FileList | null): Promise<void> {
+    if (!files?.length) return;
+    const prepared = Array.from(files).map((file) => ({
+      file,
+      relativePath: (file as File & { webkitRelativePath?: string }).webkitRelativePath || undefined,
+    }));
+    await this.uploadPreparedFiles(prepared);
+  }
+
+  private async uploadPreparedFiles(entries: Array<{ file: File; relativePath?: string }>): Promise<void> {
     const sid = this.deps.getActiveSshId();
-    if (!sid || !files?.length) return;
+    if (!sid || !entries.length) return;
     const dir = this.currentDir;
-    const batch = Array.from(files);
-    const plan = planUploads(dir, this.listedNames, batch.map((file) => ({ name: file.name, size: file.size })));
+    const plan = planUploads(
+      dir,
+      this.listedNames,
+      entries.map(({ file, relativePath }) => ({ name: file.name, size: file.size, relativePath })),
+    );
     for (const item of plan.skipped) this.deps.toast(item.reason, 'error');
     let send = plan.send;
     if (plan.overwrite.length) {
       const preview = plan.overwrite.slice(0, 6).join('、');
       const more = plan.overwrite.length > 6 ? ` 等 ${plan.overwrite.length} 个` : '';
       const ok = await this.deps.confirm(
-        `覆盖 ${plan.overwrite.length} 个同名文件？`,
-        `这些文件会被替换：${preview}${more}`,
+        `覆盖 ${plan.overwrite.length} 个同名文件/目录？`,
+        `以下目标已存在将被替换或合并写入：${preview}${more}`,
         '覆盖',
       );
       if (!ok) {
         const skip = new Set(plan.overwrite);
-        send = send.filter((item) => !skip.has(item.name));
+        send = send.filter((item) => !skip.has(item.relativePath.split('/')[0]));
         if (!send.length) {
           this.deps.toast('没有上传，同名文件保持原样');
           return;
@@ -765,61 +912,383 @@ export class SftpController {
       }
     }
     if (!send.length) return;
-    const byName = new Map(batch.map((file) => [file.name, file]));
+    const byRel = new Map(
+      entries.map(({ file, relativePath }) => [
+        relativePath ? relativePath.replace(/\\/g, '/').replace(/^\/+/, '') : file.name,
+        file,
+      ]),
+    );
+    const batchGen = this.batchCancelGen;
     let failed = 0;
+    let cancelled = 0;
     let firstError = '';
     let uploaded = 0;
-    for (const item of send) {
-      const file = byName.get(item.name);
-      if (!file) continue;
-      try {
-        await webApi.sftpUploadFile(sid, item.path, file);
-        uploaded += 1;
-      } catch (err) {
-        failed += 1;
-        if (!firstError) firstError = err instanceof Error ? err.message : '上传失败';
+    let cursor = 0;
+    // 普通文件 3 路并发，大文件 (>=64MB) 自动切换 4 路分片并行+断点续传
+    const workerCount = Math.min(3, send.length);
+    const workers = Array.from({ length: workerCount }, async () => {
+      while (cursor < send.length) {
+        if (this.batchCancelGen !== batchGen) break;
+        const item = send[cursor++];
+        const file = byRel.get(item.relativePath);
+        if (!file) continue;
+        const res = await this.executeOneUpload(sid, item.path, file, item.ensureParent, undefined, batchGen);
+        if (res === 'done') uploaded += 1;
+        else if (res === 'cancelled') cancelled += 1;
+        else {
+          failed += 1;
+          if (!firstError) firstError = res;
+        }
       }
-    }
-    if (failed === 0) {
+    });
+    await Promise.all(workers);
+    if (failed === 0 && cancelled === 0) {
       this.deps.toast(`已上传 ${uploaded} 个文件`);
+      return;
+    }
+    if (failed === 0 && cancelled > 0) {
+      this.deps.toast(uploaded > 0 ? `已上传 ${uploaded} 个，已取消 ${cancelled} 个` : '上传已取消');
       return;
     }
     this.deps.toast(uploaded > 0 ? `${firstError}（${uploaded} 个已上传，${failed} 个失败）` : firstError, 'error');
   }
 
-  private renderTransfers(): void {
-    const list = Array.from(this.transfers.values()).slice(-4).reverse();
-    this.txSumEl.textContent = list.some((t) => t.status === 'running') ? '正在传输文件…' : `最近传输 (${list.length})`;
-    this.txListEl.textContent = '';
-    for (const t of list) {
-      const pill = document.createElement('span');
-      pill.className = 'tx-pill mono';
-      let statusText: string;
-      if (t.status === 'done') {
-        statusText = '完成';
-      } else if (t.status === 'cancelled') {
-        statusText = '已取消';
-      } else if (t.status === 'error') {
-        statusText = t.error ? `失败: ${t.error.slice(0, 32)}` : '失败';
-        if (t.error) pill.title = t.error;
-      } else if (t.total > 0) {
-        const pct = Math.min(100, Math.round((t.transferred / t.total) * 100));
-        statusText = `${pct}%`;
-      } else {
-        // 未知总大小（如流式 .tar.gz 打包）显示已传输体积，不再误报 100%
-        statusText = formatBytes(t.transferred || 0);
+  private async executeOneUpload(
+    sid: string,
+    remotePath: string,
+    file: File,
+    ensureParent: boolean,
+    resumeId: string | undefined,
+    batchGen: number,
+  ): Promise<'done' | 'cancelled' | string> {
+    if (file.size >= PARALLEL_UPLOAD_THRESHOLD_BYTES) {
+      return this.uploadLargeChunked(sid, remotePath, file, ensureParent, resumeId, batchGen);
+    }
+    const localKey = `local-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const controller = new AbortController();
+    this.activeUploads.set(localKey, { controller, sid, path: remotePath });
+    try {
+      await webApi.sftpUploadFile(sid, remotePath, file, { signal: controller.signal, ensureParent });
+      return 'done';
+    } catch (err) {
+      if (controller.signal.aborted || this.batchCancelGen !== batchGen) {
+        return 'cancelled';
       }
-      pill.textContent = `${t.direction === 'upload' ? '↑' : '↓'} ${t.filename} · ${statusText}`;
+      const msg = err instanceof Error ? err.message : '上传失败';
+      this.rememberRetryable(sid, remotePath, file, ensureParent, undefined);
+      return msg;
+    } finally {
+      this.activeUploads.delete(localKey);
+    }
+  }
+
+  private async uploadLargeChunked(
+    sid: string,
+    remotePath: string,
+    file: File,
+    ensureParent: boolean,
+    resumeId: string | undefined,
+    batchGen: number,
+  ): Promise<'done' | 'cancelled' | string> {
+    const controller = new AbortController();
+    let uploadId = resumeId;
+    try {
+      const init = await webApi.sftpUploadInit(sid, {
+        path: remotePath,
+        total: file.size,
+        ensureParent,
+        resumeId,
+      });
+      uploadId = init.uploadId;
+      this.activeUploads.set(uploadId, { controller, uploadId, sid, path: remotePath });
+      const plan = computeChunkPlan(file.size, init.chunkSize, init.completedOffsets);
+      let idx = 0;
+      let chunkErr: Error | null = null;
+      const runWorker = async () => {
+        while (idx < plan.length && !chunkErr && !controller.signal.aborted && this.batchCancelGen === batchGen) {
+          const slice = plan[idx++];
+          const blob = file.slice(slice.offset, slice.offset + slice.size);
+          let lastErr: Error | null = null;
+          for (let attempt = 0; attempt < 3; attempt++) {
+            if (controller.signal.aborted || this.batchCancelGen !== batchGen) return;
+            try {
+              await webApi.sftpUploadChunk(sid, uploadId!, slice.offset, blob, controller.signal);
+              lastErr = null;
+              break;
+            } catch (err) {
+              lastErr = err instanceof Error ? err : new Error('分片上传失败');
+              if (controller.signal.aborted) return;
+              await new Promise((r) => setTimeout(r, 300 * (attempt + 1)));
+            }
+          }
+          if (lastErr) {
+            chunkErr = lastErr;
+            return;
+          }
+        }
+      };
+      const concurrency = Math.min(DEFAULT_PARALLEL_UPLOAD_CONCURRENCY, Math.max(1, plan.length));
+      await Promise.all(Array.from({ length: concurrency }, () => runWorker()));
+      if (controller.signal.aborted || this.batchCancelGen !== batchGen) {
+        if (uploadId) void webApi.sftpUploadAbort(sid, uploadId);
+        return 'cancelled';
+      }
+      if (chunkErr) throw chunkErr;
+      await webApi.sftpUploadComplete(sid, uploadId);
+      this.retryableUploads.delete(uploadId);
+      return 'done';
+    } catch (err) {
+      if (controller.signal.aborted || this.batchCancelGen !== batchGen) {
+        if (uploadId) void webApi.sftpUploadAbort(sid, uploadId);
+        return 'cancelled';
+      }
+      const msg = err instanceof Error ? err.message : '大文件上传失败';
+      this.rememberRetryable(sid, remotePath, file, ensureParent, uploadId);
+      if (uploadId) {
+        const existing = this.transfers.get(uploadId);
+        if (existing && existing.status === 'running') {
+          this.transfers.set(uploadId, { ...existing, status: 'error', error: msg });
+          this.renderTransfers();
+        }
+      }
+      return msg;
+    } finally {
+      if (uploadId) this.activeUploads.delete(uploadId);
+    }
+  }
+
+  private rememberRetryable(
+    sid: string,
+    remotePath: string,
+    file: File,
+    ensureParent: boolean,
+    resumeId?: string,
+  ): void {
+    if (resumeId) {
+      this.retryableUploads.set(resumeId, { sid, path: remotePath, file, ensureParent, resumeId });
+      return;
+    }
+    for (const [id, task] of Array.from(this.transfers.entries()).reverse()) {
+      if (task.direction === 'upload' && task.sessionId === sid && task.remotePath === remotePath) {
+        this.retryableUploads.set(id, { sid, path: remotePath, file, ensureParent });
+        return;
+      }
+    }
+  }
+
+  private cancelOneTransfer(taskId: string): void {
+    const task = this.transfers.get(taskId);
+    void webApi.cancelTransfer(taskId);
+    const activeById = this.activeUploads.get(taskId);
+    if (activeById) {
+      activeById.controller.abort();
+      if (activeById.uploadId) void webApi.sftpUploadAbort(activeById.sid, activeById.uploadId);
+      return;
+    }
+    if (task && task.direction === 'upload') {
+      for (const entry of this.activeUploads.values()) {
+        if (entry.sid === task.sessionId && entry.path === task.remotePath) {
+          entry.controller.abort();
+        }
+      }
+    }
+  }
+
+  private cancelAllTransfers(): void {
+    this.batchCancelGen += 1;
+    for (const entry of this.activeUploads.values()) {
+      entry.controller.abort();
+      if (entry.uploadId) void webApi.sftpUploadAbort(entry.sid, entry.uploadId);
+    }
+    for (const task of this.transfers.values()) {
+      if (task.status === 'running') void webApi.cancelTransfer(task.id);
+    }
+  }
+
+  private async retryUploadTask(taskId: string): Promise<void> {
+    const item = this.retryableUploads.get(taskId);
+    if (!item) return;
+    const res = await this.executeOneUpload(item.sid, item.path, item.file, item.ensureParent, item.resumeId, this.batchCancelGen);
+    if (res === 'done') this.deps.toast(`重试上传成功: ${item.file.name}`);
+    else if (res !== 'cancelled') this.deps.toast(res, 'error');
+  }
+
+  private formatTaskStatus(t: TransferTask): string {
+    if (t.status === 'done') return '完成';
+    if (t.status === 'cancelled') return '已取消';
+    if (t.status === 'error') return t.error ? `失败: ${t.error.slice(0, 28)}` : '失败';
+    const parts: string[] = [];
+    if (t.total > 0) {
+      const pct = Math.min(100, Math.round((t.transferred / t.total) * 100));
+      parts.push(`${pct}%`);
+    } else {
+      parts.push(formatBytes(t.transferred || 0));
+    }
+    if (t.speedBps && t.speedBps > 0) {
+      parts.push(formatSpeed(t.speedBps));
+      if (t.total > t.transferred) {
+        const eta = formatEta(t.total - t.transferred, t.speedBps);
+        if (eta) parts.push(eta);
+      }
+    }
+    return parts.join(' · ');
+  }
+
+  private renderTransfers(): void {
+    const all = Array.from(this.transfers.values()).reverse();
+    const running = all.filter((t) => t.status === 'running');
+    const totalBps = running.reduce((acc, t) => acc + (t.speedBps || 0), 0);
+    const chevron = this.drawerOpen ? '▾' : '▴';
+    if (running.length > 0) {
+      const spd = totalBps > 0 ? ` · ${formatSpeed(totalBps)}` : '';
+      this.txSumEl.textContent = `传输中 (${running.length})${spd} ${chevron}`;
+    } else if (all.length > 0) {
+      this.txSumEl.textContent = `最近传输 (${all.length}) ${chevron}`;
+    } else {
+      this.txSumEl.textContent = '没有正在传输的文件';
+    }
+    this.txListEl.textContent = '';
+    for (const t of all.slice(0, 4)) {
+      const pill = document.createElement('span');
+      pill.className = `tx-pill mono status-${t.status}`;
+      if (t.error) pill.title = t.error;
+      const text = document.createElement('span');
+      text.textContent = `${t.direction === 'upload' ? '↑' : '↓'} ${t.filename} · ${this.formatTaskStatus(t)}`;
+      pill.appendChild(text);
+      if (t.parallel && t.parallel > 1 && t.status === 'running') {
+        const badge = document.createElement('span');
+        badge.className = 'tx-badge-parallel';
+        badge.textContent = `×${t.parallel}`;
+        pill.appendChild(badge);
+      }
       if (t.status === 'running') {
         const cancel = document.createElement('button');
         cancel.type = 'button';
+        cancel.className = 'tx-btn tx-btn-danger';
         cancel.textContent = '×';
-        cancel.style.padding = '0 4px';
-        cancel.addEventListener('click', () => void webApi.cancelTransfer(t.id));
+        cancel.title = '取消传输';
+        cancel.addEventListener('click', () => this.cancelOneTransfer(t.id));
         pill.appendChild(cancel);
+      } else if ((t.status === 'error' || t.status === 'cancelled') && this.retryableUploads.has(t.id)) {
+        const retry = document.createElement('button');
+        retry.type = 'button';
+        retry.className = 'tx-btn';
+        retry.textContent = '重试';
+        retry.addEventListener('click', () => void this.retryUploadTask(t.id));
+        pill.appendChild(retry);
       }
       this.txListEl.appendChild(pill);
     }
+    this.renderTransferDrawer(all);
+  }
+
+  private renderTransferDrawer(all: TransferTask[]): void {
+    if (!this.drawerEl || !this.drawerBodyEl) return;
+    this.drawerEl.classList.toggle('hidden', !this.drawerOpen);
+    if (this.drawerTitleEl) this.drawerTitleEl.textContent = `传输队列 (${all.length})`;
+    if (!this.drawerOpen) return;
+    this.drawerBodyEl.textContent = '';
+    if (!all.length) {
+      const empty = document.createElement('div');
+      empty.className = 'empty-muted';
+      empty.textContent = '当前没有传输记录。';
+      this.drawerBodyEl.appendChild(empty);
+      return;
+    }
+    for (const t of all) {
+      const row = document.createElement('div');
+      row.className = 'tx-row mono';
+      const main = document.createElement('div');
+      main.className = 'tx-row-main';
+      const nameRow = document.createElement('div');
+      nameRow.className = 'tx-row-name';
+      nameRow.textContent = `${t.direction === 'upload' ? '↑' : '↓'} ${t.filename}`;
+      if (t.parallel && t.parallel > 1) {
+        const badge = document.createElement('span');
+        badge.className = 'tx-badge-parallel';
+        badge.textContent = `×${t.parallel} 路`;
+        nameRow.appendChild(badge);
+      }
+      const sub = document.createElement('div');
+      sub.className = 'tx-row-sub';
+      sub.textContent = t.error ? `${t.remotePath} · ${t.error}` : t.remotePath;
+      sub.title = sub.textContent;
+      main.append(nameRow, sub);
+
+      const prog = document.createElement('div');
+      prog.className = 'tx-row-prog';
+      const track = document.createElement('div');
+      track.className = 'tx-progress-track';
+      const fill = document.createElement('div');
+      const pct = t.status === 'done' ? 100 : (t.total > 0 ? Math.min(100, Math.round((t.transferred / t.total) * 100)) : 0);
+      fill.className = `tx-progress-fill ${t.status}`;
+      fill.style.width = `${pct}%`;
+      track.appendChild(fill);
+      const meta = document.createElement('div');
+      meta.className = 'tx-row-meta';
+      const bytesSpan = document.createElement('span');
+      bytesSpan.textContent = t.total > 0 ? `${formatBytes(t.transferred)} / ${formatBytes(t.total)}` : formatBytes(t.transferred || 0);
+      const stateSpan = document.createElement('span');
+      stateSpan.textContent = this.formatTaskStatus(t);
+      meta.append(bytesSpan, stateSpan);
+      prog.append(track, meta);
+
+      const ops = document.createElement('div');
+      ops.className = 'tx-row-ops';
+      if (t.status === 'running') {
+        const cancelBtn = document.createElement('button');
+        cancelBtn.type = 'button';
+        cancelBtn.className = 'tx-btn tx-btn-danger';
+        cancelBtn.textContent = '取消';
+        cancelBtn.addEventListener('click', () => this.cancelOneTransfer(t.id));
+        ops.appendChild(cancelBtn);
+      } else if ((t.status === 'error' || t.status === 'cancelled') && this.retryableUploads.has(t.id)) {
+        const retryBtn = document.createElement('button');
+        retryBtn.type = 'button';
+        retryBtn.className = 'tx-btn';
+        retryBtn.textContent = '重试';
+        retryBtn.addEventListener('click', () => void this.retryUploadTask(t.id));
+        ops.appendChild(retryBtn);
+      }
+      row.append(main, prog, ops);
+      this.drawerBodyEl.appendChild(row);
+    }
+  }
+
+  private async collectDroppedFiles(dt: DataTransfer | null): Promise<Array<{ file: File; relativePath?: string }>> {
+    if (!dt) return [];
+    const items = dt.items;
+    const withEntry = items && Array.from(items).filter((i) => typeof (i as DataTransferItem & { webkitGetAsEntry?: () => unknown }).webkitGetAsEntry === 'function');
+    if (!withEntry || !withEntry.length) {
+      return Array.from(dt.files ?? []).map((file) => ({ file }));
+    }
+    type FsEntry = { isFile: boolean; isDirectory: boolean; name: string; file?: (cb: (f: File) => void, err?: (e: unknown) => void) => void; createReader?: () => { readEntries: (cb: (list: FsEntry[]) => void, err?: (e: unknown) => void) => void } };
+    const out: Array<{ file: File; relativePath?: string }> = [];
+    const walk = async (entry: FsEntry, prefix: string): Promise<void> => {
+      if (entry.isFile && entry.file) {
+        const file = await new Promise<File | null>((resolve) => {
+          entry.file!((f) => resolve(f), () => resolve(null));
+        });
+        if (file) out.push({ file, relativePath: prefix ? `${prefix}/${file.name}` : undefined });
+      } else if (entry.isDirectory && entry.createReader) {
+        const reader = entry.createReader();
+        const nextPrefix = prefix ? `${prefix}/${entry.name}` : entry.name;
+        while (true) {
+          const batch = await new Promise<FsEntry[]>((resolve) => {
+            reader.readEntries((list) => resolve(list), () => resolve([]));
+          });
+          if (!batch.length) break;
+          for (const child of batch) await walk(child, nextPrefix);
+        }
+      }
+    };
+    const roots: FsEntry[] = [];
+    for (const item of withEntry) {
+      const entry = (item as DataTransferItem & { webkitGetAsEntry?: () => FsEntry | null }).webkitGetAsEntry?.();
+      if (entry) roots.push(entry);
+    }
+    for (const root of roots) await walk(root, '');
+    return out;
   }
 
   private bindEvents(): void {
@@ -866,12 +1335,52 @@ export class SftpController {
         this.deps.toast(err instanceof Error ? err.message : '新建目录失败', 'error');
       }
     });
-    this.archiveCurrentBtn?.addEventListener('click', () => this.triggerArchiveDownload(this.currentDir));
+    this.archiveCurrentBtn?.addEventListener('click', () => void this.triggerArchiveDownload(this.currentDir, true));
+    this.archiveFastBtn?.addEventListener('click', () => void this.triggerArchiveDownload(this.currentDir, false));
+    this.selectAllEl?.addEventListener('change', () => {
+      if (this.selectAllEl?.checked) {
+        for (const e of this.visibleEntries()) this.selectedPaths.add(e.path);
+      } else {
+        this.selectedPaths.clear();
+      }
+      this.applyFilter();
+    });
+    document.getElementById('sftp-batch-targz')?.addEventListener('click', () => void this.downloadSelectedItems(true));
+    document.getElementById('sftp-batch-tar')?.addEventListener('click', () => void this.downloadSelectedItems(false));
+    document.getElementById('sftp-batch-delete')?.addEventListener('click', () => void this.deleteSelectedItems());
+    document.getElementById('sftp-batch-clear')?.addEventListener('click', () => {
+      this.selectedPaths.clear();
+      this.applyFilter();
+    });
+    this.txSumEl?.addEventListener('click', () => {
+      this.drawerOpen = !this.drawerOpen;
+      this.renderTransfers();
+    });
+    document.getElementById('transfer-drawer-close')?.addEventListener('click', () => {
+      this.drawerOpen = false;
+      this.renderTransfers();
+    });
+    document.getElementById('transfer-cancel-all')?.addEventListener('click', () => this.cancelAllTransfers());
+    document.getElementById('transfer-clear-done')?.addEventListener('click', () => {
+      for (const [id, task] of Array.from(this.transfers.entries())) {
+        if (task.status !== 'running') {
+          this.transfers.delete(id);
+          this.retryableUploads.delete(id);
+        }
+      }
+      this.renderTransfers();
+    });
     const fileInput = document.getElementById('sftp-file-input') as HTMLInputElement;
+    const folderInput = document.getElementById('sftp-folder-input') as HTMLInputElement | null;
     document.getElementById('sftp-upload')?.addEventListener('click', () => fileInput.click());
+    document.getElementById('sftp-upload-folder')?.addEventListener('click', () => folderInput?.click());
     fileInput.addEventListener('change', () => {
       void this.uploadFiles(fileInput.files);
       fileInput.value = '';
+    });
+    folderInput?.addEventListener('change', () => {
+      void this.uploadFiles(folderInput.files);
+      folderInput.value = '';
     });
     let dragCounter = 0;
     this.wrapEl.addEventListener('dragenter', (e) => {
@@ -902,7 +1411,10 @@ export class SftpController {
       e.preventDefault();
       dragCounter = 0;
       this.dragOverlay?.classList.add('hidden');
-      void this.uploadFiles(e.dataTransfer?.files ?? null);
+      void (async () => {
+        const dropped = await this.collectDroppedFiles(e.dataTransfer);
+        if (dropped.length) await this.uploadPreparedFiles(dropped);
+      })();
     });
     this.editorContent.addEventListener('input', () => {
       this.updateEditorGutter();

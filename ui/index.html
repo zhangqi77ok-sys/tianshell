@@ -188,8 +188,11 @@
                     <button id="sftp-up" type="button" class="btn-sftp-action" title="返回上一级目录 (Backspace)" disabled>↑ 上级</button>
                     <button id="sftp-mkdir" type="button" class="btn-sftp-action" disabled>+ 新建目录</button>
                     <button id="sftp-upload" type="button" class="btn-sftp-action" disabled>↑ 上传文件</button>
-                    <button id="sftp-archive-current" type="button" class="btn-sftp-action" title="打包下载当前目录为 .tar.gz" disabled>📦 打包下载</button>
+                    <button id="sftp-upload-folder" type="button" class="btn-sftp-action" title="选择本地文件夹上传并保留目录层级" disabled>📁 上传文件夹</button>
+                    <button id="sftp-archive-current" type="button" class="btn-sftp-action" title="打包压缩下载当前目录 (.tar.gz)" disabled>📦 打包(.tar.gz)</button>
+                    <button id="sftp-archive-fast" type="button" class="btn-sftp-action" title="无压缩高速直出当前目录 (.tar)，省远端 CPU" disabled>⚡ 直出(.tar)</button>
                     <input id="sftp-file-input" type="file" multiple class="hidden" />
+                    <input id="sftp-folder-input" type="file" webkitdirectory directory multiple class="hidden" />
                     <button id="sftp-refresh" type="button" class="btn-sftp-action" title="刷新列表 (F5)" disabled>🔄 刷新</button>
                   </div>
                   <div class="sftp-filter-group">
@@ -199,12 +202,19 @@
                     <button id="sftp-sync-term" type="button" class="btn-tool-sm btn-sync-term hidden" title="在左侧终端执行 cd 跳转到当前目录">⇥ 同步至终端</button>
                   </div>
                 </div>
+                <div id="sftp-batch-bar" class="sftp-batch-bar hidden">
+                  <span id="sftp-batch-count" class="sftp-batch-count">已选 0 项</span>
+                  <button id="sftp-batch-targz" type="button" class="btn-sftp-action">📦 打包下载 (.tar.gz)</button>
+                  <button id="sftp-batch-tar" type="button" class="btn-sftp-action">⚡ 高速直出 (.tar)</button>
+                  <button id="sftp-batch-delete" type="button" class="btn-sftp-action btn-danger-soft">🗑 批量删除</button>
+                  <button id="sftp-batch-clear" type="button" class="btn-sftp-action">取消选择</button>
+                </div>
               </div>
               <div id="sftp-table-wrap" class="sftp-table-wrap">
                 <div id="sftp-drag-overlay" class="sftp-drag-overlay hidden">
                   <div class="sftp-drag-box">
                     <div class="sftp-drag-icon">📥</div>
-                    <div class="sftp-drag-text">释放鼠标以上传文件至</div>
+                    <div class="sftp-drag-text">释放鼠标以上传文件或文件夹至</div>
                     <div id="sftp-drag-target" class="sftp-drag-path mono">/</div>
                   </div>
                 </div>
@@ -212,10 +222,11 @@
                 <table id="sftp-table" class="sftp-table hidden">
                   <thead>
                     <tr>
+                      <th class="col-check"><input id="sftp-select-all" type="checkbox" aria-label="全选当前列表" /></th>
                       <th id="th-sort-name" class="sortable" title="按名称排序">名称<span class="sort-indicator"></span></th>
-                      <th>权限</th>
+                      <th class="col-perm">权限</th>
                       <th id="th-sort-size" class="sortable" title="按文件大小排序">大小<span class="sort-indicator"></span></th>
-                      <th id="th-sort-mtime" class="sortable" title="按修改时间排序">修改时间<span class="sort-indicator"></span></th>
+                      <th id="th-sort-mtime" class="sortable col-mtime" title="按修改时间排序">修改时间<span class="sort-indicator"></span></th>
                       <th>操作</th>
                     </tr>
                   </thead>
@@ -223,8 +234,19 @@
                 </table>
               </div>
             </div>
+            <div id="transfer-drawer" class="transfer-drawer hidden" role="region" aria-label="传输队列详情">
+              <div class="transfer-drawer-head">
+                <span id="transfer-drawer-title" class="transfer-drawer-title">传输队列</span>
+                <div class="transfer-drawer-actions">
+                  <button id="transfer-cancel-all" type="button" class="tx-btn">全部取消</button>
+                  <button id="transfer-clear-done" type="button" class="tx-btn">清空已完成</button>
+                  <button id="transfer-drawer-close" type="button" class="tx-btn">收起 ▾</button>
+                </div>
+              </div>
+              <div id="transfer-drawer-body" class="transfer-drawer-body"></div>
+            </div>
             <footer class="transfer-bar" id="transfer-bar">
-              <span id="transfer-summary">没有正在传输的文件</span>
+              <button id="transfer-summary" type="button" class="transfer-summary-btn" title="点击展开/收起完整传输队列">没有正在传输的文件</button>
               <div id="transfer-list" class="transfer-list"></div>
             </footer>
           </section>
