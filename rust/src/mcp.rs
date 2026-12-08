@@ -596,9 +596,9 @@ impl McpHandler {
                     },
                     "required": ["host", "path", "content"]
                 }), json!(["host", "path", "content"])),
-                tool_def("sftp_download", "下载小文件返回 base64（上限 256KB，拒绝私钥）。优先复用已有 SSH 侧通道或空闲连接池。Download a small remote file.", json!({"type":"object","properties":{"host":{"type":"string"},"path":{"type":"string"},"max_bytes":{"type":"integer"}},"required":["host","path"]}), json!(["host","path"])),
-                tool_def("sftp_upload", "上传 base64 小文件（上限 512KB，拒绝私钥）。优先复用已有 SSH 侧通道或空闲连接池。Upload a small file.", json!({"type":"object","properties":{"host":{"type":"string"},"path":{"type":"string"},"content_base64":{"type":"string"}},"required":["host","path","content_base64"]}), json!(["host","path","content_base64"])),
-                tool_def("sftp_transfer", "在本地文件系统与远端 SFTP 之间流式直传大文件或整个目录（绕开 base64 与上下文上限，不阻塞工作台界面，自动跳过软链并拦截私钥）。Stream files or directories directly between local disk and remote SFTP.", json!({
+                tool_def("sftp_download", "下载远端文件返回 base64（不设强制体积上限，自动拦截私钥；大文件建议优先用 sftp_transfer 直写本地磁盘以节省上下文）。Download a remote file as base64.", json!({"type":"object","properties":{"host":{"type":"string"},"path":{"type":"string"},"max_bytes":{"type":"integer","description":"可选读取字节上限，不传则不限制"}},"required":["host","path"]}), json!(["host","path"])),
+                tool_def("sftp_upload", "上传 base64 文件到远端（不设强制体积上限，自动拦截私钥；大文件建议优先用 sftp_transfer 从本地磁盘流式直传）。Upload a base64-encoded file.", json!({"type":"object","properties":{"host":{"type":"string"},"path":{"type":"string"},"content_base64":{"type":"string"}},"required":["host","path","content_base64"]}), json!(["host","path","content_base64"])),
+                tool_def("sftp_transfer", "在本地文件系统与远端 SFTP 之间流式直传任意大小文件或整个目录（O(1) 内存占用，默认不限大小与文件数，绕开 base64 与上下文上限，自动跳过软链并拦截私钥）。Stream files or directories of any size directly between local disk and remote SFTP.", json!({
                     "type": "object",
                     "properties": {
                         "host": {"type": "string", "description": "主机 id 或别名"},
@@ -606,8 +606,8 @@ impl McpHandler {
                         "local_path": {"type": "string", "description": "本机文件或目录路径"},
                         "remote_path": {"type": "string", "description": "远端 POSIX 文件或目录路径（禁止直接传 /）"},
                         "overwrite": {"type": "boolean", "description": "目标已存在时是否覆盖，默认 true；false 时跳过"},
-                        "max_bytes": {"type": "integer", "description": "单次总字节上限，默认 268435456 (256MB)，最大 1073741824 (1GB)"},
-                        "max_files": {"type": "integer", "description": "单次最大文件数，默认 500，最大 5000"}
+                        "max_bytes": {"type": "integer", "description": "可选安全上限（字节）；不传则不限制总大小"},
+                        "max_files": {"type": "integer", "description": "可选安全上限（文件数）；不传则不限制文件数"}
                     },
                     "required": ["host", "direction", "local_path", "remote_path"]
                 }), json!(["host", "direction", "local_path", "remote_path"])),

@@ -492,7 +492,7 @@ fn mcp_call(port: u16, token: &str, session: &str, name: &str, arguments: &str) 
 }
 
 #[test]
-fn oversized_upload_is_refused_before_the_body_is_read() {
+fn large_upload_is_not_size_limited_while_json_api_keeps_limit() {
     let dir = tempdir().unwrap();
     let server = start_workbench(ServerOptions {
         data_dir: Some(dir.path().to_path_buf()),
@@ -501,28 +501,33 @@ fn oversized_upload_is_refused_before_the_body_is_read() {
     })
     .expect("workbench");
     let token = server.token.clone();
+
+    // 10 GiB 上传声明不应触发 413，且流式处理器会在读取请求体前快速校验会话
+    let ten_gib: u64 = 10 * 1024 * 1024 * 1024;
     let (status, _, body) = exchange_length(
         server.port,
-        "/api/sessions/missing/sftp/upload?path=/tmp/a.bin",
+        "/api/sessions/missing/sftp/upload?path=/tmp/huge.iso",
         &token,
-        (tianshell_core::sftp::MAX_UPLOAD_BYTES as u64) + 1,
+        None,
+        ten_gib,
         b"x",
     );
-    assert_eq!(status, 413);
+    assert_eq!(status, 400, "{body}");
     let parsed: Value = serde_json::from_str(&body).expect("json");
     assert_eq!(parsed["ok"], false);
-    assert_eq!(parsed["error"], tianshell_core::sftp::UPLOAD_TOO_BIG_MESSAGE);
-    assert!(!body.contains("length limit exceeded"));
-
-    let (status, _, body) = http(
-        server.port,
-        "POST",
-        "/api/sessions/missing/sftp/upload?path=/tmp/a.bin",
-        Some(&token),
-        Some("hi"),
-    );
-    assert_eq!(status, 400);
     assert!(body.contains("找不到这个会话"), "{body}");
+
+    // 普通 JSON API 仍保留 16MB 体积保护，防止恶意超大 JSON 撑爆内存
+    let over_json_limit = vec![b' '; 16 * 1024 * 1024 + 64];
+    let (status, _, _) = exchange_length(
+        server.port,
+        "/api/hosts",
+        &token,
+        Some("application/json"),
+        over_json_limit.len() as u64,
+        &over_json_limit,
+    );
+    assert_eq!(status, 413);
 }
 
 fn http(port: u16, method: &str, path: &str, token: Option<&str>, body: Option<&str>) -> (u16, Vec<(String, String)>, String) {
@@ -548,15 +553,27 @@ fn http_with_bearer(
     exchange(port, method, path, &extra, body)
 }
 
-fn exchange_length(port: u16, path: &str, token: &str, declared: u64, payload: &[u8]) -> (u16, Vec<(String, String)>, String) {
+fn exchange_length(
+    port: u16,
+    path: &str,
+    token: &str,
+    content_type: Option<&str>,
+    declared: u64,
+    payload: &[u8],
+) -> (u16, Vec<(String, String)>, String) {
     let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
     stream.set_read_timeout(Some(Duration::from_secs(3))).ok();
     stream.set_write_timeout(Some(Duration::from_secs(3))).ok();
-    let request = format!(
-        "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\nContent-Length: {declared}\r\nx-tianshell-token: {token}\r\n\r\n"
+    let mut request = format!(
+        "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\nContent-Length: {declared}\r\nx-tianshell-token: {token}\r\n"
     );
+    if let Some(ct) = content_type {
+        request.push_str(&format!("Content-Type: {ct}\r\n"));
+    }
+    request.push_str("\r\n");
     stream.write_all(request.as_bytes()).unwrap();
-    stream.write_all(payload).unwrap();
+    // 服务端触发 413 时可能提前关闭连接，忽略写半关闭错误并继续读取响应状态码。
+    let _ = stream.write_all(payload);
     let mut raw = Vec::new();
     let mut buf = [0u8; 4096];
     let started = Instant::now();

@@ -37,7 +37,7 @@ export async function apiRequest<T>(path: string, init: RequestInit = {}): Promi
   return readApiResult<T>(resp.status, await resp.text());
 }
 
-/** 把工作台响应收成数据或一句能直接给人看的错误。体积上限的纯文本 413 也走这句。 */
+/** 把工作台响应收成数据或一句能直接给人看的错误。非 JSON 的 413 兜底返回可读提示。 */
 export function readApiResult<T>(status: number, raw: string): T {
   const body = raw.trim();
   if (body.startsWith('{')) {
@@ -54,7 +54,7 @@ export function readApiResult<T>(status: number, raw: string): T {
       if (err instanceof Error && !(err instanceof SyntaxError)) throw err;
     }
   }
-  if (status === 413) throw new Error('上传内容超过 64MB');
+  if (status === 413) throw new Error('请求体过大 (413)');
   throw new Error(body || `请求失败 (${status})`);
 }
 
@@ -140,7 +140,7 @@ export const webApi = {
       body: JSON.stringify({ confirm: true }),
     }),
   syncAllMcp: () =>
-    apiRequest<{ synced: McpClientSyncItem[] }>('/api/mcp/sync', {
+    apiRequest<{ synced: McpClientSyncItem[] }>('/api/mcp/sync-all', {
       method: 'POST',
       body: JSON.stringify({}),
     }),

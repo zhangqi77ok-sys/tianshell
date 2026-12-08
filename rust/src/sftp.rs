@@ -114,25 +114,6 @@ pub fn list_dir(sess: &Session, dir_path: &str) -> Result<Vec<SftpEntry>, SftpEr
     Ok(entries)
 }
 
-pub const MAX_UPLOAD_BYTES: usize = 64 * 1024 * 1024;
-pub const UPLOAD_TOO_BIG_MESSAGE: &str = "上传内容超过 64MB";
-
-pub fn upload_too_big(len: usize) -> bool {
-    len > MAX_UPLOAD_BYTES
-}
-
-/// `Content-Length` 已经声明超限时，不必把正文读进内存。
-/// 头缺失或不是数字时返回 false，交给后面的读取上限处理。
-pub fn declared_length_too_big(header: Option<&str>) -> bool {
-    let Some(text) = header.map(str::trim).filter(|text| !text.is_empty()) else {
-        return false;
-    };
-    let Ok(len) = text.parse::<u64>() else {
-        return false;
-    };
-    usize::try_from(len).map(upload_too_big).unwrap_or(true)
-}
-
 /// `stat` 穿过符号链接。没带权限位时无法分辨类型，仍按普通文件读。
 /// 只有类型位是普通文件才打开。管道一读就堵住这条 SFTP，字符设备则没有结束。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -176,26 +157,31 @@ pub fn write_text(sess: &Session, file_path: &str, content: &str) -> Result<(), 
     write_bytes(sess, file_path, content.as_bytes(), |_, _| true)
 }
 
-pub fn read_bytes_limited(sess: &Session, file_path: &str, max_bytes: usize) -> Result<(Vec<u8>, bool), SftpError> {
-    let limit = max_bytes.min(262_144);
+/// 读取远端文件字节；`max_bytes` 为 `None` 时读取完整文件（不限制大小），为 `Some(n)` 时按调用方上限截断；始终拦截私钥内容。
+pub fn read_bytes_limited(
+    sess: &Session,
+    file_path: &str,
+    max_bytes: Option<usize>,
+) -> Result<(Vec<u8>, bool), SftpError> {
     let sftp = sess.sftp()?;
     ensure_regular_file(&sftp, file_path)?;
     let mut file = sftp.open(Path::new(file_path))?;
     let mut buf = Vec::new();
-    let mut tmp = [0u8; 8192];
-    while buf.len() <= limit {
+    let mut tmp = [0u8; STREAM_CHUNK_BYTES];
+    let mut truncated = false;
+    loop {
         let n = file.read(&mut tmp)?;
         if n == 0 {
             break;
         }
         buf.extend_from_slice(&tmp[..n]);
-        if buf.len() > limit {
-            break;
+        if let Some(limit) = max_bytes {
+            if buf.len() > limit {
+                buf.truncate(limit);
+                truncated = true;
+                break;
+            }
         }
-    }
-    let truncated = buf.len() > limit;
-    if truncated {
-        buf.truncate(limit);
     }
     if looks_like_private_key(&buf) {
         return Err(SftpError::Rejected("拒绝返回私钥内容".into()));
@@ -853,10 +839,6 @@ fn write_exclusive(sftp: &ssh2::Sftp, path: &str, bytes: &[u8], mode: u32, on_pr
     Ok(())
 }
 
-pub const DEFAULT_TRANSFER_MAX_BYTES: u64 = 256 * 1024 * 1024;
-pub const HARD_TRANSFER_MAX_BYTES: u64 = 1024 * 1024 * 1024;
-pub const DEFAULT_TRANSFER_MAX_FILES: usize = 500;
-pub const HARD_TRANSFER_MAX_FILES: usize = 5_000;
 const MAX_TRANSFER_DEPTH: usize = 32;
 const STREAM_CHUNK_BYTES: usize = 65_536;
 const PRIVATE_KEY_PROBE_BYTES: usize = 4096;
@@ -864,16 +846,18 @@ const PRIVATE_KEY_PROBE_BYTES: usize = 4096;
 #[derive(Debug, Clone)]
 pub struct TransferOptions {
     pub overwrite: bool,
-    pub max_bytes: u64,
-    pub max_files: usize,
+    /// 可选总字节上限；默认 `None` 不限制文件大小。
+    pub max_bytes: Option<u64>,
+    /// 可选总文件数上限；默认 `None` 不限制文件数。
+    pub max_files: Option<usize>,
 }
 
 impl Default for TransferOptions {
     fn default() -> Self {
         Self {
             overwrite: true,
-            max_bytes: DEFAULT_TRANSFER_MAX_BYTES,
-            max_files: DEFAULT_TRANSFER_MAX_FILES,
+            max_bytes: None,
+            max_files: None,
         }
     }
 }
@@ -908,16 +892,17 @@ impl<'a> TransferRun<'a> {
         }
     }
 
-    fn remaining_bytes(&self) -> u64 {
-        self.opts.max_bytes.saturating_sub(self.report.total_bytes)
+    fn remaining_bytes(&self) -> Option<u64> {
+        self.opts.max_bytes.map(|max| max.saturating_sub(self.report.total_bytes))
     }
 
     fn ensure_file_quota(&self) -> Result<(), SftpError> {
-        if self.report.files_transferred >= self.opts.max_files {
-            return Err(SftpError::Rejected(format!(
-                "传输文件数已达上限（{}），已中止以防误传大目录",
-                self.opts.max_files
-            )));
+        if let Some(max_files) = self.opts.max_files {
+            if self.report.files_transferred >= max_files {
+                return Err(SftpError::Rejected(format!(
+                    "传输文件数已达上限（{max_files}），已中止"
+                )));
+            }
         }
         Ok(())
     }
@@ -996,11 +981,11 @@ pub(crate) fn resolve_download_dest_file(
     Ok(local_path.to_path_buf())
 }
 
-/// 分块流式拷贝：先缓读至多 4KB 做私钥头检测，再以 64KB 分块直写并强制校验字节配额。
+/// 分块流式拷贝：先缓读至多 4KB 做私钥头检测，再以 64KB 分块直写；`remaining_budget` 为 `None` 时不限大小。
 pub(crate) fn copy_stream_checked<R: Read, W: Write>(
     reader: &mut R,
     writer: &mut W,
-    remaining_budget: u64,
+    remaining_budget: Option<u64>,
 ) -> Result<u64, SftpError> {
     let mut buf = [0u8; STREAM_CHUNK_BYTES];
     let mut probe = Vec::with_capacity(PRIVATE_KEY_PROBE_BYTES);
@@ -1013,8 +998,10 @@ pub(crate) fn copy_stream_checked<R: Read, W: Write>(
             break;
         }
         total = total.checked_add(n as u64).ok_or_else(|| SftpError::Rejected("传输字节数溢出".into()))?;
-        if total > remaining_budget {
-            return Err(SftpError::Rejected("传输总字节数超出本次上限，已中止".into()));
+        if let Some(budget) = remaining_budget {
+            if total > budget {
+                return Err(SftpError::Rejected("传输总字节数超出本次上限，已中止".into()));
+            }
         }
         if probe_flushed {
             writer.write_all(&buf[..n])?;
@@ -1051,7 +1038,7 @@ pub(crate) fn write_local_atomic<R: Read>(
     dest: &Path,
     reader: &mut R,
     overwrite: bool,
-    remaining_budget: u64,
+    remaining_budget: Option<u64>,
 ) -> Result<Option<u64>, SftpError> {
     if !overwrite && dest.exists() {
         return Ok(None);
@@ -1112,12 +1099,80 @@ fn commit_local_file(staging: &Path, dest: &Path, overwrite: bool) -> Result<(),
     }
 }
 
-/// 通过 SFTP 将任意读取流按 64KB 分块写入远端临时文件并原子提交，不占用整文件内存。
+/// 通过 SFTP 将任意读取流按 64KB 分块写入远端临时文件并原子提交，不限制文件大小，O(1) 内存占用。
+pub fn write_stream<R: Read>(
+    sess: &Session,
+    file_path: &str,
+    reader: &mut R,
+    total_hint: u64,
+    mut on_progress: impl FnMut(u64, u64) -> bool,
+) -> Result<u64, SftpError> {
+    let sftp = sess.sftp()?;
+    let target = follow_write_target(file_path, |path| classify_node(&sftp, path))?;
+    let temp = staged_upload_path(&target.path, &uuid::Uuid::new_v4().simple().to_string())?;
+    let mode = staging_mode(target.mode);
+    let written = {
+        let mut file = sftp.open_mode(
+            Path::new(&temp),
+            ssh2::OpenFlags::WRITE | ssh2::OpenFlags::EXCLUSIVE,
+            mode as i32,
+            ssh2::OpenType::File,
+        )?;
+        match copy_stream_with_progress(reader, &mut file, total_hint, &mut on_progress) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                drop(file);
+                let _ = sftp.unlink(Path::new(&temp));
+                return Err(err);
+            }
+        }
+    };
+    if let Some(orig_mode) = target.mode {
+        if let Err(err) = restore_staged_mode(&sftp, &temp, orig_mode) {
+            let _ = sftp.unlink(Path::new(&temp));
+            return Err(err);
+        }
+    }
+    if let Err(err) = commit_staged_upload(&sftp, sess, &temp, &target) {
+        let _ = sftp.unlink(Path::new(&temp));
+        return Err(err);
+    }
+    Ok(written)
+}
+
+fn copy_stream_with_progress<R: Read, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
+    total_hint: u64,
+    on_progress: &mut impl FnMut(u64, u64) -> bool,
+) -> Result<u64, SftpError> {
+    let mut buf = [0u8; STREAM_CHUNK_BYTES];
+    let mut sent = 0u64;
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        writer.write_all(&buf[..n])?;
+        sent = sent.saturating_add(n as u64);
+        if !on_progress(sent, total_hint.max(sent)) {
+            return Err(SftpError::Rejected("传输已取消".into()));
+        }
+    }
+    writer.flush()?;
+    // 结束前再确认一次取消状态，避免 EOF 与取消信号并发导致误提交半成品。
+    if !on_progress(sent, total_hint.max(sent)) {
+        return Err(SftpError::Rejected("传输已取消".into()));
+    }
+    Ok(sent)
+}
+
+/// 通过 SFTP 将任意读取流按 64KB 分块写入远端临时文件并原子提交（含首 4KB 私钥头检测），不占用整文件内存。
 pub fn write_reader<R: Read>(
     sess: &Session,
     file_path: &str,
     reader: &mut R,
-    remaining_budget: u64,
+    remaining_budget: Option<u64>,
 ) -> Result<u64, SftpError> {
     let sftp = sess.sftp()?;
     write_reader_with_sftp(&sftp, sess, file_path, reader, remaining_budget)
@@ -1128,7 +1183,7 @@ fn write_reader_with_sftp<R: Read>(
     sess: &Session,
     file_path: &str,
     reader: &mut R,
-    remaining_budget: u64,
+    remaining_budget: Option<u64>,
 ) -> Result<u64, SftpError> {
     let target = follow_write_target(file_path, |path| classify_node(sftp, path))?;
     let temp = staged_upload_path(&target.path, &uuid::Uuid::new_v4().simple().to_string())?;
@@ -2368,19 +2423,6 @@ mod tests {
     }
 
     #[test]
-    fn upload_limit_is_64_mebibytes() {
-        assert!(!upload_too_big(0));
-        assert!(!upload_too_big(MAX_UPLOAD_BYTES));
-        assert!(upload_too_big(MAX_UPLOAD_BYTES + 1));
-        assert!(!declared_length_too_big(None));
-        assert!(!declared_length_too_big(Some("")));
-        assert!(!declared_length_too_big(Some("nope")));
-        assert!(!declared_length_too_big(Some(&MAX_UPLOAD_BYTES.to_string())));
-        assert!(declared_length_too_big(Some(&(MAX_UPLOAD_BYTES as u64 + 1).to_string())));
-        assert!(declared_length_too_big(Some(&u64::MAX.to_string())));
-    }
-
-    #[test]
     fn trim_leading_continuation_bytes_skips_partial_utf8_prefix() {
         let full = "中国智造，天壳终端".as_bytes();
         // '中' 占 3 字节: [0xE4, 0xB8, 0xAD]
@@ -2490,19 +2532,23 @@ mod tests {
 
         let secret = b"-----BEGIN OPENSSH PRIVATE KEY-----\nabcdef\n";
         let mut out = Vec::new();
-        let err = copy_stream_checked(&mut SlowReader { data: secret, pos: 0 }, &mut out, 1024).unwrap_err();
+        let err = copy_stream_checked(&mut SlowReader { data: secret, pos: 0 }, &mut out, Some(1024)).unwrap_err();
         assert!(err.to_string().contains("私钥"), "{err}");
 
-        // 超出字节配额必须拒绝
+        // 显式指定配额时超限必须拒绝；不传配额 (None) 时不限制大小
         let big = vec![b'x'; 200];
         let mut out2 = Vec::new();
-        let err2 = copy_stream_checked(&mut &big[..], &mut out2, 100).unwrap_err();
+        let err2 = copy_stream_checked(&mut &big[..], &mut out2, Some(100)).unwrap_err();
         assert!(err2.to_string().contains("上限"), "{err2}");
+
+        let mut out_unlimited = Vec::new();
+        let unlimited = copy_stream_checked(&mut &big[..], &mut out_unlimited, None).unwrap();
+        assert_eq!(unlimited, 200);
 
         // 普通证书和二进制数据正常流式拷贝
         let cert = b"-----BEGIN CERTIFICATE-----\nMIIBIjAN\n-----END CERTIFICATE-----\n";
         let mut out3 = Vec::new();
-        let written = copy_stream_checked(&mut &cert[..], &mut out3, 1024).unwrap();
+        let written = copy_stream_checked(&mut &cert[..], &mut out3, None).unwrap();
         assert_eq!(written as usize, cert.len());
         assert_eq!(out3, cert);
     }
@@ -2512,24 +2558,24 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let target = dir.path().join("nested").join("artifact.bin");
         let payload = b"hello-stream-payload";
-        let written = write_local_atomic(&target, &mut &payload[..], true, 1024).unwrap();
+        let written = write_local_atomic(&target, &mut &payload[..], true, None).unwrap();
         assert_eq!(written, Some(payload.len() as u64));
         assert_eq!(std::fs::read(&target).unwrap(), payload);
 
         // overwrite=false 时跳过并保留原文件
         let newer = b"new-content";
-        let skipped = write_local_atomic(&target, &mut &newer[..], false, 1024).unwrap();
+        let skipped = write_local_atomic(&target, &mut &newer[..], false, None).unwrap();
         assert_eq!(skipped, None);
         assert_eq!(std::fs::read(&target).unwrap(), payload);
 
         // overwrite=true 时替换
-        let replaced = write_local_atomic(&target, &mut &newer[..], true, 1024).unwrap();
+        let replaced = write_local_atomic(&target, &mut &newer[..], true, None).unwrap();
         assert_eq!(replaced, Some(newer.len() as u64));
         assert_eq!(std::fs::read(&target).unwrap(), newer);
 
         // 遇到私钥失败时原文件不受损且无残留临时文件
         let secret = b"-----BEGIN RSA PRIVATE KEY-----\nsecret\n";
-        assert!(write_local_atomic(&target, &mut &secret[..], true, 1024).is_err());
+        assert!(write_local_atomic(&target, &mut &secret[..], true, None).is_err());
         assert_eq!(std::fs::read(&target).unwrap(), newer);
         let leftovers: Vec<_> = std::fs::read_dir(target.parent().unwrap())
             .unwrap()
@@ -2599,6 +2645,44 @@ mod tests {
         assert_eq!(page.returned, 1);
         assert!(page.has_more);
         assert_eq!(page.entries[0].name, "c.log");
+    }
+
+    #[test]
+    fn copy_stream_with_progress_handles_empty_streaming_and_cancellation() {
+        // 空文件应成功返回 0 字节且不报错
+        let mut empty_out = Vec::new();
+        let empty_written = copy_stream_with_progress(&mut &[][..], &mut empty_out, 0, &mut |_, _| true).unwrap();
+        assert_eq!(empty_written, 0);
+        assert!(empty_out.is_empty());
+
+        // 超过单块 64KB 的多块流式写入应完整落盘且持续回报进度
+        let big = vec![b'A'; STREAM_CHUNK_BYTES * 2 + 17];
+        let mut out = Vec::new();
+        let mut ticks = 0usize;
+        let written = copy_stream_with_progress(&mut &big[..], &mut out, big.len() as u64, &mut |_, _| {
+            ticks += 1;
+            true
+        })
+        .unwrap();
+        assert_eq!(written as usize, big.len());
+        assert_eq!(out, big);
+        assert!(ticks >= 3);
+
+        // 取消回调返回 false 时必须中止并返回取消错误
+        let mut cancelled_out = Vec::new();
+        let err = copy_stream_with_progress(&mut &big[..], &mut cancelled_out, big.len() as u64, &mut |_, _| false).unwrap_err();
+        assert!(err.to_string().contains("取消"), "{err}");
+
+        // 即使 EOF 与取消竞态（数据块均成功，但提交前最终检查返回 false），也绝不能视为成功
+        let small = b"edge-race";
+        let mut race_out = Vec::new();
+        let mut call_idx = 0usize;
+        let race_err = copy_stream_with_progress(&mut &small[..], &mut race_out, small.len() as u64, &mut |_, _| {
+            call_idx += 1;
+            call_idx == 1
+        })
+        .unwrap_err();
+        assert!(race_err.to_string().contains("取消"), "{race_err}");
     }
 
     #[test]

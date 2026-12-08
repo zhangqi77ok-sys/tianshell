@@ -7,12 +7,12 @@ test('工作台的 JSON 错误原样交给界面', () => {
   assert.equal(readApiResult(200, '{"ok":true,"data":{"tid":"t1"}}').tid, 't1');
 });
 
-test('裸的 413 用上传上限说明，而不是 JSON 解析失败', () => {
-  assert.throws(() => readApiResult(413, 'length limit exceeded'), /上传内容超过 64MB/);
-  assert.throws(() => readApiResult(413, ''), /上传内容超过 64MB/);
+test('裸的 413 给出可读提示，而不是 JSON 解析失败', () => {
+  assert.throws(() => readApiResult(413, 'length limit exceeded'), /请求体过大 \(413\)/);
+  assert.throws(() => readApiResult(413, ''), /请求体过大 \(413\)/);
   assert.throws(
-    () => readApiResult(413, '{"ok":false,"error":"上传内容超过 64MB"}'),
-    /上传内容超过 64MB/,
+    () => readApiResult(413, '{"ok":false,"error":"请求体过大"}'),
+    /请求体过大/,
   );
 });
 

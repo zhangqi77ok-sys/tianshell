@@ -1,7 +1,5 @@
 /** 文件视图里和 DOM 无关的决定，方便锁住编辑、上传和权限。 */
 
-export const MAX_UPLOAD_BYTES = 64 * 1024 * 1024;
-
 export interface NamedSize {
   name: string;
   size: number;
@@ -47,7 +45,7 @@ export function remoteChildPath(dir: string, name: string): string | null {
   return `${base}/${trimmed}`;
 }
 
-/** 太大、名字不合法或同一批里重名的文件不送出。已存在的名字单独列出来等确认。 */
+/** 名字不合法或同一批里重名的文件不送出（不对文件大小设限）。已存在的名字单独列出来等确认。 */
 export function planUploads(dir: string, existingNames: readonly string[], files: readonly NamedSize[]): UploadPlan {
   const existing = new Set(existingNames);
   const seen = new Set<string>();
@@ -66,10 +64,6 @@ export function planUploads(dir: string, existingNames: readonly string[], files
       continue;
     }
     seen.add(file.name);
-    if (file.size > MAX_UPLOAD_BYTES) {
-      skipped.push({ name: file.name, reason: `${file.name} 超过 64MB，没有开始上传` });
-      continue;
-    }
     if (existing.has(file.name)) overwrite.push(file.name);
     send.push({ name: file.name, path });
   }

@@ -6160,7 +6160,7 @@ WARNING: This link could potentially be dangerous`)) {
         if (err instanceof Error && !(err instanceof SyntaxError)) throw err;
       }
     }
-    if (status === 413) throw new Error("\u4E0A\u4F20\u5185\u5BB9\u8D85\u8FC7 64MB");
+    if (status === 413) throw new Error("\u8BF7\u6C42\u4F53\u8FC7\u5927 (413)");
     throw new Error(body || `\u8BF7\u6C42\u5931\u8D25 (${status})`);
   }
   var webApi = {
@@ -6211,7 +6211,7 @@ WARNING: This link could potentially be dangerous`)) {
       method: "POST",
       body: JSON.stringify({ confirm: true })
     }),
-    syncAllMcp: () => apiRequest("/api/mcp/sync", {
+    syncAllMcp: () => apiRequest("/api/mcp/sync-all", {
       method: "POST",
       body: JSON.stringify({})
     }),
@@ -6724,7 +6724,6 @@ WARNING: This link could potentially be dangerous`)) {
   }
 
   // src/renderer/sftp-logic.ts
-  var MAX_UPLOAD_BYTES = 64 * 1024 * 1024;
   function editorSaveBlock(truncated) {
     return truncated ? "\u8FD9\u4E2A\u6587\u4EF6\u53EA\u6253\u5F00\u4E86\u524D\u9762\u4E00\u6BB5\uFF0C\u5199\u56DE\u4F1A\u622A\u6389\u540E\u9762\u7684\u5185\u5BB9" : null;
   }
@@ -6759,10 +6758,6 @@ WARNING: This link could potentially be dangerous`)) {
         continue;
       }
       seen.add(file.name);
-      if (file.size > MAX_UPLOAD_BYTES) {
-        skipped.push({ name: file.name, reason: `${file.name} \u8D85\u8FC7 64MB\uFF0C\u6CA1\u6709\u5F00\u59CB\u4E0A\u4F20` });
-        continue;
-      }
       if (existing.has(file.name)) overwrite.push(file.name);
       send.push({ name: file.name, path });
     }

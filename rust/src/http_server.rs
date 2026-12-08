@@ -7,12 +7,12 @@ use std::thread::JoinHandle;
 use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, FromRequestParts, Path as IdPath, Query, RawQuery, State};
 use axum::http::request::Parts;
-use axum::http::{HeaderMap, HeaderValue, Request, StatusCode};
-use axum::middleware::{from_fn, Next};
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use bytes::Bytes;
+use futures_util::StreamExt;
 use rand::RngCore;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -28,13 +28,18 @@ use crate::mcp::{tool_names, McpHandler, WorkbenchMcp};
 use crate::mcp_http::{self, TokenQuery};
 use crate::paths::resolve_data_dir;
 use crate::runtime::{self, remove_runtime, write_runtime};
-use crate::sftp::{self, chmod, list_dir, mkdir, read_text_limited, remove_path, rename, write_bytes};
+use crate::sftp::{self, chmod, list_dir, mkdir, read_text_limited, remove_path, rename, write_stream};
 use crate::ssh::resolve_targets;
 use crate::state::{lock, AppState, SseHub};
 use crate::store::{HostStore, SettingsStore, SnippetStore, TunnelStore};
 use crate::tunnel::TunnelManager;
 use crate::util::{hex_encode, restrict_user_dir, restrict_user_file};
 use crate::vault::load_or_create_master_key;
+
+const JSON_API_BODY_LIMIT: usize = 16 * 1024 * 1024;
+const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(100);
+const UPLOAD_STREAM_BUFFER_CHUNKS: usize = 16;
+const UPLOAD_CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(200);
 
 pub struct ServerOptions {
     pub data_dir: Option<PathBuf>,
@@ -255,42 +260,53 @@ fn router(state: AppState) -> Router {
         .route("/api/downloads/:id", get(redeem_download))
         .route("/api/mcp/cursor", post(write_cursor_mcp))
         .route("/api/mcp/sync-all", post(sync_all_mcp))
-        .route("/api/sessions/:id/sftp/upload", post(sftp_upload))
+        // SFTP 上传走 O(1) 内存流式管道，单独禁用请求体体积上限，支持任意大小文件上传。
+        .route(
+            "/api/sessions/:id/sftp/upload",
+            post(sftp_upload).layer(DefaultBodyLimit::disable()),
+        )
         .route("/api/transfers/:id/cancel", post(cancel_transfer))
         .route("/api/mcp", get(mcp_info))
         .fallback(fallback)
-        .layer(DefaultBodyLimit::max(sftp::MAX_UPLOAD_BYTES))
-        .layer(from_fn(friendly_upload_limit))
+        .layer(DefaultBodyLimit::max(JSON_API_BODY_LIMIT))
         .with_state(state)
 }
 
-fn is_sftp_upload(path: &str) -> bool {
-    let mut parts = path.split('/').filter(|part| !part.is_empty());
-    parts.next() == Some("api")
-        && parts.next() == Some("sessions")
-        && parts.next().is_some()
-        && parts.next() == Some("sftp")
-        && parts.next() == Some("upload")
-        && parts.next().is_none()
+/// 将异步 HTTP 数据流桥接为阻塞 `std::io::Read`，配合有界通道实现自动背压与恒定内存占用。
+struct ChannelReader {
+    rx: tokio::sync::mpsc::Receiver<Result<Bytes, std::io::Error>>,
+    current: Bytes,
+    pos: usize,
 }
 
-async fn friendly_upload_limit(request: Request<Body>, next: Next) -> Response {
-    let upload = is_sftp_upload(request.uri().path());
-    let declared = request
-        .headers()
-        .get(axum::http::header::CONTENT_LENGTH)
-        .and_then(|value| value.to_str().ok());
-    if upload && sftp::declared_length_too_big(declared) {
-        return json_err(StatusCode::PAYLOAD_TOO_LARGE, sftp::UPLOAD_TOO_BIG_MESSAGE);
+impl ChannelReader {
+    fn new(rx: tokio::sync::mpsc::Receiver<Result<Bytes, std::io::Error>>) -> Self {
+        Self {
+            rx,
+            current: Bytes::new(),
+            pos: 0,
+        }
     }
-    rewrite_upload_limit(upload, next.run(request).await)
 }
 
-fn rewrite_upload_limit(upload: bool, response: Response) -> Response {
-    if upload && response.status() == StatusCode::PAYLOAD_TOO_LARGE {
-        json_err(StatusCode::PAYLOAD_TOO_LARGE, sftp::UPLOAD_TOO_BIG_MESSAGE)
-    } else {
-        response
+impl Read for ChannelReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        while self.pos >= self.current.len() {
+            match self.rx.blocking_recv() {
+                Some(Ok(chunk)) if chunk.is_empty() => continue,
+                Some(Ok(chunk)) => {
+                    self.current = chunk;
+                    self.pos = 0;
+                }
+                Some(Err(err)) => return Err(err),
+                None => return Ok(0),
+            }
+        }
+        let avail = &self.current[self.pos..];
+        let n = avail.len().min(buf.len());
+        buf[..n].copy_from_slice(&avail[..n]);
+        self.pos += n;
+        Ok(n)
     }
 }
 
@@ -751,6 +767,7 @@ async fn stream_file_download(state: AppState, id: String, remote: String) -> Re
             }
             let mut buf = [0u8; 32_768];
             let mut sent = 0u64;
+            let mut last_emit = Instant::now() - PROGRESS_EMIT_INTERVAL;
             loop {
                 if cancel.load(Ordering::Relaxed) {
                     abort_download_stream(&chunk_tx, "用户已取消下载");
@@ -765,7 +782,10 @@ async fn stream_file_download(state: AppState, id: String, remote: String) -> Re
                 if chunk_tx.blocking_send(Ok(Bytes::copy_from_slice(&buf[..n]))).is_err() {
                     return Ok(());
                 }
-                hub_job.broadcast(json!({"type": "transfer:progress", "task": transfer_task(&tid_job, &session_job, "download", &fname_job, &remote_job, sent, total_size, "running", None)}));
+                if last_emit.elapsed() >= PROGRESS_EMIT_INTERVAL {
+                    hub_job.broadcast(json!({"type": "transfer:progress", "task": transfer_task(&tid_job, &session_job, "download", &fname_job, &remote_job, sent, total_size, "running", None)}));
+                    last_emit = Instant::now();
+                }
             }
             hub_job.broadcast(json!({"type": "transfer:progress", "task": transfer_task(&tid_job, &session_job, "download", &fname_job, &remote_job, sent, total_size.max(sent).max(1), "done", None)}));
             Ok(())
@@ -854,6 +874,7 @@ async fn stream_archive_download(state: AppState, id: String, remote: String) ->
             let mut stderr = String::new();
             let mut sent = 0u64;
             let mut started = false;
+            let mut last_emit = Instant::now() - PROGRESS_EMIT_INTERVAL;
             loop {
                 if cancel.load(Ordering::Relaxed) {
                     session.set_blocking(true);
@@ -882,10 +903,13 @@ async fn stream_archive_download(state: AppState, id: String, remote: String) ->
                             session.set_blocking(true);
                             return Ok(());
                         }
-                        hub_job.broadcast(json!({
-                            "type": "transfer:progress",
-                            "task": transfer_task(&tid_job, &session_job, "download", &fname_job, &remote_job, sent, 0, "running", None)
-                        }));
+                        if last_emit.elapsed() >= PROGRESS_EMIT_INTERVAL {
+                            hub_job.broadcast(json!({
+                                "type": "transfer:progress",
+                                "task": transfer_task(&tid_job, &session_job, "download", &fname_job, &remote_job, sent, 0, "running", None)
+                            }));
+                            last_emit = Instant::now();
+                        }
                     }
                     Err(err) if err.kind() == ErrorKind::WouldBlock => {}
                     Err(err) => {
@@ -975,62 +999,136 @@ async fn stream_archive_download(state: AppState, id: String, remote: String) ->
     }
 }
 
+/// 将 HTTP 上传体异步拉取并泵入有界通道，取消时显式注入错误防止下游误判为正常 EOF。
+fn spawn_upload_feeder(body: Body, cancel: Arc<AtomicBool>) -> (tokio::task::JoinHandle<()>, ChannelReader) {
+    let (chunk_tx, chunk_rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(UPLOAD_STREAM_BUFFER_CHUNKS);
+    let handle = tokio::spawn(async move {
+        let mut stream = body.into_data_stream();
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                let _ = chunk_tx
+                    .send(Err(std::io::Error::new(ErrorKind::Interrupted, "上传已取消")))
+                    .await;
+                break;
+            }
+            match tokio::time::timeout(UPLOAD_CANCEL_POLL_INTERVAL, stream.next()).await {
+                Err(_) => continue,
+                Ok(None) => break,
+                Ok(Some(item)) => {
+                    let mapped = item.map_err(|err| std::io::Error::new(ErrorKind::BrokenPipe, err.to_string()));
+                    if chunk_tx.send(mapped).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+    (handle, ChannelReader::new(chunk_rx))
+}
+
+struct UploadTaskMeta {
+    session_id: String,
+    remote_path: String,
+    filename: String,
+    tid: String,
+    total_hint: u64,
+}
+
+fn execute_sftp_upload(
+    state: AppState,
+    meta: UploadTaskMeta,
+    mut reader: ChannelReader,
+    cancel: Arc<AtomicBool>,
+) -> Result<(String, u64), String> {
+    let hub = state.hub.clone();
+    hub.broadcast(json!({
+        "type": "transfer:progress",
+        "task": transfer_task(&meta.tid, &meta.session_id, "upload", &meta.filename, &meta.remote_path, 0, meta.total_hint, "running", None)
+    }));
+    let hub_job = hub.clone();
+    let session_job = meta.session_id.clone();
+    let remote_job = meta.remote_path.clone();
+    let fname_job = meta.filename.clone();
+    let tid_job = meta.tid.clone();
+    let total_hint = meta.total_hint;
+    let outcome = with_ssh_unbounded(&state, &meta.session_id, move |session| {
+        let mut last_emit = Instant::now() - PROGRESS_EMIT_INTERVAL;
+        write_stream(session, &remote_job, &mut reader, total_hint, |sent, total| {
+            if cancel.load(Ordering::Relaxed) {
+                return false;
+            }
+            if last_emit.elapsed() >= PROGRESS_EMIT_INTERVAL {
+                hub_job.broadcast(json!({
+                    "type": "transfer:progress",
+                    "task": transfer_task(&tid_job, &session_job, "upload", &fname_job, &remote_job, sent, total, "running", None)
+                }));
+                last_emit = Instant::now();
+            }
+            true
+        })
+        .map_err(|err| err.to_string())
+    });
+    match &outcome {
+        Ok(written) => {
+            let done_total = meta.total_hint.max(*written);
+            hub.broadcast(json!({
+                "type": "transfer:progress",
+                "task": transfer_task(&meta.tid, &meta.session_id, "upload", &meta.filename, &meta.remote_path, *written, done_total, "done", None)
+            }));
+        }
+        Err(err) => {
+            let status = if err.contains("取消") { "cancelled" } else { "error" };
+            hub.broadcast(json!({
+                "type": "transfer:progress",
+                "task": transfer_task(&meta.tid, &meta.session_id, "upload", &meta.filename, &meta.remote_path, 0, meta.total_hint, status, Some(err.clone()))
+            }));
+        }
+    }
+    lock(&state.transfers).remove(&meta.tid);
+    outcome.map(|written| (meta.tid, written))
+}
+
 async fn sftp_upload(
     _auth: Authed,
     State(state): State<AppState>,
     IdPath(id): IdPath<String>,
     Query(query): Query<PathQuery>,
-    body: Bytes,
+    headers: HeaderMap,
+    body: Body,
 ) -> Response {
     let remote = query.path.unwrap_or_default();
     if remote.is_empty() {
         return json_err(StatusCode::BAD_REQUEST, "缺少 path 参数");
     }
-    if sftp::upload_too_big(body.len()) {
-        return json_err(StatusCode::PAYLOAD_TOO_LARGE, sftp::UPLOAD_TOO_BIG_MESSAGE);
+    // 启动流式转发前先确认会话有效且为 SSH，避免白白读取整段上传流。
+    match state.hub.host_id(&id) {
+        Ok(Some(_)) => {}
+        Ok(None) => return json_err(StatusCode::BAD_REQUEST, "会话未连接到 SSH 主机"),
+        Err(err) => return json_err(StatusCode::BAD_REQUEST, err),
     }
-    let filename = base_name(&remote);
+    let total_hint = headers
+        .get(axum::http::header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .or(query.total)
+        .unwrap_or(0);
     let tid = Uuid::new_v4().to_string();
     let cancel = Arc::new(AtomicBool::new(false));
     lock(&state.transfers).insert(tid.clone(), cancel.clone());
-    let hub = state.hub.clone();
-    let bytes = body.to_vec();
-    let session_id = id.clone();
-    let remote_path = remote.clone();
-    let fname = filename.clone();
-    let tid_progress = tid.clone();
-    let state_for_task = state.clone();
-    let result = block(move || {
-        let total = bytes.len() as u64;
-        hub.broadcast(json!({"type": "transfer:progress", "task": transfer_task(&tid_progress, &session_id, "upload", &fname, &remote_path, 0, total, "running", None)}));
-        let hub_job = hub.clone();
-        let session_job = session_id.clone();
-        let remote_job = remote_path.clone();
-        let fname_job = fname.clone();
-        let tid_job = tid_progress.clone();
-        let outcome = with_ssh_unbounded(&state_for_task, &session_id, move |session| {
-            write_bytes(session, &remote_job, &bytes, |sent, total| {
-                if cancel.load(Ordering::Relaxed) {
-                    return false;
-                }
-                hub_job.broadcast(json!({"type": "transfer:progress", "task": transfer_task(&tid_job, &session_job, "upload", &fname_job, &remote_job, sent, total, "running", None)}));
-                true
-            })
-            .map_err(|err| err.to_string())
-        });
-        match &outcome {
-            Ok(()) => hub.broadcast(json!({"type": "transfer:progress", "task": transfer_task(&tid_progress, &session_id, "upload", &fname, &remote_path, total, total, "done", None)})),
-            Err(err) => {
-                let status = if err.contains("取消") { "cancelled" } else { "error" };
-                hub.broadcast(json!({"type": "transfer:progress", "task": transfer_task(&tid_progress, &session_id, "upload", &fname, &remote_path, 0, total, status, Some(err.clone()))}));
-            }
-        }
-        lock(&state_for_task.transfers).remove(&tid_progress);
-        outcome.map(|_| tid_progress)
-    })
-    .await;
+    let (feeder, reader) = spawn_upload_feeder(body, cancel.clone());
+    let meta = UploadTaskMeta {
+        session_id: id,
+        filename: base_name(&remote),
+        remote_path: remote,
+        tid,
+        total_hint,
+    };
+    let cancel_worker = cancel.clone();
+    let result = block(move || execute_sftp_upload(state, meta, reader, cancel_worker)).await;
+    cancel.store(true, Ordering::Relaxed);
+    feeder.abort();
     match result {
-        Ok(tid) => json_ok(json!({"tid": tid})),
+        Ok((tid, written)) => json_ok(json!({"tid": tid, "bytes": written})),
         Err(err) => json_err(StatusCode::BAD_REQUEST, err),
     }
 }
@@ -1161,6 +1259,8 @@ struct PathQuery {
     path: Option<String>,
     /// 只用来拒绝把长期令牌放进下载地址。不要记录、不要写回响应。
     token: Option<String>,
+    /// 前端流式上传时可选声明的文件总大小（用于进度条展示，不作上限拦截）。
+    total: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1448,27 +1548,45 @@ fn launch_browser(url: &str) {
 mod tests {
     use super::*;
 
-    #[test]
-    fn upload_route_is_the_only_path_that_gets_the_size_message() {
-        assert!(is_sftp_upload("/api/sessions/abc/sftp/upload"));
-        assert!(!is_sftp_upload("/api/sessions/abc/sftp/upload/extra"));
-        assert!(!is_sftp_upload("/api/sessions/abc/sftp/list"));
-        assert!(!is_sftp_upload("/api/hosts"));
-    }
-
     #[tokio::test]
-    async fn plain_body_limit_becomes_the_upload_message() {
-        let plain = (StatusCode::PAYLOAD_TOO_LARGE, "length limit exceeded").into_response();
-        let rewritten = rewrite_upload_limit(true, plain);
-        assert_eq!(rewritten.status(), StatusCode::PAYLOAD_TOO_LARGE);
-        let bytes = axum::body::to_bytes(rewritten.into_body(), 1024).await.unwrap();
-        let text = String::from_utf8(bytes.to_vec()).unwrap();
-        assert!(text.contains(sftp::UPLOAD_TOO_BIG_MESSAGE));
-        assert!(!text.contains("length limit exceeded"));
+    async fn channel_reader_streams_multi_chunks_and_propagates_errors() {
+        let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(4);
+        tx.send(Ok(Bytes::from_static(b"hello-"))).await.unwrap();
+        tx.send(Ok(Bytes::new())).await.unwrap();
+        tx.send(Ok(Bytes::from_static(b"streaming-world"))).await.unwrap();
+        drop(tx);
 
-        let ok = (StatusCode::OK, Json(json!({"ok": true}))).into_response();
-        let kept = rewrite_upload_limit(false, ok);
-        assert_eq!(kept.status(), StatusCode::OK);
+        let collected = tokio::task::spawn_blocking(move || {
+            let mut reader = ChannelReader::new(rx);
+            let mut buf = [0u8; 4];
+            let mut out = Vec::new();
+            loop {
+                let n = reader.read(&mut buf).unwrap();
+                if n == 0 {
+                    break;
+                }
+                out.extend_from_slice(&buf[..n]);
+            }
+            out
+        })
+        .await
+        .unwrap();
+        assert_eq!(collected, b"hello-streaming-world");
+
+        let (err_tx, err_rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(2);
+        err_tx
+            .send(Err(std::io::Error::new(ErrorKind::BrokenPipe, "client aborted")))
+            .await
+            .unwrap();
+        drop(err_tx);
+        let read_err = tokio::task::spawn_blocking(move || {
+            let mut reader = ChannelReader::new(err_rx);
+            let mut buf = [0u8; 8];
+            reader.read(&mut buf)
+        })
+        .await
+        .unwrap();
+        assert_eq!(read_err.unwrap_err().kind(), ErrorKind::BrokenPipe);
     }
 
     #[test]

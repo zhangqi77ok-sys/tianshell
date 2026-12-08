@@ -54,20 +54,19 @@ test('上传路径停在当前目录里', () => {
   assert.equal(remoteChildPath('/tmp', ''), null);
 });
 
-test('上传计划拒绝超限和坏名字，并指出会覆盖的文件', () => {
+test('上传计划放行任意大小文件，拒绝坏名字和重名，并指出会覆盖的文件', () => {
   const plan = planUploads('/data', ['keep.txt', 'old.txt'], [
     { name: 'new.txt', size: 12 },
     { name: 'old.txt', size: 4 },
-    { name: 'big.bin', size: 64 * 1024 * 1024 + 1 },
+    { name: 'big.iso', size: 5 * 1024 * 1024 * 1024 },
     { name: '../x', size: 1 },
     { name: 'new.txt', size: 3 },
   ]);
-  assert.deepEqual(plan.send.map((item) => item.path), ['/data/new.txt', '/data/old.txt']);
+  assert.deepEqual(plan.send.map((item) => item.path), ['/data/new.txt', '/data/old.txt', '/data/big.iso']);
   assert.deepEqual(plan.overwrite, ['old.txt']);
-  assert.equal(plan.skipped.length, 3);
-  assert.match(plan.skipped[0].reason, /64MB/);
-  assert.match(plan.skipped[1].reason, /斜杠/);
-  assert.match(plan.skipped[2].reason, /重名/);
+  assert.equal(plan.skipped.length, 2);
+  assert.match(plan.skipped[0].reason, /斜杠/);
+  assert.match(plan.skipped[1].reason, /重名/);
 });
 
 test('权限只接受三位或四位八进制', () => {

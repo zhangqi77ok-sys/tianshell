@@ -73,7 +73,7 @@ jobs:
             "## TianShell $tag AI Agent 能力飞跃、安全加固与稳定性全面升级",
             '',
             '### AI Agent 核心能力升级（44 个 MCP 工具）',
-            '- **大文件与整目录流式直传 (`sftp_transfer`)**：本地文件系统 ↔ 远端 SFTP 按 64KB 分块直传，绕开 LLM 上下文与 base64 限制，不阻塞界面侧通道；自动跳过符号链接、首 4KB 私钥头拦截、原子临时文件落盘替换、支持 `overwrite`/`max_bytes`/`max_files` 安全上限。',
+            '- **不限大小流式上传下载与目录直传 (`sftp_transfer`)**：Web SFTP 上传升级为 O(1) 内存流式管道（取消 64MB 上限，支持任意大小文件上传/下载与 100ms 进度节流及取消防误提交）；MCP `sftp_transfer`/`sftp_download`/`sftp_upload` 默认不限文件大小与文件数，按 64KB 分块直传、自动跳过软链、拦截私钥头并原子替换落盘。',
             '- **MCP SSH 连接复用与空闲连接池**：短耗时 SFTP 与监控工具优先复用已打开标签的独立 `SideSsh` 侧通道，无标签时走空闲池（TTL 60s / 容量 16 / 跳板链键隔离），复用断线自动重拨重试 1 次，超时命令不重试防止重复执行。',
             '- **远端探索套件**：`sftp_read` 支持行范围 (`start_line`/`end_line`)、`tail_lines` 与行号显示；`sftp_list` 支持 `glob`/`kind` 过滤、排序与 `offset`/`limit` 分页；补齐 `sftp_stat`、`sftp_rename`、`sftp_chmod`（严格八进制校验）、`sftp_delete`（非空目录需 `recursive=true`）；新增只读 `remote_grep`（优先 `rg` 回退 `grep -rnHI`）与 `remote_find`。',
             '- **长任务与终端交互增强**：`poll_command` 支持 `cursor` 增量输出 `delta`/`nextCursor` 与 `waitingForInput` 交互阻塞探测（密码/确认/分页器）；`run_command`/`start_command` 支持 `cwd`、`non_interactive`（禁用分页器）与 `isolate`（防干扰独立连接）；`write_terminal` 支持结构化 `keys` 按键序列（`Ctrl+C`/`Tab`/`Up`/`Enter`/`Escape` 等）。',

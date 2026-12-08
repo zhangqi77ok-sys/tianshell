@@ -16,8 +16,7 @@ use crate::redact::{contains_secret, redact_secrets};
 use crate::screen::{parse_exec_cwd, strip_exec_cwd, wrap_exec};
 use crate::sftp::{
     self, parse_octal_mode, read_bytes_limited, remove_path_guarded, stat_entry,
-    transfer_download_path, transfer_upload_path, TransferOptions, DEFAULT_TRANSFER_MAX_BYTES,
-    DEFAULT_TRANSFER_MAX_FILES, HARD_TRANSFER_MAX_BYTES, HARD_TRANSFER_MAX_FILES,
+    transfer_download_path, transfer_upload_path, TransferOptions,
 };
 use crate::ssh::{
     exec_command, parse_host_probe_output, resolve_targets, select_batch_hosts, truncate_output,
@@ -440,9 +439,15 @@ impl McpHandler {
     pub(crate) fn tool_sftp_download(&self, args: Value) -> Result<Value, String> {
         let host = text_arg(&args, "host").ok_or("缺少 host 参数")?;
         let path = text_arg(&args, "path").ok_or("缺少 path 参数")?;
-        let max_bytes = args.get("max_bytes").and_then(|v| v.as_u64()).unwrap_or(131_072).clamp(1, 262_144) as usize;
+        let max_bytes = args
+            .get("max_bytes")
+            .and_then(|v| v.as_u64())
+            .filter(|n| *n > 0)
+            .map(|n| usize::try_from(n).unwrap_or(usize::MAX));
+        // 仅明确限制为小文件读取时复用标签侧通道，不限大小/大文件走独立连接池避免触发 30s 侧通道超时或阻塞界面。
+        let prefer_side = max_bytes.is_some_and(|n| n <= 262_144);
         let remote_path = path.clone();
-        let ((bytes, truncated), conn_source) = self.with_host_ssh(&host, true, move |session| {
+        let ((bytes, truncated), conn_source) = self.with_host_ssh(&host, prefer_side, move |session| {
             read_bytes_limited(session, &remote_path, max_bytes)
                 .map_err(|err| SshOpError::from_sftp("SFTP 下载错误", err))
         })?;
@@ -463,15 +468,13 @@ impl McpHandler {
         let path = text_arg(&args, "path").ok_or("缺少 path 参数")?;
         let encoded = args.get("content_base64").or_else(|| args.get("contentBase64")).and_then(|v| v.as_str()).ok_or("缺少 content_base64")?;
         let bytes = base64::engine::general_purpose::STANDARD.decode(encoded).map_err(|_| "content_base64 不是合法的 base64".to_string())?;
-        if bytes.len() > 524_288 {
-            return Err("内容超过 512KB 上限，大文件请改用 sftp_transfer".into());
-        }
         if bytes_look_like_key(&bytes) {
             return Err("拒绝写入私钥内容".into());
         }
         let byte_len = bytes.len();
+        let prefer_side = byte_len <= 524_288;
         let remote_path = path.clone();
-        let (_, conn_source) = self.with_host_ssh(&host, true, move |session| {
+        let (_, conn_source) = self.with_host_ssh(&host, prefer_side, move |session| {
             sftp::write_bytes(session, &remote_path, &bytes, |_, _| true)
                 .map_err(|err| SshOpError::from_sftp("SFTP 上传错误", err))
         })?;
@@ -508,16 +511,12 @@ impl McpHandler {
             .map_err(|err| err.to_string())?;
         let opts = TransferOptions {
             overwrite: args.get("overwrite").and_then(|v| v.as_bool()).unwrap_or(true),
-            max_bytes: args
-                .get("max_bytes")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(DEFAULT_TRANSFER_MAX_BYTES)
-                .clamp(1, HARD_TRANSFER_MAX_BYTES),
+            max_bytes: args.get("max_bytes").and_then(|v| v.as_u64()).filter(|n| *n > 0),
             max_files: args
                 .get("max_files")
                 .and_then(|v| v.as_u64())
-                .unwrap_or(DEFAULT_TRANSFER_MAX_FILES as u64)
-                .clamp(1, HARD_TRANSFER_MAX_FILES as u64) as usize,
+                .filter(|n| *n > 0)
+                .map(|n| usize::try_from(n).unwrap_or(usize::MAX)),
         };
         let (report, conn_source) = self.with_host_ssh(&host, false, move |session| {
             let res = if is_upload {
