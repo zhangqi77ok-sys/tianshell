@@ -80,7 +80,8 @@ jobs:
             '- **软件自动更新（弹窗说明 / 忽略 / 一键静默安装重启）**：启动后后台自动检查 GitHub Releases 最新版本（亦可在顶栏「更多 -> 检查更新」手动触发），发现新版本即弹出与工作台暗黑/浅色主题一致的更新窗口，展示版本对比与更新内容；点击「忽略」将持久化记住该版本并继续使用当前版本，点击「立即更新」自动流式下载官方安装包（实时展示百分比与速率、支持随时取消），通过 URL 白名单 + 大小 + PE 文件头 + SHA-256 完整性校验后脱离进程树执行静默覆盖安装并自动重启至新版本（100% 保留所有主机与凭据配置）。',
             '- **不限大小高速并发上传下载、原生暗黑传输中心与自定义下载目录 (`sftp_transfer` / Web SFTP)**：传输任务全面切至独立 `TransferPool` 连接池（彻底解放 `SideSsh`，传 10GB 文件时目录浏览、监控与并发任务零阻塞）；自适应大窗口（256KB→2MB/4MB）+ 滑动补水流水线，`>= 64MB` 大文件自动启用 4 路并行分段传输；Web 下载直落本地磁盘彻底消除 WebView2 白色原生下载浮窗，新增顶栏右上角毛玻璃暗黑/浅色主题自适应「传输中心」浮层（`全部 / 下载 / 上传` 分类、实时总速率/ETA/并行徽章、完成后一键打开文件与定位所在文件夹、单条取消/全部取消/失败续传重试）与设置页/浮层双向同步「下载存放目录」（支持系统原生目录选择器），同步补齐文件夹上传/拖拽递归、多选批量 `.tar.gz`/`.tar` 下载/删除与 NSIS 静默覆盖安装进程检测修复。',
             '',
-            '### AI Agent 核心能力（44 个 MCP 工具）',
+            '### AI Agent 核心能力（45 个 MCP 工具）',
+            '- **AI 一键添加主机 (`add_host`)**：当您在对话中提供服务器地址、账号与密码/私钥路径时，AI 可直接调用 `add_host` 将主机加密写入 TianShell 主机列表并实时同步左侧列表；严格仅允许新增（拒绝覆盖已有别名）、受 `mcpPolicy`（`paused`/`readonly` 拦截）与同 `host:port` 的 `ai:deny`/`ai:readonly` 隔离护栏约束，私钥支持 `private_key_path` 由后端直读加密（明文不进上下文），并支持可选 `group` 自动归组与 `test_connection` 连通预检。',
             '- **MCP SSH 连接复用与空闲连接池**：短耗时 SFTP 与监控工具优先复用已打开标签的独立 `SideSsh` 侧通道，无标签时走空闲池（TTL 60s / 容量 16 / 跳板链键隔离），复用断线自动重拨重试 1 次，超时命令不重试防止重复执行。',
             '- **远端探索套件**：`sftp_read` 支持行范围 (`start_line`/`end_line`)、`tail_lines` 与行号显示；`sftp_list` 支持 `glob`/`kind` 过滤、排序与 `offset`/`limit` 分页；补齐 `sftp_stat`、`sftp_rename`、`sftp_chmod`（严格八进制校验）、`sftp_delete`（非空目录需 `recursive=true`）；新增只读 `remote_grep`（优先 `rg` 回退 `grep -rnHI`）与 `remote_find`。',
             '- **长任务与终端交互增强**：`poll_command` 支持 `cursor` 增量输出 `delta`/`nextCursor` 与 `waitingForInput` 交互阻塞探测（密码/确认/分页器）；`run_command`/`start_command` 支持 `cwd`、`non_interactive`（禁用分页器）与 `isolate`（防干扰独立连接）；`write_terminal` 支持结构化 `keys` 按键序列（`Ctrl+C`/`Tab`/`Up`/`Enter`/`Escape` 等）。',
@@ -96,7 +97,7 @@ jobs:
             '- SFTP「在终端打开当前目录」改为单引号安全转义并仅发送至当前激活标签；密码/口令提示行跳过命令历史；临时私钥释放前覆写零再删除；`SideSsh` 侧通道新增 20s 定时 Keepalive 防 NAT 断连。',
             '',
             '### SSH、协议、隧道与桌面体验',
-            '- Streamable HTTP 过期 Mcp-Session-Id 返 404、非法 JSON 返 400、旧版 SSE post_message 异步返 202、未知方法返 -32601；全部 44 个 MCP 工具均带 MCP 2025 Tool Annotations；`runtime.json` 原子写入；`tianshell-mcp --attach` 读超时 180s 支持断连热重连。',
+            '- Streamable HTTP 过期 Mcp-Session-Id 返 404、非法 JSON 返 400、旧版 SSE post_message 异步返 202、未知方法返 -32601；全部 45 个 MCP 工具均带 MCP 2025 Tool Annotations；`runtime.json` 原子写入；`tianshell-mcp --attach` 读超时 180s 支持断连热重连。',
             '- 支持域名 DNS 解析、30s Keepalive；跳板机重构为单线程非阻塞转发，修复 `exec_command` 双流死锁；修复 PowerShell 退出码与负退出码解析、UTF-8 增量解码、大文件流式传输解绑 30s 超时、隧道僵尸清理与解限速、Windows 快捷键与 WebView2 缓存目录隔离。'
           ) -join "`n"
 

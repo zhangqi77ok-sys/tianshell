@@ -20,8 +20,8 @@ use crate::sftp::{
     TransferOptions,
 };
 use crate::ssh::{
-    exec_command, parse_host_probe_output, resolve_targets, select_batch_hosts, truncate_output,
-    HOST_PROBE_COMMAND,
+    connect_chain, exec_command, parse_host_probe_output, resolve_targets, select_batch_hosts,
+    truncate_output, SshTarget, HOST_PROBE_COMMAND,
 };
 use crate::state::lock;
 use crate::terminal::{format_route_error, is_local_host, route_run_smart, SmartRoute};
@@ -31,6 +31,7 @@ use crate::types::HostRecord;
 const OUTPUT_LIMIT: usize = 200_000;
 const MAX_BATCH_HOSTS: usize = 32;
 const BATCH_PER_HOST_OUTPUT_LIMIT: usize = 16_384;
+const MAX_LOCAL_PRIVATE_KEY_BYTES: u64 = 128 * 1024;
 
 impl McpHandler {
     pub(crate) fn tool_run_command(&self, args: Value) -> Result<Value, String> {
@@ -386,6 +387,111 @@ impl McpHandler {
             return Ok(tool_text(json_text(&json!({})), false));
         };
         Ok(tool_text(json_text(&json!(lock(settings).get())), false))
+    }
+
+    pub(crate) fn tool_add_host(&self, args: Value) -> Result<Value, String> {
+        if text_arg(&args, "id").is_some() {
+            return Err("add_host 仅支持新增主机，不支持修改或覆盖已有主机".into());
+        }
+        let alias = text_arg(&args, "alias").ok_or("缺少 alias（主机别名）")?;
+        let host = text_arg(&args, "host").ok_or("缺少 host（服务器地址）")?;
+        let username = text_arg(&args, "username").ok_or("缺少 username（登录用户名）")?;
+        validate_add_host_identity(&alias, &host, &username)?;
+        let port = parse_optional_port(&args)?;
+        let (auth_type, secret, passphrase) = resolve_add_host_credentials(&args)?;
+        let notes = parse_optional_safe_notes(&args)?;
+        let raw_tags = parse_optional_tags(&args);
+        let group_query = text_arg(&args, "group")
+            .or_else(|| text_arg(&args, "group_id"))
+            .or_else(|| text_arg(&args, "groupId"));
+        let jump_query = text_arg(&args, "jump_host").or_else(|| text_arg(&args, "jumpHost"));
+        let test_conn = args
+            .get("test_connection")
+            .or_else(|| args.get("testConnection"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+
+        let (jump_id, jump_chain, mut inherit_readonly) = {
+            let hosts = lock(&self.hosts);
+            check_add_host_guards(&hosts, &alias, &host, port)?;
+            let readonly = has_readonly_match(&hosts, &host, port);
+            let (jid, jchain) = match jump_query.as_deref() {
+                Some(q) => resolve_safe_jump_host(&hosts, q, test_conn)?,
+                None => (None, Vec::new()),
+            };
+            (jid, jchain, readonly)
+        };
+
+        // 若请求连通性预检，在释放主机库锁后进行网络拨号，避免失败污染 hosts.json 或阻塞其它请求
+        let learned_fp = if test_conn {
+            let temp_id = format!("probe-{}", Uuid::new_v4());
+            let mut chain = jump_chain;
+            chain.push(SshTarget {
+                id: temp_id.clone(),
+                alias: alias.clone(),
+                host: host.clone(),
+                port,
+                username: username.clone(),
+                password: if auth_type == "password" { Some(secret.clone()) } else { None },
+                private_key: if auth_type == "privateKey" { Some(secret.clone()) } else { None },
+                passphrase: passphrase.clone(),
+                known_fingerprint: None,
+            });
+            let (_sess, learned) = connect_chain(&chain)
+                .map_err(|err| format!("SSH 连通性预检失败（未写入主机列表）: {err}"))?;
+            learned.into_iter().find(|(id, _)| id == &temp_id).map(|(_, fp)| fp)
+        } else {
+            None
+        };
+
+        let saved = {
+            let mut hosts = lock(&self.hosts);
+            // 二次复核避免并发写入窗口导致同名覆盖或绕过 ai:deny
+            check_add_host_guards(&hosts, &alias, &host, port)?;
+            if has_readonly_match(&hosts, &host, port) {
+                inherit_readonly = true;
+            }
+            let group_id = resolve_or_create_group(&mut hosts, group_query.as_deref())?;
+            let tags = merge_host_tags(raw_tags, inherit_readonly);
+            let mut draft = json!({
+                "alias": alias,
+                "host": host,
+                "port": port,
+                "username": username,
+                "authType": auth_type,
+                "secret": secret,
+                "tags": tags,
+            });
+            if let Some(phrase) = passphrase {
+                draft["passphrase"] = json!(phrase);
+            }
+            if let Some(gid) = group_id {
+                draft["groupId"] = json!(gid);
+            }
+            if let Some(jid) = jump_id {
+                draft["jumpHostId"] = json!(jid);
+            }
+            if let Some(note) = notes {
+                draft["notes"] = json!(note);
+            }
+            let public = hosts.save_draft(&draft).map_err(|err| err.to_string())?;
+            if let Some(fp) = learned_fp.filter(|s| !s.is_empty()) {
+                let _ = hosts.remember_fingerprint(&public.id, &fp);
+            }
+            public
+        };
+
+        if let Some(hub) = &self.terminals {
+            hub.broadcast(json!({"type": "catalog:changed", "kind": "hosts"}));
+        }
+        Ok(tool_text(
+            json_text(&json!({
+                "created": true,
+                "tested": test_conn,
+                "host": saved
+            })),
+            false,
+        ))
     }
 
     pub(crate) fn tool_set_host_note(&self, args: Value) -> Result<Value, String> {
@@ -1437,6 +1543,212 @@ fn find_rule<'a>(rules: &'a [crate::types::TunnelRule], args: &Value) -> Result<
         .iter()
         .find(|rule| rule.id == query || rule.name.eq_ignore_ascii_case(&query))
         .ok_or_else(|| format!("没有叫「{query}」的隧道规则"))
+}
+
+fn validate_add_host_identity(alias: &str, host: &str, username: &str) -> Result<(), String> {
+    if alias.chars().count() > 64 {
+        return Err("主机别名太长了（上限 64 字符）".into());
+    }
+    if host.chars().count() > 253 || host.chars().any(char::is_whitespace) {
+        return Err("主机地址格式无效（不能包含空格且不超过 253 字符）".into());
+    }
+    if username.chars().count() > 128 || username.chars().any(char::is_whitespace) {
+        return Err("用户名格式无效（不能包含空格且不超过 128 字符）".into());
+    }
+    Ok(())
+}
+
+fn parse_optional_port(args: &Value) -> Result<u16, String> {
+    match args.get("port") {
+        None | Some(Value::Null) => Ok(22),
+        Some(v) => {
+            let n = v.as_u64().ok_or("port 必须是 1 到 65535 的整数")?;
+            if (1..=65535).contains(&n) {
+                Ok(n as u16)
+            } else {
+                Err("port 必须是 1 到 65535 的整数".into())
+            }
+        }
+    }
+}
+
+fn resolve_add_host_credentials(args: &Value) -> Result<(&'static str, String, Option<String>), String> {
+    let key_path = text_arg(args, "private_key_path").or_else(|| text_arg(args, "privateKeyPath"));
+    let raw_key = args
+        .get("private_key")
+        .or_else(|| args.get("privateKey"))
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+        .filter(|s| !s.trim().is_empty());
+    let explicit_auth = text_arg(args, "auth_type").or_else(|| text_arg(args, "authType"));
+    let auth_type = match explicit_auth.as_deref() {
+        Some(a) if a.eq_ignore_ascii_case("password") => "password",
+        Some(a) if a.eq_ignore_ascii_case("privatekey") || a.eq_ignore_ascii_case("private_key") => "privateKey",
+        Some(_) => return Err("auth_type 仅支持 password 或 privateKey".into()),
+        None => {
+            if key_path.is_some() || raw_key.is_some() {
+                "privateKey"
+            } else {
+                "password"
+            }
+        }
+    };
+    if auth_type == "password" {
+        let password = args
+            .get("password")
+            .or_else(|| args.get("secret"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if password.trim().is_empty() {
+            return Err("密码认证必须提供 password".into());
+        }
+        return Ok(("password", password.to_string(), None));
+    }
+    let key_content = if let Some(path) = key_path {
+        read_local_private_key_file(&path)?
+    } else if let Some(key) = raw_key {
+        key
+    } else if let Some(sec) = args.get("secret").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) {
+        sec.to_string()
+    } else {
+        return Err("私钥认证必须提供 private_key_path 或 private_key".into());
+    };
+    if !key_content.contains("PRIVATE KEY") {
+        return Err("私钥需要是 OpenSSH 或 PEM 格式（内容需包含 PRIVATE KEY）".into());
+    }
+    let passphrase = args
+        .get("passphrase")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_string);
+    Ok(("privateKey", key_content, passphrase))
+}
+
+fn read_local_private_key_file(raw_path: &str) -> Result<String, String> {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return Err("private_key_path 无效".into());
+    }
+    let resolved = if let Some(rest) = trimmed.strip_prefix("~/").or_else(|| trimmed.strip_prefix("~\\")) {
+        dirs::home_dir()
+            .ok_or("无法解析用户主目录以展开 ~")?
+            .join(rest)
+    } else {
+        std::path::PathBuf::from(trimmed)
+    };
+    let meta = std::fs::metadata(&resolved)
+        .map_err(|err| format!("无法读取本地私钥文件 {}: {err}", resolved.display()))?;
+    if !meta.is_file() {
+        return Err("private_key_path 必须指向普通文件".into());
+    }
+    if meta.len() == 0 || meta.len() > MAX_LOCAL_PRIVATE_KEY_BYTES {
+        return Err("本地私钥文件为空或超过 128KB 安全上限".into());
+    }
+    std::fs::read_to_string(&resolved)
+        .map_err(|err| format!("读取本地私钥文件失败（需为 UTF-8 PEM/OpenSSH 文本）: {err}"))
+}
+
+fn parse_optional_safe_notes(args: &Value) -> Result<Option<String>, String> {
+    let Some(raw) = args.get("notes").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    if contains_secret(raw) {
+        return Err("notes 中不能包含密码、私钥或令牌等敏感信息".into());
+    }
+    if raw.chars().count() > 2000 {
+        return Err("notes 太长了（上限 2000 字符）".into());
+    }
+    Ok(Some(raw.to_string()))
+}
+
+fn parse_optional_tags(args: &Value) -> Vec<String> {
+    args.get("tags")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// 新增主机核心安全守卫：禁止覆盖同名别名，且禁止通过换别名绕过同 host:port 存量主机的 ai:deny 隔离。
+fn check_add_host_guards(hosts: &crate::store::HostStore, alias: &str, host: &str, port: u16) -> Result<(), String> {
+    if hosts.list().iter().any(|h| h.alias.eq_ignore_ascii_case(alias)) {
+        return Err(format!("主机别名「{alias}」已存在；add_host 仅允许新增，不会覆盖已有主机。"));
+    }
+    if hosts.list().iter().any(|h| {
+        h.host.eq_ignore_ascii_case(host)
+            && h.port == port
+            && h.tags.iter().any(|t| t.eq_ignore_ascii_case("ai:deny"))
+    }) {
+        return Err(format!(
+            "目标 {host}:{port} 已存在于带有 ai:deny 标签的主机中，禁止通过 MCP 重复添加绕过隔离。"
+        ));
+    }
+    Ok(())
+}
+
+fn has_readonly_match(hosts: &crate::store::HostStore, host: &str, port: u16) -> bool {
+    hosts.list().iter().any(|h| {
+        h.host.eq_ignore_ascii_case(host)
+            && h.port == port
+            && h.tags.iter().any(|t| t.eq_ignore_ascii_case("ai:readonly"))
+    })
+}
+
+fn resolve_safe_jump_host(
+    hosts: &crate::store::HostStore,
+    query: &str,
+    need_chain: bool,
+) -> Result<(Option<String>, Vec<SshTarget>), String> {
+    let jump = hosts
+        .list()
+        .iter()
+        .find(|h| h.id == query || h.alias.eq_ignore_ascii_case(query))
+        .ok_or_else(|| format!("找不到跳板机「{query}」，请先通过 list_hosts 确认别名或 id"))?;
+    if jump.tags.iter().any(|t| t.eq_ignore_ascii_case("ai:deny")) {
+        return Err(format!("跳板机「{}」已配置 ai:deny 标签，禁止引用。", jump.alias));
+    }
+    let chain = if need_chain {
+        resolve_targets(hosts, &jump.id)?
+    } else {
+        Vec::new()
+    };
+    Ok((Some(jump.id.clone()), chain))
+}
+
+fn resolve_or_create_group(hosts: &mut crate::store::HostStore, query: Option<&str>) -> Result<Option<String>, String> {
+    let Some(name) = query.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    if let Some(found) = hosts
+        .list_groups_sorted()
+        .into_iter()
+        .find(|g| g.id == name || g.name.eq_ignore_ascii_case(name))
+    {
+        return Ok(Some(found.id));
+    }
+    let created = hosts
+        .save_group_draft(&json!({ "name": name }))
+        .map_err(|err| err.to_string())?;
+    Ok(Some(created.id))
+}
+
+fn merge_host_tags(raw: Vec<String>, inherit_readonly: bool) -> Vec<String> {
+    let mut out = Vec::new();
+    for tag in raw {
+        if !out.iter().any(|existing: &String| existing.eq_ignore_ascii_case(&tag)) {
+            out.push(tag);
+        }
+    }
+    if inherit_readonly && !out.iter().any(|t| t.eq_ignore_ascii_case("ai:readonly")) {
+        out.push("ai:readonly".into());
+    }
+    out
 }
 
 #[cfg(test)]

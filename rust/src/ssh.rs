@@ -74,7 +74,7 @@ pub fn resolve_targets(hosts: &HostStore, query: &str) -> Result<Vec<SshTarget>,
         .iter()
         .find(|h| h.id == needle || h.alias.eq_ignore_ascii_case(needle))
         .cloned()
-        .ok_or_else(|| format!("没有找到主机「{needle}」。可以先调用 list_hosts 查看已保存的别名。"))?;
+        .ok_or_else(|| format!("没有找到主机「{needle}」。可以先调用 list_hosts 查看已保存的别名，或在用户已提供连接信息时调用 add_host 添加到主机列表。"))?;
     let mut hops = Vec::new();
     let mut current = Some(target);
     let mut guard = 0;

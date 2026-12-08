@@ -275,6 +275,7 @@ TianShell 是会话和记忆，不是一个用完就丢掉的 SSH 客户端。�
 | 工具 | 作用 |
 | --- | --- |
 | `list_hosts` | 别名、地址、端口、用户、认证方式、分组、跳板、标签、备注。没有密码、私钥、口令 |
+| `add_host` | 向本机主机列表新增一台 SSH 服务器（仅新增，拒绝覆盖已有别名；密码/私钥经 AES-256-GCM 加密入库且零回显；私钥优先支持 `private_key_path` 由后端直读避免明文进上下文；仅 `mcpPolicy=full` 可用，受 `ai:deny`/`ai:readonly` 同目标隔离约束；支持可选 `group` 自动归组与 `test_connection` 连通预检） |
 | `list_groups` | 分组 |
 | `list_snippets` / `save_snippet` / `run_snippet` | 快捷命令。返回值里秘密样式的参数会变成 `[redacted]`。`save_snippet` 拒绝私钥、密码和令牌。`run_snippet` 用保存的原文执行，但结果里的命令文本是抹过的 |
 | `list_tunnels` / `start_tunnel` / `stop_tunnel` | 已保存的端口转发。启停只在附着到工作台时可用，并且使用转发自己的连接，不占用交互终端 |
@@ -282,7 +283,7 @@ TianShell 是会话和记忆，不是一个用完就丢掉的 SSH 客户端。�
 | `set_host_note` | 写给人和编码工具看的备注：端口、服务名、注意事项。`notes: null` 清空。拒绝私钥、密码和令牌 |
 | `list_bindings` / `save_binding` / `delete_binding` | 本地项目路径 ↔ 主机 + 远端目录。这是记忆，不是自动同步 |
 
-新建带密码或私钥的主机仍在工作台界面里完成，避免密钥在 MCP 结果里走一圈。
+修改或删除已有主机凭据仍在工作台界面里完成；`add_host` 严格仅允许新增并加密存储，任何返回值均不回显明文凭据。
 
 ### 记忆
 

@@ -174,6 +174,7 @@ pub(crate) fn pool_key_for_chain(chain: &[SshTarget]) -> String {
 pub fn tool_names() -> &'static [&'static str] {
     &[
         "list_hosts",
+        "add_host",
         "list_groups",
         "list_terminal_sessions",
         "open_terminal",
@@ -415,6 +416,26 @@ impl McpHandler {
         json!({
             "tools": [
                 tool_def("list_hosts", "列出本机保存的 SSH 主机（含分组与跳板机关联，不含密码私钥）。List saved SSH hosts without secrets.", json!({"type": "object", "properties": {}}), json!([])),
+                tool_def("add_host", "向本机主机列表新增一台 SSH 服务器（仅新增，不覆盖或修改已有主机；凭据经 AES-256-GCM 加密落盘且绝不回显；私钥建议优先传 private_key_path 由后端直读避免明文进上下文；受 mcpPolicy 与 ai:deny 护栏约束）。Add a new SSH host to the saved list without modifying existing entries.", json!({
+                    "type": "object",
+                    "properties": {
+                        "alias": {"type": "string", "description": "主机别名（唯一，1-64 字符）"},
+                        "host": {"type": "string", "description": "服务器 IP 或域名"},
+                        "port": {"type": "integer", "description": "SSH 端口，默认 22"},
+                        "username": {"type": "string", "description": "SSH 登录用户名"},
+                        "auth_type": {"type": "string", "enum": ["password", "privateKey"], "description": "可选认证方式，不传时按是否提供私钥自动推断"},
+                        "password": {"type": "string", "description": "密码认证时的登录密码（加密保存，不回显）"},
+                        "private_key_path": {"type": "string", "description": "私钥认证推荐：本机私钥文件路径（如 ~/.ssh/id_ed25519），由后端直读加密，明文不进上下文"},
+                        "private_key": {"type": "string", "description": "私钥认证备选：OpenSSH 或 PEM 格式私钥内容"},
+                        "passphrase": {"type": "string", "description": "可选私钥口令（加密保存，不回显）"},
+                        "group": {"type": "string", "description": "可选分组 ID 或分组名称（未命中时自动新建分组）"},
+                        "jump_host": {"type": "string", "description": "可选跳板机 ID 或别名（不能引用 ai:deny 主机）"},
+                        "tags": {"type": "array", "items": {"type": "string"}, "description": "可选标签列表"},
+                        "notes": {"type": "string", "description": "可选非机密备注（拒绝密码/私钥/令牌）"},
+                        "test_connection": {"type": "boolean", "description": "可选，为 true 时先验证 SSH 连通与认证成功再写入主机列表，默认 false"}
+                    },
+                    "required": ["alias", "host", "username"]
+                }), json!(["alias", "host", "username"])),
                 tool_def("list_terminal_sessions", "列出工作台里已经打开的交互终端。run_command 会优先打进这里。List open interactive tabs, including cwd and last exit.", json!({"type": "object", "properties": {}}), json!([])),
                 tool_def("run_command", "优先把命令打进已经打开的匹配终端并等待退出码，支持 binding（自动解析主机与远端工作目录）、cwd 与 non_interactive（禁用分页器）。没有标签，或 new_session 为 true 时，才另开一条 SSH。Prefer an open tab; dial only when none matches or new_session is true.", json!({
                     "type": "object",
@@ -709,6 +730,7 @@ impl McpHandler {
 
         match name {
             "list_hosts" => self.tool_list_hosts(),
+            "add_host" => self.tool_add_host(args),
             "list_groups" => self.tool_list_groups(),
             "list_terminal_sessions" => self.tool_terminal_sessions(),
             "open_terminal" => self.tool_open_terminal(args),
@@ -1129,12 +1151,14 @@ impl McpHandler {
         if policy == "readonly" && !read_only {
             return Err(format!("当前处于 MCP 只读模式（mcpPolicy=readonly），已拦截写/执行工具 `{name}`。"));
         }
-        let tags = self.resolve_target_host_tags(args);
-        if tags.iter().any(|t| t.eq_ignore_ascii_case("ai:deny")) {
-            return Err("目标主机已配置标签 `ai:deny`，禁止 AI 工具访问。".into());
-        }
-        if !read_only && tags.iter().any(|t| t.eq_ignore_ascii_case("ai:readonly")) {
-            return Err(format!("目标主机已配置标签 `ai:readonly`，仅允许只读查询，已拦截 `{name}`。"));
+        if name != "add_host" {
+            let tags = self.resolve_target_host_tags(args);
+            if tags.iter().any(|t| t.eq_ignore_ascii_case("ai:deny")) {
+                return Err("目标主机已配置标签 `ai:deny`，禁止 AI 工具访问。".into());
+            }
+            if !read_only && tags.iter().any(|t| t.eq_ignore_ascii_case("ai:readonly")) {
+                return Err(format!("目标主机已配置标签 `ai:readonly`，仅允许只读查询，已拦截 `{name}`。"));
+            }
         }
         if block_dangerous && matches!(name, "run_command" | "start_command" | "write_terminal" | "batch_run") {
             let input = args
@@ -1336,7 +1360,8 @@ fn tool_annotations(name: &str) -> Value {
     let destructive = !read_only
         && !matches!(
             name,
-            "open_terminal"
+            "add_host"
+                | "open_terminal"
                 | "save_snippet"
                 | "save_binding"
                 | "set_host_note"
@@ -1780,5 +1805,132 @@ mod tests {
         });
         assert!(reply.is_none());
         assert!(!lock(&handler.active_jobs).contains_key("7"));
+    }
+
+    #[test]
+    fn add_host_supports_password_key_path_group_and_enforces_security_guards() {
+        assert!(tool_names().contains(&"add_host"));
+        let dir = tempfile::tempdir().unwrap();
+        let key = load_or_create_master_key(&dir.path().join("vault.key")).unwrap();
+        let mut store = HostStore::load(dir.path().join("hosts.json"), key).unwrap();
+        store
+            .save_draft(&json!({
+                "alias": "prod-locked",
+                "host": "10.0.9.9",
+                "port": 22,
+                "username": "root",
+                "authType": "password",
+                "secret": "prod-pass",
+                "tags": ["ai:deny"]
+            }))
+            .unwrap();
+        store
+            .save_draft(&json!({
+                "alias": "stage-ro",
+                "host": "10.0.9.10",
+                "port": 2222,
+                "username": "ops",
+                "authType": "password",
+                "secret": "ro-pass",
+                "tags": ["ai:readonly"]
+            }))
+            .unwrap();
+        let settings = Arc::new(Mutex::new(
+            crate::store::SettingsStore::load(dir.path().join("settings.json")).unwrap(),
+        ));
+        let mut handler = McpHandler::from_hosts(Arc::new(Mutex::new(store)));
+        handler.settings = Some(settings.clone());
+
+        // 1. 密码认证新增 + 自动创建分组 + 响应中零明文回显
+        let res = handler
+            .handle_tools_call(json!({
+                "name": "add_host",
+                "arguments": {
+                    "alias": "dev-box",
+                    "host": "192.168.50.8",
+                    "port": 22,
+                    "username": "deploy",
+                    "password": "SuperSecretPassword!99",
+                    "group": "测试集群",
+                    "notes": "Nginx 节点"
+                }
+            }))
+            .unwrap();
+        let raw_text = res["content"][0]["text"].as_str().unwrap();
+        assert!(!raw_text.contains("SuperSecretPassword!99"), "password must never echo");
+        let parsed: Value = serde_json::from_str(raw_text).unwrap();
+        assert_eq!(parsed["created"], true);
+        assert_eq!(parsed["host"]["alias"], "dev-box");
+        assert!(parsed["host"]["groupId"].as_str().is_some());
+
+        // 2. 禁止覆盖同名别名与禁止传入 id
+        let dup = handler.handle_tools_call(json!({
+            "name": "add_host",
+            "arguments": {"alias": "DEV-BOX", "host": "1.2.3.4", "username": "u", "password": "p"}
+        }));
+        assert!(dup.is_err());
+        let with_id = handler.handle_tools_call(json!({
+            "name": "add_host",
+            "arguments": {"id": "any", "alias": "other", "host": "1.2.3.4", "username": "u", "password": "p"}
+        }));
+        assert!(with_id.is_err());
+
+        // 3. 禁止换别名绕过同 host:port 的 ai:deny 保护，且禁止引用 ai:deny 跳板机
+        let bypass_deny = handler.handle_tools_call(json!({
+            "name": "add_host",
+            "arguments": {"alias": "sneaky", "host": "10.0.9.9", "port": 22, "username": "root", "password": "p"}
+        }));
+        assert!(bypass_deny.unwrap_err().contains("ai:deny"));
+        let deny_jump = handler.handle_tools_call(json!({
+            "name": "add_host",
+            "arguments": {"alias": "behind-deny", "host": "10.0.9.11", "username": "u", "password": "p", "jump_host": "prod-locked"}
+        }));
+        assert!(deny_jump.unwrap_err().contains("ai:deny"));
+
+        // 4. 同 host:port 命中 ai:readonly 时自动继承 ai:readonly
+        let inherit_res = handler
+            .handle_tools_call(json!({
+                "name": "add_host",
+                "arguments": {"alias": "stage-ro-copy", "host": "10.0.9.10", "port": 2222, "username": "ops2", "password": "p"}
+            }))
+            .unwrap();
+        let inherit_json: Value = serde_json::from_str(inherit_res["content"][0]["text"].as_str().unwrap()).unwrap();
+        let tags = inherit_json["host"]["tags"].as_array().unwrap();
+        assert!(tags.iter().any(|t| t == "ai:readonly"));
+
+        // 5. 支持 private_key_path 后端直读本地私钥文件（明文不进上下文）
+        let key_file = dir.path().join("id_test");
+        std::fs::write(&key_file, "-----BEGIN OPENSSH PRIVATE KEY-----\nabc\n-----END OPENSSH PRIVATE KEY-----\n").unwrap();
+        let key_res = handler
+            .handle_tools_call(json!({
+                "name": "add_host",
+                "arguments": {
+                    "alias": "key-box",
+                    "host": "192.168.50.9",
+                    "username": "ubuntu",
+                    "private_key_path": key_file.to_string_lossy().to_string()
+                }
+            }))
+            .unwrap();
+        let key_text = key_res["content"][0]["text"].as_str().unwrap();
+        assert!(!key_text.contains("PRIVATE KEY"));
+        let key_json: Value = serde_json::from_str(key_text).unwrap();
+        assert_eq!(key_json["host"]["authType"], "privateKey");
+
+        // 6. readonly / paused 模式下必须拦截 add_host
+        settings.lock().unwrap().apply_patch(&json!({"mcpPolicy": "readonly"})).unwrap();
+        assert!(handler
+            .handle_tools_call(json!({
+                "name": "add_host",
+                "arguments": {"alias": "blocked-ro", "host": "1.1.1.1", "username": "u", "password": "p"}
+            }))
+            .is_err());
+        settings.lock().unwrap().apply_patch(&json!({"mcpPolicy": "paused"})).unwrap();
+        assert!(handler
+            .handle_tools_call(json!({
+                "name": "add_host",
+                "arguments": {"alias": "blocked-paused", "host": "1.1.1.1", "username": "u", "password": "p"}
+            }))
+            .is_err());
     }
 }
