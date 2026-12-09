@@ -85,9 +85,60 @@ fn format_unix_mode(mode: u32) -> String {
     perms
 }
 
-pub fn list_dir(sess: &Session, dir_path: &str) -> Result<Vec<SftpEntry>, SftpError> {
+/// 将空路径、`~` 或 `~/sub` 展开为远端真实家目录；非波浪线路径保持原样。
+pub fn expand_tilde_dir(raw: &str, home_dir: Option<&str>) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "~" {
+        return match home_dir.map(str::trim).filter(|s| !s.is_empty()) {
+            Some("/") => "/".into(),
+            Some(h) => h.trim_end_matches('/').to_string(),
+            None => "/".into(),
+        };
+    }
+    if let Some(rest) = trimmed.strip_prefix("~/") {
+        let base = match home_dir.map(str::trim).filter(|s| !s.is_empty()) {
+            Some("/") | None => "",
+            Some(h) => h.trim_end_matches('/'),
+        };
+        let suffix = rest.trim_start_matches('/');
+        if suffix.is_empty() {
+            return if base.is_empty() { "/".into() } else { base.to_string() };
+        }
+        return format!("{base}/{suffix}");
+    }
+    trimmed.to_string()
+}
+
+/// 将底层 SFTP 写入/建目录错误翻译为带目标路径的可读中文提示（如 SFTP(3) permission denied）。
+pub fn format_sftp_write_error(err: ssh2::Error, target_path: &str) -> SftpError {
+    match err.code() {
+        ssh2::ErrorCode::SFTP(3) => {
+            let parent = parent_posix(target_path);
+            let dir_hint = if parent == "." || parent.is_empty() { "/" } else { parent.as_str() };
+            SftpError::Rejected(format!(
+                "权限不足：当前登录账号对远端目录 {dir_hint} 没有写入权限（SFTP(3) permission denied），请切换到有写权限的目录（如用户家目录或 /tmp）后再试"
+            ))
+        }
+        ssh2::ErrorCode::SFTP(2) => SftpError::Rejected(format!(
+            "远端目录或路径不存在：{target_path}（SFTP(2) no such file）"
+        )),
+        _ => SftpError::Ssh(err),
+    }
+}
+
+/// 列举远端目录并返回解析后的真实目录路径（支持 `~` / `~/` 自动展开为远端家目录）。
+pub fn list_dir_resolved(sess: &Session, dir_path: &str) -> Result<(String, Vec<SftpEntry>), SftpError> {
     let sftp = sess.sftp()?;
-    let path_obj = Path::new(dir_path);
+    let trimmed = dir_path.trim();
+    let home = if trimmed.is_empty() || trimmed == "~" || trimmed.starts_with("~/") {
+        sftp.realpath(Path::new("."))
+            .ok()
+            .and_then(|p| p.to_str().map(str::to_string))
+    } else {
+        None
+    };
+    let resolved = expand_tilde_dir(trimmed, home.as_deref());
+    let path_obj = Path::new(&resolved);
     let mut entries = Vec::new();
 
     for item in sftp.readdir(path_obj)? {
@@ -104,7 +155,7 @@ pub fn list_dir(sess: &Session, dir_path: &str) -> Result<Vec<SftpEntry>, SftpEr
         } else {
             "file"
         };
-        let path = format!("{}/{}", dir_path.trim_end_matches('/'), name);
+        let path = format!("{}/{}", resolved.trim_end_matches('/'), name);
         // 符号链接自身权限通常为 0777，展示权限串为 lrwxrwxrwx。
         // 不在列目录时同步 stat 探测目标权限，避免跨国高延迟下发生 N+1 串行网络往返阻塞。
         let mode = link_mode & 0o777;
@@ -118,7 +169,11 @@ pub fn list_dir(sess: &Session, dir_path: &str) -> Result<Vec<SftpEntry>, SftpEr
             permissions: format_unix_mode(link_mode),
         });
     }
-    Ok(entries)
+    Ok((resolved, entries))
+}
+
+pub fn list_dir(sess: &Session, dir_path: &str) -> Result<Vec<SftpEntry>, SftpError> {
+    list_dir_resolved(sess, dir_path).map(|(_, entries)| entries)
 }
 
 /// `stat` 穿过符号链接。没带权限位时无法分辨类型，仍按普通文件读。
@@ -421,7 +476,8 @@ fn trim_partial_utf8(buf: &[u8]) -> &[u8] {
 
 pub fn mkdir(sess: &Session, dir_path: &str) -> Result<(), SftpError> {
     let sftp = sess.sftp()?;
-    sftp.mkdir(Path::new(dir_path), 0o755)?;
+    sftp.mkdir(Path::new(dir_path), 0o755)
+        .map_err(|err| format_sftp_write_error(err, dir_path))?;
     Ok(())
 }
 
@@ -1140,12 +1196,14 @@ pub fn open_staged_upload(sess: &Session, file_path: &str, ensure_parent: bool) 
     let target = follow_write_target(file_path, |path| classify_node(&sftp, path))?;
     let staging_path = staged_upload_path(&target.path, &uuid::Uuid::new_v4().simple().to_string())?;
     let mode = staging_mode(target.mode);
-    let _file = sftp.open_mode(
-        Path::new(&staging_path),
-        ssh2::OpenFlags::WRITE | ssh2::OpenFlags::EXCLUSIVE,
-        mode as i32,
-        ssh2::OpenType::File,
-    )?;
+    let _file = sftp
+        .open_mode(
+            Path::new(&staging_path),
+            ssh2::OpenFlags::WRITE | ssh2::OpenFlags::EXCLUSIVE,
+            mode as i32,
+            ssh2::OpenType::File,
+        )
+        .map_err(|err| format_sftp_write_error(err, &target.path))?;
     Ok(StagedUpload {
         target_path: target.path,
         staging_path,
@@ -1252,12 +1310,14 @@ pub fn write_stream_with_options<R: Read>(
     let temp = staged_upload_path(&target.path, &uuid::Uuid::new_v4().simple().to_string())?;
     let mode = staging_mode(target.mode);
     let written = {
-        let mut file = sftp.open_mode(
-            Path::new(&temp),
-            ssh2::OpenFlags::WRITE | ssh2::OpenFlags::EXCLUSIVE,
-            mode as i32,
-            ssh2::OpenType::File,
-        )?;
+        let mut file = sftp
+            .open_mode(
+                Path::new(&temp),
+                ssh2::OpenFlags::WRITE | ssh2::OpenFlags::EXCLUSIVE,
+                mode as i32,
+                ssh2::OpenType::File,
+            )
+            .map_err(|err| format_sftp_write_error(err, &target.path))?;
         match copy_stream_with_progress(reader, &mut file, total_hint, &mut on_progress) {
             Ok(bytes) => bytes,
             Err(err) => {
@@ -1374,12 +1434,14 @@ fn write_reader_with_sftp<R: Read>(
     let temp = staged_upload_path(&target.path, &uuid::Uuid::new_v4().simple().to_string())?;
     let mode = staging_mode(target.mode);
     let written = {
-        let mut file = sftp.open_mode(
-            Path::new(&temp),
-            ssh2::OpenFlags::WRITE | ssh2::OpenFlags::EXCLUSIVE,
-            mode as i32,
-            ssh2::OpenType::File,
-        )?;
+        let mut file = sftp
+            .open_mode(
+                Path::new(&temp),
+                ssh2::OpenFlags::WRITE | ssh2::OpenFlags::EXCLUSIVE,
+                mode as i32,
+                ssh2::OpenType::File,
+            )
+            .map_err(|err| format_sftp_write_error(err, &target.path))?;
         match copy_stream_checked(reader, &mut file, remaining_budget) {
             Ok(bytes) => bytes,
             Err(err) => {
@@ -1427,7 +1489,8 @@ pub fn ensure_remote_dir(sftp: &ssh2::Sftp, dir_path: &str) -> Result<usize, Sft
             Ok(st) if st.is_dir() => {}
             Ok(_) => return Err(SftpError::Rejected(format!("远端路径 {current} 已存在且不是目录"))),
             Err(err) if is_missing(&err) => {
-                sftp.mkdir(Path::new(&current), 0o755)?;
+                sftp.mkdir(Path::new(&current), 0o755)
+                    .map_err(|e| format_sftp_write_error(e, &current))?;
                 created += 1;
             }
             Err(err) => return Err(err.into()),
@@ -3138,5 +3201,29 @@ mod tests {
         assert!(parse_octal_mode("888").is_err());
         assert!(parse_octal_mode("77777").is_err());
         assert!(parse_octal_mode("").is_err());
+    }
+
+    #[test]
+    fn expand_tilde_dir_and_permission_error_format_clearly() {
+        assert_eq!(expand_tilde_dir("~", Some("/home/deploy")), "/home/deploy");
+        assert_eq!(expand_tilde_dir("", Some("/home/deploy/")), "/home/deploy");
+        assert_eq!(expand_tilde_dir("~/app/logs", Some("/home/deploy")), "/home/deploy/app/logs");
+        assert_eq!(expand_tilde_dir("~", None), "/");
+        assert_eq!(expand_tilde_dir("/var/log", Some("/home/deploy")), "/var/log");
+
+        let perm = format_sftp_write_error(
+            ssh2::Error::new(ssh2::ErrorCode::SFTP(3), "permission denied"),
+            "/home/test.tar",
+        );
+        let msg = perm.to_string();
+        assert!(msg.contains("权限不足"));
+        assert!(msg.contains("/home"));
+        assert!(msg.contains("SFTP(3)"));
+
+        let missing = format_sftp_write_error(
+            ssh2::Error::new(ssh2::ErrorCode::SFTP(2), "no such file"),
+            "/no/such/dir/a.txt",
+        );
+        assert!(missing.to_string().contains("/no/such/dir/a.txt"));
     }
 }

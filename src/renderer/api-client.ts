@@ -107,6 +107,10 @@ export const webApi = {
 
   sftpList: (sid: string, dirPath: string) =>
     apiRequest<SftpEntry[]>(`/api/sessions/${encodeURIComponent(sid)}/sftp/list?path=${encodeURIComponent(dirPath)}`),
+  sftpListResolved: (sid: string, dirPath: string) =>
+    apiRequest<{ dir: string; entries: SftpEntry[] }>(
+      `/api/sessions/${encodeURIComponent(sid)}/sftp/list?path=${encodeURIComponent(dirPath)}&includeDir=true`,
+    ),
   sftpReadText: (sid: string, filePath: string) =>
     apiRequest<{ content: string; truncated: boolean }>(`/api/sessions/${encodeURIComponent(sid)}/sftp/text?path=${encodeURIComponent(filePath)}`),
   sftpWriteText: (sid: string, filePath: string, content: string) =>

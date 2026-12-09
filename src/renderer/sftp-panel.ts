@@ -240,12 +240,15 @@ export class SftpController {
       return;
     }
     if (switched) {
-      const remembered = this.sessionDirMap.get(sid) || '/';
-      this.currentDir = remembered;
+      const remembered = this.sessionDirMap.get(sid) || '~';
+      this.currentDir = remembered === '~' ? '/' : remembered;
       this.listedNames = [];
       this.haveListing = false;
-      this.showListingMessage(`正在读取 ${hostState.badgeText} 的目录 ${remembered} …`, true);
-      this.deps.onDirChange?.(remembered);
+      const targetLabel = remembered === '~' ? '家目录 (~)' : `目录 ${remembered}`;
+      this.showListingMessage(`正在读取 ${hostState.badgeText} 的${targetLabel} …`, true);
+      this.deps.onDirChange?.(this.currentDir);
+      void this.load(remembered);
+      return;
     }
     void this.load(this.currentDir);
   }
@@ -350,14 +353,23 @@ export class SftpController {
     const ticket = ++this.loadTicket;
     this.tableEl.classList.add('loading');
     try {
-      const list = await webApi.sftpList(sid, requested);
+      const needsResolve = requested === '~' || requested.startsWith('~/');
+      let resolvedDir = requested;
+      let list: SftpEntry[];
+      if (needsResolve) {
+        const res = await webApi.sftpListResolved(sid, requested);
+        resolvedDir = res.dir || '/';
+        list = res.entries;
+      } else {
+        list = await webApi.sftpList(sid, requested);
+      }
       if (!this.listingCurrent(sid, ticket)) return 'idle';
       if (this.dirCache.size >= SftpController.MAX_CACHE_ENTRIES) {
         const oldest = this.dirCache.keys().next().value;
         if (oldest) this.dirCache.delete(oldest);
       }
-      this.dirCache.set(cacheKey, { list, timestamp: Date.now() });
-      this.currentDir = requested;
+      this.dirCache.set(this.getCacheKey(sid, resolvedDir), { list, timestamp: Date.now() });
+      this.currentDir = resolvedDir;
       this.sessionDirMap.set(sid, this.currentDir);
       this.pathInput.value = this.currentDir;
       this.renderBreadcrumbs(this.currentDir);
@@ -395,6 +407,24 @@ export class SftpController {
   }
 
   onTransferProgress(task: TransferTask): void {
+    // 若先前由前端兜底生成了同路径的本地报错占位卡，收到后端正式 WS 事件后自动合并并迁移重试信息，杜绝重复卡片
+    if (task.direction === 'upload') {
+      for (const [id, existing] of Array.from(this.transfers.entries())) {
+        if (
+          id !== task.id &&
+          id.startsWith('upload-err-') &&
+          existing.sessionId === task.sessionId &&
+          existing.remotePath === task.remotePath
+        ) {
+          this.transfers.delete(id);
+          const retry = this.retryableUploads.get(id);
+          if (retry) {
+            this.retryableUploads.delete(id);
+            this.retryableUploads.set(task.id, retry);
+          }
+        }
+      }
+    }
     this.transfers.set(task.id, task);
     if (this.transfers.size > 100) {
       const oldest = this.transfers.keys().next().value;
@@ -999,7 +1029,7 @@ export class SftpController {
         return 'cancelled';
       }
       const msg = err instanceof Error ? err.message : '上传失败';
-      this.rememberRetryable(sid, remotePath, file, ensureParent, undefined);
+      this.recordFailedUploadFallback(sid, remotePath, file, ensureParent, msg, undefined);
       return msg;
     } finally {
       this.activeUploads.delete(localKey);
@@ -1067,37 +1097,67 @@ export class SftpController {
         return 'cancelled';
       }
       const msg = err instanceof Error ? err.message : '大文件上传失败';
-      this.rememberRetryable(sid, remotePath, file, ensureParent, uploadId);
-      if (uploadId) {
-        const existing = this.transfers.get(uploadId);
-        if (existing && existing.status === 'running') {
-          this.transfers.set(uploadId, { ...existing, status: 'error', error: msg });
-          this.renderTransfers();
-        }
-      }
+      this.recordFailedUploadFallback(sid, remotePath, file, ensureParent, msg, uploadId);
       return msg;
     } finally {
       if (uploadId) this.activeUploads.delete(uploadId);
     }
   }
 
-  private rememberRetryable(
+  /** 确保即使在初始化或网络阶段提前失败，传输中心也一定展示明确错误卡片与可重试入口。 */
+  private recordFailedUploadFallback(
     sid: string,
     remotePath: string,
     file: File,
     ensureParent: boolean,
+    errorMsg: string,
     resumeId?: string,
   ): void {
     if (resumeId) {
+      const existing = this.transfers.get(resumeId);
+      if (existing) {
+        this.transfers.set(resumeId, { ...existing, status: 'error', error: errorMsg });
+      } else {
+        this.transfers.set(resumeId, {
+          id: resumeId,
+          sessionId: sid,
+          direction: 'upload',
+          filename: file.name,
+          remotePath,
+          transferred: 0,
+          total: file.size,
+          status: 'error',
+          error: errorMsg,
+        });
+      }
       this.retryableUploads.set(resumeId, { sid, path: remotePath, file, ensureParent, resumeId });
+      this.renderTransfers();
       return;
     }
     for (const [id, task] of Array.from(this.transfers.entries()).reverse()) {
       if (task.direction === 'upload' && task.sessionId === sid && task.remotePath === remotePath) {
+        if (task.status !== 'error') {
+          this.transfers.set(id, { ...task, status: 'error', error: errorMsg });
+        }
         this.retryableUploads.set(id, { sid, path: remotePath, file, ensureParent });
+        this.renderTransfers();
         return;
       }
     }
+    const localId = `upload-err-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    this.transfers.set(localId, {
+      id: localId,
+      sessionId: sid,
+      direction: 'upload',
+      filename: file.name,
+      remotePath,
+      transferred: 0,
+      total: file.size,
+      status: 'error',
+      error: errorMsg,
+    });
+    this.retryableUploads.set(localId, { sid, path: remotePath, file, ensureParent });
+    this.renderTransfers();
   }
 
   private cancelOneTransfer(taskId: string): void {

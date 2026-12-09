@@ -32,8 +32,9 @@ use crate::mcp_http::{self, TokenQuery};
 use crate::paths::resolve_data_dir;
 use crate::runtime::{self, remove_runtime, write_runtime};
 use crate::sftp::{
-    self, abort_staged_upload, chmod, finalize_staged_upload, list_dir, mkdir, open_staged_upload,
-    read_text_limited, remove_path, rename, write_staged_chunk, write_stream_with_options,
+    self, abort_staged_upload, chmod, finalize_staged_upload, list_dir_resolved, mkdir,
+    open_staged_upload, read_text_limited, remove_path, rename, write_staged_chunk,
+    write_stream_with_options,
 };
 use crate::ssh::resolve_targets;
 use crate::state::{lock, AppState, SseHub};
@@ -730,8 +731,21 @@ async fn session_metrics(_auth: Authed, State(state): State<AppState>, IdPath(id
 
 async fn sftp_list(_auth: Authed, State(state): State<AppState>, IdPath(id): IdPath<String>, Query(query): Query<PathQuery>) -> Response {
     let path = query.path.unwrap_or_else(|| "/".into());
-    match block(move || with_ssh(&state, &id, move |session| list_dir(session, &path).map_err(|err| err.to_string()))).await {
-        Ok(entries) => json_ok(json!(entries)),
+    let include_dir = query.include_dir.unwrap_or(false);
+    match block(move || {
+        with_ssh(&state, &id, move |session| {
+            list_dir_resolved(session, &path).map_err(|err| err.to_string())
+        })
+    })
+    .await
+    {
+        Ok((resolved, entries)) => {
+            if include_dir {
+                json_ok(json!({ "dir": resolved, "entries": entries }))
+            } else {
+                json_ok(json!(entries))
+            }
+        }
         Err(err) => json_err(StatusCode::BAD_REQUEST, err),
     }
 }
@@ -1472,7 +1486,16 @@ async fn sftp_upload_init(
     .await
     {
         Ok(s) => s,
-        Err(err) => return json_err(StatusCode::BAD_REQUEST, err),
+        Err(err) => {
+            // 初始化失败（如远端目录无写入权限）同步广播错误任务，避免传输中心弹出却一片空白
+            let fail_tid = Uuid::new_v4().to_string();
+            let filename = base_name(&remote);
+            emit_transfer_event(
+                &state.hub,
+                TransferEvent::error(&fail_tid, &id, "upload", &filename, &remote, 0, total, err.clone()),
+            );
+            return json_err(StatusCode::BAD_REQUEST, err);
+        }
     };
     let upload_id = Uuid::new_v4().to_string();
     let cancel = Arc::new(AtomicBool::new(false));
@@ -1496,6 +1519,10 @@ async fn sftp_upload_init(
         last_emit: std::sync::Mutex::new(Instant::now() - PROGRESS_EMIT_INTERVAL),
     });
     if let Err(err) = state.chunk_uploads.insert(chunk_session) {
+        emit_transfer_event(
+            &state.hub,
+            TransferEvent::error(&upload_id, &id, "upload", &filename, &remote, 0, total, err.to_string()),
+        );
         return json_err(StatusCode::TOO_MANY_REQUESTS, err);
     }
     lock(&state.transfers).insert(upload_id.clone(), cancel);
@@ -1827,6 +1854,8 @@ struct PathQuery {
     ensure_parent: Option<bool>,
     /// 归档下载是否启用 gzip 压缩（默认 true；false 表示无压缩 `.tar` 极速直出）。
     compress: Option<bool>,
+    /// 为 true 时在 `sftp_list` 返回对象中附带解析后的真实目录路径 `dir`（用于展开 `~` 家目录）。
+    include_dir: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
