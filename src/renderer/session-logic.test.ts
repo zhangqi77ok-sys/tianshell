@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import xterm from '@xterm/xterm';
-import { createTerminalOutput } from './terminal-output.ts';
+import { createArrowRepeat, createTerminalOutput } from './terminal-output.ts';
 import {
   acceptLiveMetrics,
   broadcastRecipients,
@@ -85,6 +85,52 @@ test('全屏程序不能消耗或伪造外层 Bash 的提交标记', async () =>
   const screen = enter + '\x1b[?2004h' + leave;
   assert.deepEqual(await replayOutput([bashSubmit, screen, 'abc' + bashStart]), ['', 'abc', 'bash-5.2$ ']);
   assert.deepEqual(await replayOutput([enter + bashSubmit, leave, 'abc' + bashStart]), ['abcbash-5.2$ ']);
+});
+
+test('无尾换行时，只有标题与后续彩色提示符匹配才另起一行', async () => {
+  const title = '\x1b]0;user@host: ~\x07';
+  const prompt = '\x1b[01;32muser@host\x1b[00m:~$ ';
+  const data = 'json' + title + prompt;
+  assert.deepEqual(await replayOutput([data]), ['json', 'user@host:~$ ']);
+  assert.deepEqual(await replayOutput([...data]), ['json', 'user@host:~$ ']);
+  assert.deepEqual(await replayOutput(['json\r\n' + title + prompt]), ['json', 'user@host:~$ ']);
+  assert.deepEqual(await replayOutput(['json' + title, 'more']), ['jsonmore']);
+  assert.deepEqual(await replayOutput(['json' + title, prompt.replace('host', 'node')]), ['jsonuser@node:~$ ']);
+  assert.deepEqual(await replayOutput(['json' + title + '\x1b[01;32muser@host']), ['jsonuser@host']);
+});
+
+test('窗口标题以 ST 结束时整包和分包结果一致', async () => {
+  const data = 'abc\x1b]0;user@host: ~\x1b\\\x1b[01;32muser@host\x1b[00m:~$ ';
+  for (const chunks of [[data], [...data]]) assert.deepEqual(await replayOutput(chunks), ['abc', 'user@host:~$ ']);
+});
+
+test('SSH 长按左右键等待光标实际绘制，单击、组合键、本机和全屏程序不受限', async () => {
+  const term = new xterm.Terminal();
+  const ssh = createArrowRepeat(term, 'ssh');
+  const local = createArrowRepeat(term, 'local');
+  const press = { type: 'keydown', key: 'ArrowRight', repeat: false };
+  const repeat = { ...press, repeat: true };
+  const write = (data: string) => new Promise<void>(resolve => term.write(data, resolve));
+  try {
+    assert.ok(ssh.allow(press));
+    ssh.rendered();
+    assert.equal(ssh.allow(repeat), false);
+    await write('\x1b[C');
+    assert.equal(ssh.allow(repeat), false);
+    ssh.rendered();
+    assert.ok(ssh.allow(repeat));
+    assert.equal(ssh.allow(repeat), false);
+    assert.ok(ssh.allow(press));
+    assert.ok(ssh.allow({ ...repeat, ctrlKey: true }));
+    assert.ok(local.allow(press) && local.allow(repeat));
+    const left = { ...press, key: 'ArrowLeft' };
+    assert.ok(ssh.allow(left));
+    assert.equal(ssh.allow({ ...left, repeat: true }), false);
+    await write('\x1b[?1049h');
+    assert.ok(ssh.allow(left) && ssh.allow({ ...left, repeat: true }));
+  } finally {
+    term.dispose();
+  }
 });
 
 const tabs: BroadcastTab[] = [
