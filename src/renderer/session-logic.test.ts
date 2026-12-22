@@ -79,6 +79,14 @@ test('本机、普通输出、单独开启粘贴模式和全屏程序都保持�
   assert.deepEqual(await replayOutput(['\x1b[?1049h' + bashSubmit + 'abc' + bashStart]), ['', 'abcbash-5.2$ ']);
 });
 
+test('全屏程序不能消耗或伪造外层 Bash 的提交标记', async () => {
+  const enter = '\x1b[?1049h';
+  const leave = '\x1b[?2004l\x1b[?1049l';
+  const screen = enter + '\x1b[?2004h' + leave;
+  assert.deepEqual(await replayOutput([bashSubmit, screen, 'abc' + bashStart]), ['', 'abc', 'bash-5.2$ ']);
+  assert.deepEqual(await replayOutput([enter + bashSubmit, leave, 'abc' + bashStart]), ['abcbash-5.2$ ']);
+});
+
 const tabs: BroadcastTab[] = [
   { id: 'ssh-a', kind: 'ssh', closed: false },
   { id: 'ssh-b', kind: 'ssh', closed: false },

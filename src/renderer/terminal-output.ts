@@ -23,17 +23,15 @@ export function createTerminalOutput(term: Terminal, kind: 'ssh' | 'local') {
     for (const match of text.matchAll(BOUNDARIES)) {
       const end = match.index + match[0].length - overlap;
       if (end <= 0) continue;
-      if (match[0] === BASH_SUBMIT) {
-        submitted = true;
-        continue;
-      }
       if (match[0] === PASTE_ON && !submitted) continue;
-      submitted = false;
       // 必须等前面的回显解析完，才能读到真实光标位置。换行仅写入本地网格。
       await new Promise<void>(resolve => term.write(data.subarray(start, end), resolve));
-      const buffer = term.buffer.active;
-      if (buffer.type === 'normal' && buffer.cursorX > 0) term.write('\r\n');
       start = end;
+      // 全屏程序自行切换粘贴模式，不能改变外层 Shell 的提交状态。
+      const buffer = term.buffer.active;
+      if (buffer.type !== 'normal') continue;
+      submitted = match[0] === BASH_SUBMIT;
+      if (!submitted && buffer.cursorX > 0) term.write('\r\n');
     }
     if (start < data.length) term.write(data.subarray(start));
   }
