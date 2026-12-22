@@ -4,9 +4,34 @@ use std::sync::Mutex;
 use std::time::Instant;
 use tokio::sync::broadcast;
 
+#[derive(Default)]
 struct FakeShell {
     drains: Arc<AtomicU64>,
     writes: Arc<Mutex<Vec<Vec<u8>>>>,
+    pending: Vec<u8>,
+    received: Arc<Mutex<Vec<u8>>>,
+    fail_write: bool,
+    failure: Arc<Mutex<Option<std::io::ErrorKind>>>,
+}
+
+impl Write for FakeShell {
+    // libssh2 在写入时也会读网络，上一按键的回显可能此时刚到。
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        self.writes.lock().unwrap().push(data.to_vec());
+        if self.fail_write {
+            return Err(std::io::ErrorKind::BrokenPipe.into());
+        }
+        if data == b"\x1b[D" {
+            self.pending.push(b'\x08');
+        }
+        Ok(data.len())
+    }
+
+    // libssh2_channel_flush_ex 丢弃尚未交给上层的通道数据。
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.pending.clear();
+        Ok(())
+    }
 }
 
 impl ShellIo for FakeShell {
@@ -14,16 +39,51 @@ impl ShellIo for FakeShell {
 
     fn drain(&mut self) -> bool {
         self.drains.fetch_add(1, Ordering::SeqCst);
+        self.received.lock().unwrap().append(&mut self.pending);
         true
     }
 
-    fn write_all(&mut self, data: &[u8]) {
-        self.writes.lock().expect("writes").push(data.to_vec());
+    /// 复用带未读回显的测试通道。
+    fn writer(&mut self) -> &mut dyn Write {
+        self
     }
 
     fn resize(&mut self, _cols: u32, _rows: u32) {}
 
-    fn shutdown(&mut self) {}
+    /// 记录关闭时的写入错误，区分正常退出与异常断开。
+    fn shutdown(&mut self, error: Option<std::io::Error>) {
+        *self.failure.lock().unwrap() = error.map(|err| err.kind());
+    }
+}
+
+/// 模拟长按左键，写入过程中到达的全部光标移动必须传到屏幕。
+#[test]
+fn repeated_left_preserves_unread_echo() {
+    const MOVES: usize = 42;
+    let shell = FakeShell::default();
+    let received = shell.received.clone();
+    let (tx, rx) = mpsc::channel();
+    for _ in 0..MOVES {
+        tx.send(PtyMsg::Write(b"\x1b[D".to_vec())).unwrap();
+    }
+    tx.send(PtyMsg::Close).unwrap();
+    pty_actor_loop(shell, rx, Arc::default());
+    assert_eq!(*received.lock().unwrap(), [b'\x08'; MOVES]);
+}
+
+/// 部分输入可能已送达，写失败后禁止重试或继续发送剩余按键。
+#[test]
+fn failed_write_reports_error_and_stops_queued_keys() {
+    let shell = FakeShell { fail_write: true, ..Default::default() };
+    let failure = shell.failure.clone();
+    let writes = shell.writes.clone();
+    let (tx, rx) = mpsc::channel();
+    tx.send(PtyMsg::Write(vec![0x7f])).unwrap();
+    tx.send(PtyMsg::Write(b"1".to_vec())).unwrap();
+    drop(tx);
+    pty_actor_loop(shell, rx, Arc::default());
+    assert_eq!(*failure.lock().unwrap(), Some(std::io::ErrorKind::BrokenPipe));
+    assert_eq!(*writes.lock().unwrap(), [vec![0x7f]]);
 }
 
 struct Release {
@@ -68,6 +128,7 @@ fn metrics_or_sftp_job_does_not_block_pty_write_or_drain() {
                 FakeShell {
                     drains: drains_loop,
                     writes: writes_loop,
+                    ..Default::default()
                 },
                 pty_rx,
                 stop_loop,

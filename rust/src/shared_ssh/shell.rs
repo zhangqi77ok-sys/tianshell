@@ -69,9 +69,9 @@ impl ShellIo for SshShell {
         drain_shell(&mut self.channel, &mut self.buf, &self.events, &self.id)
     }
 
-    fn write_all(&mut self, data: &[u8]) {
-        let _ = self.channel.write_all(data);
-        let _ = self.channel.flush();
+    /// 直接写 SSH 通道，不在本地缓存按键。
+    fn writer(&mut self) -> &mut dyn Write {
+        &mut self.channel
     }
 
     fn resize(&mut self, cols: u32, rows: u32) {
@@ -84,7 +84,13 @@ impl ShellIo for SshShell {
         let _ = self.session.keepalive_send();
     }
 
-    fn shutdown(&mut self) {
+    /// 在关闭事件之前展示写入异常，不输出按键内容。
+    fn shutdown(&mut self, error: Option<std::io::Error>) {
+        if let Some(err) = error {
+            eprintln!("[ssh-{}] 终端输入写入失败: {err}", self.id);
+            let message = "\r\n部分输入可能没有送达远端，已停止发送。请重新连接并核对命令执行情况。";
+            emit_data(&self.events, &self.id, message.as_bytes());
+        }
         let _ = self.channel.close();
         let _ = self.channel.wait_close();
         let _ = self

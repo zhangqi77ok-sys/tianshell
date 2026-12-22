@@ -11,6 +11,7 @@
 use base64::Engine;
 use serde_json::json;
 use ssh2::Session;
+use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::Arc;
@@ -133,21 +134,21 @@ pub(crate) fn emit_data(events: &broadcast::Sender<String>, session_id: &str, by
 trait ShellIo {
     fn set_blocking(&mut self, blocking: bool);
     fn drain(&mut self) -> bool;
-    fn write_all(&mut self, data: &[u8]);
+    /// 由同一个线程串行发送按键并读取回显。
+    fn writer(&mut self) -> &mut dyn Write;
     fn resize(&mut self, cols: u32, rows: u32);
     fn send_keepalive(&mut self) {}
-    fn shutdown(&mut self);
+    /// 停止处理后续按键，保留写入失败原因以便提示用户。
+    fn shutdown(&mut self, error: Option<std::io::Error>);
 }
 
+/// 依次处理 SSH 回显和按键，写失败时不重放可能已送达的输入。
 fn pty_actor_loop<I: ShellIo>(mut io: I, rx: Receiver<PtyMsg>, stop: Arc<AtomicBool>) {
     io.set_blocking(false);
     let mut last_keepalive = std::time::Instant::now();
-    loop {
-        if stop.load(Ordering::Relaxed) {
-            break;
-        }
-        if !io.drain() {
-            break;
+    let write_error = loop {
+        if stop.load(Ordering::Relaxed) || !io.drain() {
+            break None;
         }
         if last_keepalive.elapsed() >= Duration::from_secs(20) {
             io.send_keepalive();
@@ -156,7 +157,10 @@ fn pty_actor_loop<I: ShellIo>(mut io: I, rx: Receiver<PtyMsg>, stop: Arc<AtomicB
         match rx.recv_timeout(Duration::from_millis(12)) {
             Ok(PtyMsg::Write(data)) => {
                 io.set_blocking(true);
-                io.write_all(&data);
+                // libssh2 写入时也可能收包。flush 会丢弃这些未读回显，导致光标错位。
+                if let Err(err) = io.writer().write_all(&data) {
+                    break Some(err);
+                }
                 io.set_blocking(false);
             }
             Ok(PtyMsg::Resize(cols, rows)) => {
@@ -164,13 +168,12 @@ fn pty_actor_loop<I: ShellIo>(mut io: I, rx: Receiver<PtyMsg>, stop: Arc<AtomicB
                 io.resize(cols, rows);
                 io.set_blocking(false);
             }
-            Ok(PtyMsg::Close) => break,
+            Ok(PtyMsg::Close) | Err(RecvTimeoutError::Disconnected) => break None,
             Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => break,
         }
-    }
+    };
     io.set_blocking(true);
-    io.shutdown();
+    io.shutdown(write_error);
 }
 
 const SIDE_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(20);
