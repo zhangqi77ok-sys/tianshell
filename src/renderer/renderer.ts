@@ -1,5 +1,5 @@
 import { FitAddon } from '@xterm/addon-fit';
-import { createTerminalOutput } from './terminal-output.js';
+import { createArrowRepeat, createTerminalOutput } from './terminal-output.js';
 import { Terminal } from '@xterm/xterm';
 import '@xterm/xterm/css/xterm.css';
 import './styles.css';
@@ -704,7 +704,14 @@ function createTermInstance(info: ConnectInfo, focusIfExisting = true): void {
   });
   const fit = new FitAddon();
   term.loadAddon(fit);
+  const arrows = createArrowRepeat(term, info.kind);
+  term.onRender(arrows.rendered);
   term.attachCustomKeyEventHandler((event: KeyboardEvent) => {
+    // 只丢弃尚未看到上一步移动时的自动重复事件，避免按键在网络中积压。
+    if (!arrows.allow(event)) {
+      event.preventDefault();
+      return false;
+    }
     if (event.type !== 'keydown') {
       return true;
     }

@@ -6125,13 +6125,69 @@ WARNING: This link could potentially be dangerous`)) {
   var import_addon_fit = __toESM(require_addon_fit(), 1);
 
   // src/renderer/terminal-output.ts
+  function createArrowRepeat(term, kind) {
+    let pending;
+    function allow(event) {
+      const { key, type, repeat } = event;
+      if (kind !== "ssh" || key !== "ArrowLeft" && key !== "ArrowRight") return true;
+      if (type === "keyup" && pending?.key === key) pending = void 0;
+      if (type !== "keydown" || event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return true;
+      const buffer = term.buffer.active;
+      if (buffer.type !== "normal" || term.modes.applicationCursorKeysMode || term.modes.mouseTrackingMode !== "none") return true;
+      if (repeat && pending?.key === key) return false;
+      pending = { key, column: buffer.cursorX, row: buffer.cursorY };
+      return true;
+    }
+    function rendered() {
+      if (!pending) return;
+      const { cursorX, cursorY } = term.buffer.active;
+      const delta = cursorY - pending.row || cursorX - pending.column;
+      if (pending.key === "ArrowLeft" ? delta < 0 : delta > 0) pending = void 0;
+    }
+    return { allow, rendered };
+  }
   var BASH_SUBMIT = "\r\n\x1B[?2004l\r";
   var PASTE_ON = "\x1B[?2004h";
-  var BOUNDARIES = /\r\n\x1b\[\?2004l\r|\x1b\[\?2004h|\x1b\]133;A(?:\x07|\x1b\\)/g;
+  var BELL = "\x07";
+  var STRING_END = "\x1B\\";
+  var BOUNDARIES = /\r\n\x1b\[\?2004l\r|\x1b\[\?2004h|\x1b\]133;A(?:\x07|\x1b\\)|\x07|\x1b\\/g;
   var OVERLAP = BASH_SUBMIT.length - 1;
+  function matchColoredPrompt(term) {
+    let expected = "";
+    let matched = 0;
+    term.onTitleChange((title) => {
+      const userHost = /^([\w.-]+@[\w.-]+): /.exec(title)?.[1];
+      expected = userHost ? "\x1B[01;32m" + userHost + "\x1B[00m:" : "";
+      matched = 0;
+    });
+    function check(bytes) {
+      if (!expected) return bytes;
+      const previous = matched;
+      let i = 0;
+      while (i < bytes.length && bytes[i] === expected.charCodeAt(matched)) {
+        i++;
+        matched++;
+      }
+      if (matched < expected.length && i === bytes.length) return bytes.subarray(i);
+      const buffer = term.buffer.active;
+      if (matched === expected.length && buffer.type === "normal" && buffer.cursorX > 0) term.write("\r\n");
+      if (previous) term.write(expected.slice(0, previous));
+      expected = "";
+      matched = 0;
+      return bytes;
+    }
+    function finishBatch() {
+      if (!matched) return;
+      term.write(expected.slice(0, matched));
+      expected = "";
+      matched = 0;
+    }
+    return { check, finishBatch };
+  }
   function createTerminalOutput(term, kind) {
     if (kind === "local") return (data) => term.write(data);
     const decoder = new TextDecoder("latin1");
+    const prompt = matchColoredPrompt(term);
     let suffix = "";
     let submitted = false;
     let pending = Promise.resolve();
@@ -6144,18 +6200,25 @@ WARNING: This link could potentially be dangerous`)) {
         const end = match.index + match[0].length - overlap;
         if (end <= 0) continue;
         if (match[0] === PASTE_ON && !submitted) continue;
-        await new Promise((resolve) => term.write(data.subarray(start, end), resolve));
+        const bytes = prompt.check(data.subarray(start, end));
+        await new Promise((resolve) => term.write(bytes, resolve));
         start = end;
+        if (match[0] === BELL || match[0] === STRING_END) continue;
         const buffer = term.buffer.active;
         if (buffer.type !== "normal") continue;
         submitted = match[0] === BASH_SUBMIT;
         if (!submitted && buffer.cursorX > 0) term.write("\r\n");
       }
-      if (start < data.length) term.write(data.subarray(start));
+      const rest = prompt.check(data.subarray(start));
+      if (rest.length) term.write(rest);
     }
     return (data) => {
-      pending = pending.then(() => writeChunk(data));
-      return pending;
+      const current = pending.then(async () => {
+        await writeChunk(data);
+        if (pending === current) prompt.finishBatch();
+      });
+      pending = current;
+      return current;
     };
   }
 
@@ -10139,7 +10202,13 @@ ${op.command}`;
     });
     const fit = new import_addon_fit.FitAddon();
     term.loadAddon(fit);
+    const arrows = createArrowRepeat(term, info.kind);
+    term.onRender(arrows.rendered);
     term.attachCustomKeyEventHandler((event) => {
+      if (!arrows.allow(event)) {
+        event.preventDefault();
+        return false;
+      }
       if (event.type !== "keydown") {
         return true;
       }
