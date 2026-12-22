@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import xterm from '@xterm/xterm';
+import { createTerminalOutput } from './terminal-output.ts';
 import {
   acceptLiveMetrics,
   broadcastRecipients,
@@ -26,6 +28,56 @@ import {
   type BroadcastTab,
   type OpenTabRef,
 } from './session-logic.ts';
+
+/** 在实际 xterm 网格中回放原始回显，等写入队列清空再读取画面。 */
+async function replayOutput(chunks: string[], kind: 'ssh' | 'local' = 'ssh') {
+  const term = new xterm.Terminal({ cols: 80, rows: 24 });
+  const output = createTerminalOutput(term, kind);
+  const sent: string[] = [];
+  term.onData(data => sent.push(data));
+  try {
+    await Promise.all(chunks.map(chunk => output(Buffer.from(chunk))));
+    await new Promise<void>(resolve => term.write('', resolve));
+    assert.deepEqual(sent, []);
+    const screen = term.buffer.active;
+    return Array.from({ length: screen.cursorY + 1 }, (_, row) => screen.getLine(row)!.translateToString(true));
+  } finally {
+    term.dispose();
+  }
+}
+
+// Bash 5.2 伪终端录制。printf 不换行，↑ 后移到参数开头插入 X。
+const bashStart = '\x1b[?2004hbash-5.2$ ';
+const bashSubmit = '\r\n\x1b[?2004l\r';
+test('SSH 无尾换行时，历史命令行首编辑保留前一条输出且不残留旧命令', async () => {
+  const command = 'printf 1234567890abcdef';
+  const output = bashStart + command + bashSubmit + '1234567890abcdef' + bashStart;
+  const edit = command + '\r' + '\x1b[C'.repeat(17) + 'X1234567890abcdef' + '\b'.repeat(16);
+  assert.deepEqual(await replayOutput([output, edit]), [
+    'bash-5.2$ printf 1234567890abcdef',
+    '1234567890abcdef',
+    'bash-5.2$ printf X1234567890abcdef',
+  ]);
+});
+
+test('SSH 控制序列逐字节到达时，多次提交仍按顺序绘制且不多空一行', async () => {
+  const data = bashStart + 'printf abc' + bashSubmit + 'abc' + bashStart + 'echo ok' + bashSubmit + 'ok\r\n' + bashStart;
+  assert.deepEqual(await replayOutput([...data]), ['bash-5.2$ printf abc', 'abc', 'bash-5.2$ echo ok', 'ok', 'bash-5.2$ ']);
+});
+
+test('SSH 明确标记提示符起点时保留中文和颜色，兼容两种 OSC 结束符', async () => {
+  for (const end of ['\x07', '\x1b\\']) {
+    const chunks = ['输出\x1b]133;', 'A', end, '\x1b[32muser@host\x1b[0m:~$ '];
+    assert.deepEqual(await replayOutput(chunks), ['输出', 'user@host:~$ ']);
+  }
+});
+
+test('本机、普通输出、单独开启粘贴模式和全屏程序都保持原始位置', async () => {
+  assert.deepEqual(await replayOutput([bashSubmit + 'abc' + bashStart], 'local'), ['', 'abcbash-5.2$ ']);
+  assert.deepEqual(await replayOutput(['abc', bashStart]), ['abcbash-5.2$ ']);
+  assert.deepEqual(await replayOutput(['abcuser@host:~$ ']), ['abcuser@host:~$ ']);
+  assert.deepEqual(await replayOutput(['\x1b[?1049h' + bashSubmit + 'abc' + bashStart]), ['', 'abcbash-5.2$ ']);
+});
 
 const tabs: BroadcastTab[] = [
   { id: 'ssh-a', kind: 'ssh', closed: false },
