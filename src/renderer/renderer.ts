@@ -1,4 +1,5 @@
 import { FitAddon } from '@xterm/addon-fit';
+import { createTerminalOutput } from './terminal-output.js';
 import { Terminal } from '@xterm/xterm';
 import '@xterm/xterm/css/xterm.css';
 import './styles.css';
@@ -34,6 +35,7 @@ import { UpdateDialogController } from './update-dialog.js';
 interface TabState {
   info: ConnectInfo & { hostId?: string };
   term: Terminal;
+  output: ReturnType<typeof createTerminalOutput>;
   fit: FitAddon;
   slot: HTMLDivElement;
   metrics: ServerMetrics | null;
@@ -291,7 +293,7 @@ function handleWsEvent(msg: Record<string, unknown>): void {
   const type = String(msg.type || '');
   if (type === 'term:data' && typeof msg.sessionId === 'string' && typeof msg.data === 'string') {
     const tab = tabs.get(msg.sessionId);
-    if (tab && !tab.closed) tab.term.write(Uint8Array.from(atob(msg.data), (c) => c.charCodeAt(0)));
+    if (tab && !tab.closed) void tab.output(Uint8Array.from(atob(msg.data), (c) => c.charCodeAt(0)));
   } else if ((type === 'term:closed' || type === 'session:closed') && typeof msg.sessionId === 'string') {
     markClosed(msg.sessionId);
   } else if (type === 'session:opened' && msg.session && typeof msg.session === 'object') {
@@ -727,7 +729,8 @@ function createTermInstance(info: ConnectInfo, focusIfExisting = true): void {
   const dataSub = term.onData((data) => {
     dispatchInput(inputRecipients(sourceId), data);
   });
-  tabs.set(info.sessionId, { info, term, fit, slot, metrics: null, closed: false, dataSub, lastResize: null });
+  const output = createTerminalOutput(term, info.kind === 'ssh' ? 'ssh' : 'local');
+  tabs.set(info.sessionId, { info, term, output, fit, slot, metrics: null, closed: false, dataSub, lastResize: null });
   treeCtrl.render();
   selectTab(info.sessionId);
 }
@@ -916,7 +919,8 @@ function markClosed(sessionId: string): void {
   if (!tab || tab.closed) return;
   tab.closed = true;
   broadcastChecked.delete(sessionId);
-  tab.term.writeln('\r\n\x1b[33m[会话已断开]\x1b[0m');
+  // 断开提示也要排在最后一批远端回显之后。
+  void tab.output(new TextEncoder().encode('\r\n\x1b[33m[会话已断开]\x1b[0m\r\n'));
   if (activeId === sessionId) {
     showMetricsFor(tab);
     sftpCtrl.syncSession();

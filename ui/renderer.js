@@ -6123,6 +6123,43 @@ WARNING: This link could potentially be dangerous`)) {
 
   // src/renderer/renderer.ts
   var import_addon_fit = __toESM(require_addon_fit(), 1);
+
+  // src/renderer/terminal-output.ts
+  var BASH_SUBMIT = "\r\n\x1B[?2004l\r";
+  var PASTE_ON = "\x1B[?2004h";
+  var BOUNDARIES = /\r\n\x1b\[\?2004l\r|\x1b\[\?2004h|\x1b\]133;A(?:\x07|\x1b\\)/g;
+  var OVERLAP = BASH_SUBMIT.length - 1;
+  function createTerminalOutput(term, kind) {
+    if (kind === "local") return (data) => term.write(data);
+    const decoder = new TextDecoder("latin1");
+    let suffix = "";
+    let submitted = false;
+    let pending = Promise.resolve();
+    async function writeChunk(data) {
+      const text = suffix + decoder.decode(data);
+      const overlap = suffix.length;
+      suffix = text.slice(-OVERLAP);
+      let start = 0;
+      for (const match of text.matchAll(BOUNDARIES)) {
+        const end = match.index + match[0].length - overlap;
+        if (end <= 0) continue;
+        if (match[0] === PASTE_ON && !submitted) continue;
+        await new Promise((resolve) => term.write(data.subarray(start, end), resolve));
+        start = end;
+        const buffer = term.buffer.active;
+        if (buffer.type !== "normal") continue;
+        submitted = match[0] === BASH_SUBMIT;
+        if (!submitted && buffer.cursorX > 0) term.write("\r\n");
+      }
+      if (start < data.length) term.write(data.subarray(start));
+    }
+    return (data) => {
+      pending = pending.then(() => writeChunk(data));
+      return pending;
+    };
+  }
+
+  // src/renderer/renderer.ts
   var import_xterm = __toESM(require_xterm(), 1);
 
   // src/renderer/api-client.ts
@@ -9731,7 +9768,7 @@ WARNING: This link could potentially be dangerous`)) {
     const type = String(msg.type || "");
     if (type === "term:data" && typeof msg.sessionId === "string" && typeof msg.data === "string") {
       const tab = tabs.get(msg.sessionId);
-      if (tab && !tab.closed) tab.term.write(Uint8Array.from(atob(msg.data), (c) => c.charCodeAt(0)));
+      if (tab && !tab.closed) void tab.output(Uint8Array.from(atob(msg.data), (c) => c.charCodeAt(0)));
     } else if ((type === "term:closed" || type === "session:closed") && typeof msg.sessionId === "string") {
       markClosed(msg.sessionId);
     } else if (type === "session:opened" && msg.session && typeof msg.session === "object") {
@@ -10128,7 +10165,8 @@ ${op.command}`;
     const dataSub = term.onData((data) => {
       dispatchInput(inputRecipients(sourceId), data);
     });
-    tabs.set(info.sessionId, { info, term, fit, slot, metrics: null, closed: false, dataSub, lastResize: null });
+    const output = createTerminalOutput(term, info.kind === "ssh" ? "ssh" : "local");
+    tabs.set(info.sessionId, { info, term, output, fit, slot, metrics: null, closed: false, dataSub, lastResize: null });
     treeCtrl.render();
     selectTab(info.sessionId);
   }
@@ -10287,7 +10325,7 @@ ${op.command}`;
     if (!tab || tab.closed) return;
     tab.closed = true;
     broadcastChecked.delete(sessionId);
-    tab.term.writeln("\r\n\x1B[33m[\u4F1A\u8BDD\u5DF2\u65AD\u5F00]\x1B[0m");
+    void tab.output(new TextEncoder().encode("\r\n\x1B[33m[\u4F1A\u8BDD\u5DF2\u65AD\u5F00]\x1B[0m\r\n"));
     if (activeId === sessionId) {
       showMetricsFor(tab);
       sftpCtrl.syncSession();
