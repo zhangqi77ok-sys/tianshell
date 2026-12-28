@@ -160,7 +160,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if use_window {
         #[cfg(feature = "desktop")]
         {
-            if let Err(err) = run_window(&running.url) {
+            if let Err(err) = run_window(&running.url, &running.desktop_grant, running.port) {
                 log_debug(&format!("run_window returned Err: {}", err));
                 eprintln!("原生窗口没有打开：{err}");
                 eprintln!("可以改用浏览器打开上面的地址。");
@@ -325,7 +325,7 @@ unsafe fn force_foreground_window(hwnd: isize) {
 }
 
 #[cfg(feature = "desktop")]
-fn run_window(url: &str) -> Result<(), Box<dyn std::error::Error>> {
+fn run_window(url: &str, grant: &str, port: u16) -> Result<(), Box<dyn std::error::Error>> {
     use tao::dpi::LogicalSize;
     use tao::event::{Event, WindowEvent};
     use tao::event_loop::{ControlFlow, EventLoopBuilder};
@@ -407,6 +407,10 @@ fn run_window(url: &str) -> Result<(), Box<dyn std::error::Error>> {
     }
     let mut web_context = wry::WebContext::new(webview_dir);
     let _webview = match WebViewBuilder::with_web_context(&mut web_context)
+        // 只向当前工作台顶层页面提供授权，浏览器链接和 MCP 配置均不携带此值。
+        .with_initialization_script(&format!(
+            "if(window===top && location.origin==='http://127.0.0.1:{port}' && location.pathname==='/') window.__TIANSHELL_DESKTOP__='{grant}';"
+        ))
         .with_url(url)
         .with_ipc_handler(move |req| {
             let msg = req.body().trim();

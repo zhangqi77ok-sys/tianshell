@@ -70,6 +70,7 @@ pub struct ServerOptions {
 
 pub struct RunningServer {
     pub port: u16,
+    pub desktop_grant: String,
     pub token: String,
     pub url: String,
     pub mcp_url: String,
@@ -91,6 +92,8 @@ impl Drop for RunningServer {
 }
 
 pub fn start_workbench(options: ServerOptions) -> Result<RunningServer, String> {
+    // 随机端口用于隔离验证，不能将临时令牌同步给用户的 AI 客户端。
+    let sync_clients = options.port != Some(0);
     let data_dir = options.data_dir.unwrap_or_else(resolve_data_dir);
     std::fs::create_dir_all(&data_dir).map_err(|err| err.to_string())?;
     restrict_user_dir(&data_dir);
@@ -120,7 +123,9 @@ pub fn start_workbench(options: ServerOptions) -> Result<RunningServer, String> 
     let settings = Arc::new(std::sync::Mutex::new(settings));
     let tunnels = Arc::new(TunnelManager::new());
     let bindings = Arc::new(BindingStore::open(data_dir.join("bindings.json")).map_err(|err| err.to_string())?);
+    let desktop_grant = uuid::Uuid::new_v4().to_string();
     let state = AppState {
+        desktop_grant: desktop_grant.clone(),
         token: token.clone(),
         data_dir: data_dir.clone(),
         port: Arc::new(std::sync::atomic::AtomicU16::new(0)),
@@ -198,7 +203,9 @@ pub fn start_workbench(options: ServerOptions) -> Result<RunningServer, String> 
                 std::thread::Builder::new()
                     .name("mcp-client-sync".into())
                     .spawn(move || {
-                        let _ = sync_detected_mcp_clients(&sync_url, &sync_token);
+                        if sync_clients {
+                            let _ = sync_detected_mcp_clients(&sync_url, &sync_token);
+                        }
                     })
                     .ok();
                 let data_dir = thread_state.data_dir.clone();
@@ -233,6 +240,7 @@ pub fn start_workbench(options: ServerOptions) -> Result<RunningServer, String> 
         launch_browser(&url);
     }
     Ok(RunningServer {
+        desktop_grant,
         port: actual,
         token,
         url,
@@ -503,8 +511,22 @@ async fn list_hosts(_auth: Authed, State(state): State<AppState>) -> Response {
     }))
 }
 
-async fn save_host(_auth: Authed, State(state): State<AppState>, Json(body): Json<Value>) -> Response {
-    match lock(&state.hosts).save_draft(&body) {
+/// 已授权主机也禁止通过共享令牌改写，避免替换目标或登录身份。
+fn needs_desktop(body: &Value, existing_grant: bool) -> bool {
+    existing_grant || body["allowCredentialRead"] == true
+}
+
+/// 同一把锁内检查旧记录并保存，避免授权状态在两步之间变化。
+async fn save_host(_auth: Authed, State(state): State<AppState>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
+    let mut hosts = lock(&state.hosts);
+    let id = body["id"].as_str().map(str::trim);
+    let granted = hosts.list().iter().any(|h| Some(h.id.as_str()) == id && h.sudo.allow_credential_read);
+    if needs_desktop(&body, granted) && !token_matches(&headers, None, &state.desktop_grant) {
+        return json_err(StatusCode::FORBIDDEN, "明文授权只能在 TianShell 桌面窗口管理，请在桌面端编辑这台主机。");
+    }
+    let result = hosts.save_draft(&body);
+    drop(hosts);
+    match result {
         Ok(host) => {
             notify_catalog(&state, "hosts");
             json_ok(json!(host))
@@ -2736,6 +2758,19 @@ mod tests {
         let item = rx.recv().await.expect("must emit an error chunk rather than silent EOF");
         let err = item.expect_err("cancelled download must yield Err");
         assert_eq!(err.kind(), ErrorKind::Interrupted);
+    }
+
+    #[test]
+    fn shared_token_cannot_enable_or_modify_granted_hosts() {
+        assert!(needs_desktop(&json!({"allowCredentialRead":true}), false));
+        assert!(needs_desktop(&json!({}), true));
+        assert!(!needs_desktop(&json!({"allowCredentialRead":false}), false));
+        let mut headers = HeaderMap::new();
+        headers.insert("x-tianshell-token", "shared".parse().unwrap());
+        assert!(!token_matches(&headers, None, "desktop"));
+        headers.insert("authorization", "Bearer desktop".parse().unwrap());
+        assert!(token_matches(&headers, None, "desktop"));
+        assert!(token_matches(&headers, None, "shared"));
     }
 
     #[test]
