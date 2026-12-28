@@ -1362,6 +1362,7 @@ button.danger:hover:not(:disabled) { background: rgba(244, 63, 94, 0.1); border-
 .history-cmd { font-family: "JetBrains Mono", Consolas, monospace; font-size: 11px; color: var(--ink); line-height: 1.35; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; word-break: break-all; white-space: pre-wrap; }
 
 dialog { background: var(--surface); color: var(--ink); border: 1px solid var(--line); border-radius: 8px; padding: 18px; width: min(480px, 92vw); box-shadow: var(--dialog-shadow); }
+dialog#settings-dialog { overflow: visible; }
 dialog.wide-dialog { width: min(720px, 94vw); }
 dialog::backdrop { background: var(--dialog-backdrop); backdrop-filter: blur(4px); }
 .dialog-head h2 { margin: 0 0 3px; font-size: 14px; font-weight: 600; }
@@ -1559,6 +1560,170 @@ dialog.editor-dialog.maximized {
 .toast.error { border-color: var(--danger); color: var(--danger); }
 .token-row { display: flex; gap: 6px; align-items: center; }
 .token-row input { flex: 1; min-width: 0; }
+.field-group { display: flex; flex-direction: column; gap: 3px; font-size: 11.5px; }
+.font-combobox { position: relative; flex: 1; min-width: 0; display: flex; align-items: center; }
+.font-combo-input { width: 100%; padding-right: 48px !important; }
+.font-combo-clear,
+.font-combo-toggle {
+  position: absolute;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 20px;
+  height: 20px;
+  min-height: 0;
+  padding: 0;
+  border: none;
+  border-radius: 3px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.font-combo-clear { right: 24px; }
+.font-combo-toggle { right: 4px; }
+.font-combo-clear:hover:not(:disabled),
+.font-combo-toggle:hover:not(:disabled) {
+  background: var(--hover-bg-strong);
+  color: var(--ink);
+  border: none;
+}
+.font-combo-menu {
+  position: absolute;
+  top: calc(100% + 4px);
+  left: 0;
+  right: 0;
+  z-index: 1200;
+  background: var(--popover-bg);
+  border: 1px solid var(--popover-border);
+  border-radius: 8px;
+  box-shadow: var(--popover-shadow);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+  padding: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.font-combo-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-bottom: 4px;
+  border-bottom: 1px solid var(--line);
+}
+.font-combo-tabs {
+  display: inline-flex;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 5px;
+  background: var(--inset-bg);
+  border: 1px solid var(--line);
+}
+.font-combo-tab {
+  min-height: 20px;
+  padding: 1px 8px;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 10.5px;
+  cursor: pointer;
+}
+.font-combo-tab:hover:not(.active) { background: var(--hover-bg-soft); color: var(--ink); border: none; }
+.font-combo-tab.active {
+  background: var(--accent-bg-active);
+  color: var(--accent-soft);
+  font-weight: 600;
+  border: none;
+}
+[data-theme="light"] .font-combo-tab.active {
+  background: var(--surface);
+  color: var(--accent-soft);
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.1);
+}
+.font-combo-count { font-size: 10px; color: var(--muted); white-space: nowrap; }
+.font-combo-list {
+  max-height: 220px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  padding-right: 2px;
+}
+.font-combo-item {
+  width: 100%;
+  min-height: 28px;
+  padding: 4px 8px;
+  border: 1px solid transparent;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--ink);
+  font-size: 12.5px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  text-align: left;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+.font-combo-item:hover:not(:disabled),
+.font-combo-item.active {
+  background: var(--accent-bg-soft);
+  border-color: var(--accent-border);
+  color: var(--ink);
+}
+.font-combo-item.selected .font-combo-name { font-weight: 600; }
+.font-combo-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.font-combo-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+.font-combo-badge {
+  font-size: 9.5px;
+  padding: 0 5px;
+  line-height: 16px;
+  border-radius: 4px;
+  background: var(--hover-bg);
+  color: var(--muted);
+}
+.font-combo-check {
+  font-size: 11px;
+  color: var(--accent-soft);
+  font-weight: 700;
+}
+.font-combo-empty {
+  padding: 14px 8px;
+  text-align: center;
+  color: var(--muted);
+  font-size: 11px;
+}
+.field-hint { font-size: 10.5px; color: var(--muted); line-height: 1.4; }
+.font-preview {
+  display: block;
+  padding: 6px 9px;
+  border-radius: 5px;
+  border: 1px solid var(--line);
+  background: var(--elevated);
+  color: var(--ink);
+  font-size: 14px;
+  line-height: 1.4;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 .host-item.selected { border-color: rgba(59, 130, 246, 0.45); background: rgba(59, 130, 246, 0.08); color: var(--ink); }
 .host-item.failed .host-error, .host-error { color: var(--danger); font-size: 10px; line-height: 1.35; }
 .empty-error { color: var(--danger); }

@@ -117,16 +117,26 @@ fn test_snippet_and_settings_store() {
 
     let mut settings = SettingsStore::load(&cfg_file).unwrap();
     assert_eq!(settings.get().theme, "dark");
+    assert_eq!(settings.get().font_family, "");
     settings
         .update(AppSettings {
             monitor_interval_ms: 1000,
             theme: "light".to_string(),
             font_size: 16,
+            font_family: "JetBrains Mono".to_string(),
             show_hidden_files: false,
             ..AppSettings::default()
         })
         .unwrap();
     assert_eq!(settings.get().theme, "light");
+    assert_eq!(settings.get().font_family, "JetBrains Mono");
+    assert!(settings
+        .apply_patch(&serde_json::json!({ "fontFamily": "Bad;Font" }))
+        .is_err());
+    settings
+        .apply_patch(&serde_json::json!({ "fontFamily": "  Sarasa Term SC  " }))
+        .unwrap();
+    assert_eq!(settings.get().font_family, "Sarasa Term SC");
 }
 
 #[test]

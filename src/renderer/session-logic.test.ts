@@ -18,6 +18,10 @@ import {
   keystrokeRecipients,
   nextFindIndex,
   pasteNeedsConfirm,
+  applyFontChoice,
+  filterFontOptions,
+  resolveTermFont,
+  DEFAULT_TERM_FONT,
   settlePaste,
   planSessionOpen,
   resizeIfChanged,
@@ -297,4 +301,18 @@ test('编辑器只写回打开它的会话，监控只采用仍有效的最新�
   assert.equal(isCurrentGeneration(2, 2), true);
   assert.equal(isCurrentGeneration(1, 2), false);
   assert.equal(isCurrentGeneration(0, 0), false);
+});
+
+test('终端字体栈规范化并自动补齐等宽回退', () => {
+  assert.equal(resolveTermFont(''), DEFAULT_TERM_FONT);
+  assert.equal(resolveTermFont('   '), DEFAULT_TERM_FONT);
+  assert.equal(resolveTermFont('Bad;Font'), DEFAULT_TERM_FONT);
+  assert.equal(resolveTermFont('Consolas'), 'Consolas, "Cascadia Mono", monospace');
+  assert.equal(resolveTermFont('JetBrains Mono'), '"JetBrains Mono", Consolas, "Cascadia Mono", monospace');
+  assert.equal(resolveTermFont('"Maple Mono", Sarasa Term SC, monospace'), '"Maple Mono", "Sarasa Term SC", monospace');
+  assert.deepEqual(filterFontOptions(['Consolas', 'JetBrains Mono', 'Arial'], 'Consolas', false), ['Consolas', 'JetBrains Mono', 'Arial']);
+  assert.deepEqual(filterFontOptions(['Consolas', 'JetBrains Mono', 'Arial'], 'mono', true), ['JetBrains Mono']);
+  assert.deepEqual(filterFontOptions(['Consolas', 'JetBrains Mono', 'Arial'], 'Consolas, jet', true), ['JetBrains Mono']);
+  assert.equal(applyFontChoice('Consolas', 'JetBrains Mono'), 'JetBrains Mono');
+  assert.equal(applyFontChoice('JetBrains Mono, sar', 'Sarasa Term SC'), 'JetBrains Mono, Sarasa Term SC');
 });

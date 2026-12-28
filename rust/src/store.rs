@@ -550,6 +550,16 @@ impl SettingsStore {
         if let Some(size) = patch.get("fontSize").and_then(|v| v.as_u64()) {
             next.font_size = size.min(255) as u8;
         }
+        if let Some(family) = patch.get("fontFamily").and_then(|v| v.as_str()) {
+            let trimmed = family.trim();
+            if has_invalid_font_chars(trimmed) {
+                return Err(StoreError::Invalid("字体名称包含非法字符".into()));
+            }
+            if trimmed.chars().count() > 200 {
+                return Err(StoreError::Invalid("字体名称太长了".into()));
+            }
+            next.font_family = trimmed.to_string();
+        }
         if let Some(interval) = patch.get("monitorIntervalMs").and_then(|v| v.as_u64()) {
             next.monitor_interval_ms = interval;
         }
@@ -670,6 +680,12 @@ fn normalize_settings(mut settings: AppSettings) -> AppSettings {
     if !(11..=22).contains(&settings.font_size) {
         settings.font_size = 14;
     }
+    let font_family = settings.font_family.trim().to_string();
+    settings.font_family = if has_invalid_font_chars(&font_family) || font_family.chars().count() > 200 {
+        String::new()
+    } else {
+        font_family
+    };
     if !(1000..=10_000).contains(&settings.monitor_interval_ms) {
         settings.monitor_interval_ms = 2500;
     }
@@ -679,6 +695,12 @@ fn normalize_settings(mut settings: AppSettings) -> AppSettings {
     settings.download_dir = settings.download_dir.trim().to_string();
     settings.ignored_update_version = crate::updater::normalize_version(&settings.ignored_update_version);
     settings
+}
+
+fn has_invalid_font_chars(value: &str) -> bool {
+    value
+        .chars()
+        .any(|c| c == '\0' || c == '\r' || c == '\n' || c == ';' || c == '{' || c == '}')
 }
 
 fn require_text(value: Option<&Value>, label: &str, max: usize) -> Result<String, StoreError> {
