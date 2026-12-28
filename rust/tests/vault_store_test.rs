@@ -50,6 +50,7 @@ fn test_host_store_crud_and_cycle() {
             auth_type: AuthType::Password,
             secret: store.seal_secret("pw1").unwrap(),
             passphrase: None,
+            sudo: Default::default(),
             group_id: None,
             jump_host_id: None,
             tags: vec!["jump".to_string()],
@@ -71,6 +72,7 @@ fn test_host_store_crud_and_cycle() {
             auth_type: AuthType::Password,
             secret: store.seal_secret("pw2").unwrap(),
             passphrase: None,
+            sudo: Default::default(),
             group_id: None,
             jump_host_id: Some(h1.id.clone()),
             tags: vec![],
@@ -181,4 +183,32 @@ fn test_group_rename_keeps_id_and_rejects_duplicates() {
     assert_eq!(renamed.id, first.id);
     assert_eq!(renamed.name, "运维");
     assert_eq!(store.list_groups().len(), 1);
+}
+
+/// 覆盖旧主机默认值、加密保存、保留及显式清除。
+#[test]
+fn sudo_store_roundtrip() {
+    let dir = tempdir().unwrap();
+    let file = dir.path().join("hosts.json");
+    let key = load_or_create_master_key(&dir.path().join("vault.key")).unwrap();
+    let mut store = HostStore::load(&file, key).unwrap();
+    let mut draft = json!({"alias":"demo","host":"example.org","username":"ops","authType":"password","secret":"login-only"});
+    let host = store.save_draft(&draft).unwrap();
+    let public = serde_json::to_value(&host).unwrap();
+    assert_eq!(public["allowCredentialRead"], false);
+    assert_eq!(public["autoSudo"], true);
+    draft["id"] = json!(host.id);
+    draft["sudoUsername"] = json!("admin");
+    draft["sudoPassword"] = json!("different-sudo-test");
+    draft["allowCredentialRead"] = json!(true);
+    let public = serde_json::to_value(store.save_draft(&draft).unwrap()).unwrap();
+    assert_eq!(public["hasSudoPassword"], true);
+    assert_eq!(public["allowCredentialRead"], true);
+    assert!(!public.to_string().contains("different-sudo-test"));
+    assert!(!std::fs::read_to_string(&file).unwrap().contains("different-sudo-test"));
+    let mut store = HostStore::load(&file, key).unwrap();
+    draft["sudoPassword"] = json!("");
+    assert_eq!(serde_json::to_value(store.save_draft(&draft).unwrap()).unwrap()["hasSudoPassword"], true);
+    draft["clearSudoPassword"] = json!(true);
+    assert_eq!(serde_json::to_value(store.save_draft(&draft).unwrap()).unwrap()["hasSudoPassword"], false);
 }

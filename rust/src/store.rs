@@ -199,6 +199,50 @@ impl HostStore {
         Ok(record)
     }
 
+    /// 落盘失败也回滚内存授权，不能在用户看到保存失败后放行明文请求。
+    fn persist_draft(&mut self, record: &HostRecord, previous: Option<HostRecord>) -> Result<(), StoreError> {
+        let pos = self.hosts.iter().position(|h| h.id == record.id).unwrap_or(self.hosts.len());
+        if previous.is_some() {
+            self.hosts[pos] = record.clone();
+        } else {
+            self.hosts.push(record.clone());
+        }
+        if let Err(err) = self.persist() {
+            if let Some(old) = previous {
+                self.hosts[pos] = old;
+            } else {
+                self.hosts.pop();
+            }
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    /// 编辑时空密码表示保留，仅显式清除才恢复使用 SSH 登录密码。
+    fn sudo_settings(&self, draft: &Value, old: Option<&HostRecord>) -> Result<crate::types::SudoSettings, StoreError> {
+        let mut settings = old.map(|h| h.sudo.clone()).unwrap_or_default();
+        if draft.get("sudoUsername").is_some() {
+            settings.sudo_username = text_field(draft, "sudoUsername");
+        }
+        if let Some(user) = &settings.sudo_username {
+            if user.starts_with('-') || user.len() > 128 || user.chars().any(|c| c.is_control() || c.is_whitespace()) {
+                return Err(StoreError::Invalid("sudo 账号格式有误，请检查空格、长度和开头的短横线。".into()));
+            }
+        }
+        if draft["clearSudoPassword"] == true {
+            settings.sudo_password = None;
+        } else if let Some(password) = draft["sudoPassword"].as_str().filter(|s| !s.is_empty()) {
+            if password.contains(['\r', '\n', '\0']) {
+                return Err(StoreError::Invalid("sudo 密码中包含换行或空字符，请重新输入。".into()));
+            }
+            settings.sudo_password = Some(self.seal_secret(password)?);
+        }
+        settings.auto_sudo = draft["autoSudo"].as_bool().unwrap_or(settings.auto_sudo);
+        settings.allow_credential_read = draft["allowCredentialRead"].as_bool().unwrap_or(settings.allow_credential_read);
+        Ok(settings)
+    }
+
+    /// 验证主机草稿并加密保存凭据。
     pub fn save_draft(&mut self, draft: &Value) -> Result<PublicHost, StoreError> {
         let id_opt = text_field(draft, "id");
         let existing = if let Some(id) = &id_opt {
@@ -290,6 +334,7 @@ impl HostStore {
             auth_type: auth,
             secret,
             passphrase,
+            sudo: self.sudo_settings(draft, existing.as_ref())?,
             fingerprint,
             group_id,
             jump_host_id,
@@ -304,12 +349,7 @@ impl HostStore {
         if let Some(jump_id) = &record.jump_host_id {
             self.check_cycle(&record.id, jump_id)?;
         }
-        if let Some(existing_pos) = self.hosts.iter().position(|h| h.id == record.id) {
-            self.hosts[existing_pos] = record.clone();
-        } else {
-            self.hosts.push(record.clone());
-        }
-        self.persist()?;
+        self.persist_draft(&record, existing)?;
         Ok(record.to_public())
     }
 

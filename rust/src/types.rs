@@ -28,6 +28,8 @@ pub struct HostRecord {
     pub secret: String,
     #[serde(default)]
     pub passphrase: Option<String>,
+    #[serde(flatten)]
+    pub sudo: SudoSettings,
     #[serde(default, rename = "fingerprint", alias = "knownFingerprint")]
     pub fingerprint: Option<String>,
     #[serde(default, rename = "groupId", alias = "group")]
@@ -44,6 +46,22 @@ pub struct HostRecord {
     pub updated_at: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct SudoSettings {
+    pub sudo_username: Option<String>,
+    pub sudo_password: Option<String>,
+    pub auto_sudo: bool,
+    pub allow_credential_read: bool,
+}
+
+impl Default for SudoSettings {
+    /// 老主机可使用受控提权，明文共享必须单独授权。
+    fn default() -> Self {
+        Self { sudo_username: None, sudo_password: None, auto_sudo: true, allow_credential_read: false }
+    }
+}
+
 impl HostRecord {
     pub fn to_public(&self) -> PublicHost {
         PublicHost {
@@ -54,6 +72,10 @@ impl HostRecord {
             username: self.username.clone(),
             auth_type: self.auth_type.clone(),
             has_passphrase: self.passphrase.as_ref().map(|s| !s.is_empty()).unwrap_or(false),
+            sudo_username: self.sudo.sudo_username.clone(),
+            has_sudo_password: self.sudo.sudo_password.is_some(),
+            auto_sudo: self.sudo.auto_sudo,
+            allow_credential_read: self.sudo.allow_credential_read,
             fingerprint: self.fingerprint.clone(),
             group_id: self.group_id.clone(),
             jump_host_id: self.jump_host_id.clone(),
@@ -76,6 +98,14 @@ pub struct PublicHost {
     pub auth_type: AuthType,
     #[serde(rename = "hasPassphrase")]
     pub has_passphrase: bool,
+    #[serde(rename = "sudoUsername")]
+    pub sudo_username: Option<String>,
+    #[serde(rename = "hasSudoPassword")]
+    pub has_sudo_password: bool,
+    #[serde(rename = "autoSudo")]
+    pub auto_sudo: bool,
+    #[serde(rename = "allowCredentialRead")]
+    pub allow_credential_read: bool,
     pub fingerprint: Option<String>,
     #[serde(rename = "groupId")]
     pub group_id: Option<String>,
