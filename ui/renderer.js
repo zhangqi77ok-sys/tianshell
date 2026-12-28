@@ -6987,6 +6987,38 @@ WARNING: This link could potentially be dangerous`)) {
     const prefix = rawInput.slice(0, idx).trim();
     return prefix ? `${prefix}, ${chosen}` : chosen;
   }
+  function collectSnippetCategories(items) {
+    const seen = /* @__PURE__ */ new Set();
+    const out = [];
+    for (const item of items) {
+      const cat = item.category.trim();
+      if (!cat) continue;
+      const key = cat.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(cat);
+    }
+    return out;
+  }
+  function mergeSnippetCategories(existing, fallback = "\u5E38\u7528") {
+    const out = collectSnippetCategories(existing.map((category) => ({ category })));
+    const fb = fallback.trim();
+    if (fb && !out.some((cat) => cat.toLowerCase() === fb.toLowerCase())) {
+      out.unshift(fb);
+    }
+    return out;
+  }
+  function filterQuickOps(items, selectedCategory, rawQuery) {
+    const catFilter = selectedCategory.trim().toLowerCase();
+    const query = rawQuery.trim().toLowerCase();
+    return items.filter((item) => {
+      if (catFilter && catFilter !== "all" && item.category.trim().toLowerCase() !== catFilter) {
+        return false;
+      }
+      if (!query) return true;
+      return item.name.toLowerCase().includes(query) || item.category.toLowerCase().includes(query) || item.command.toLowerCase().includes(query);
+    });
+  }
 
   // src/renderer/sftp-logic.ts
   var PARALLEL_UPLOAD_THRESHOLD_BYTES = 64 * 1024 * 1024;
@@ -9249,20 +9281,226 @@ WARNING: This link could potentially be dangerous`)) {
     }
     bindDialogs() {
       const snipDlg = document.getElementById("snippet-dialog");
+      const snipName = document.getElementById("snip-name");
+      const snipCat = document.getElementById("snip-cat");
+      const snipCmd = document.getElementById("snip-cmd");
+      const catCombo = document.getElementById("snip-cat-combobox");
+      const catMenu = document.getElementById("snip-cat-menu");
+      const catList = document.getElementById("snip-cat-list");
+      const catClear = document.getElementById("clear-snip-cat");
+      const catToggle = document.getElementById("toggle-snip-cat");
+      let catMenuOpen = false;
+      let catQueryActive = false;
+      let catActiveIdx = -1;
+      let catVisible = [];
+      const syncCatClear = () => {
+        if (!snipCat || !catClear) return;
+        catClear.classList.toggle("hidden", snipCat.value.length === 0);
+      };
+      const getCatPool = () => this.deps.getSnippetCategories?.() ?? ["\u5E38\u7528"];
+      const renderCatMenu = (scrollToSelected = false) => {
+        if (!catList || !snipCat) return;
+        const pool = getCatPool();
+        const q = catQueryActive ? snipCat.value.trim().toLowerCase() : "";
+        catVisible = q ? pool.filter((c) => c.toLowerCase().includes(q)) : pool;
+        const exactExists = pool.some((c) => c.toLowerCase() === snipCat.value.trim().toLowerCase());
+        if (catVisible.length === 0) {
+          catActiveIdx = -1;
+          const empty = document.createElement("div");
+          empty.className = "font-combo-empty";
+          empty.textContent = snipCat.value.trim() ? `\u4FDD\u5B58\u65F6\u5C06\u65B0\u5EFA\u5206\u7C7B\u300C${snipCat.value.trim()}\u300D` : "\u6682\u65E0\u5DF2\u6709\u5206\u7C7B\uFF0C\u53EF\u76F4\u63A5\u8F93\u5165\u521B\u5EFA";
+          catList.replaceChildren(empty);
+          return;
+        }
+        const curLower = snipCat.value.trim().toLowerCase();
+        if (scrollToSelected) {
+          catActiveIdx = catVisible.findIndex((c) => c.toLowerCase() === curLower);
+        } else if (catActiveIdx >= catVisible.length) {
+          catActiveIdx = catVisible.length - 1;
+        }
+        const nodes = catVisible.map((cat, idx) => {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "font-combo-item";
+          btn.setAttribute("role", "option");
+          const selected = cat.toLowerCase() === curLower;
+          if (selected) btn.classList.add("selected");
+          if (idx === catActiveIdx) btn.classList.add("active");
+          btn.setAttribute("aria-selected", selected ? "true" : "false");
+          btn.dataset.index = String(idx);
+          const nameSpan = document.createElement("span");
+          nameSpan.className = "font-combo-name";
+          nameSpan.textContent = cat;
+          btn.appendChild(nameSpan);
+          if (selected) {
+            const check = document.createElement("span");
+            check.className = "font-combo-check";
+            check.textContent = "\u2713";
+            btn.appendChild(check);
+          }
+          return btn;
+        });
+        if (catQueryActive && snipCat.value.trim() && !exactExists) {
+          const tip = document.createElement("div");
+          tip.className = "font-combo-empty";
+          tip.textContent = `\u4FDD\u5B58\u65F6\u5C06\u65B0\u5EFA\u5206\u7C7B\u300C${snipCat.value.trim()}\u300D`;
+          catList.replaceChildren(...nodes, tip);
+        } else {
+          catList.replaceChildren(...nodes);
+        }
+        if (scrollToSelected && catActiveIdx >= 0) {
+          nodes[catActiveIdx]?.scrollIntoView({ block: "nearest" });
+        }
+      };
+      const openCatMenu = (scrollToSelected = true) => {
+        if (!catMenu || !snipCat) return;
+        catMenuOpen = true;
+        catMenu.classList.remove("hidden");
+        snipCat.setAttribute("aria-expanded", "true");
+        renderCatMenu(scrollToSelected);
+      };
+      const closeCatMenu = () => {
+        catMenuOpen = false;
+        catQueryActive = false;
+        catActiveIdx = -1;
+        catMenu?.classList.add("hidden");
+        snipCat?.setAttribute("aria-expanded", "false");
+      };
+      const chooseCat = (cat) => {
+        if (!snipCat) return;
+        snipCat.value = cat;
+        syncCatClear();
+        closeCatMenu();
+        snipCat.focus();
+      };
+      const updateCatActive = (nextIdx, scroll = true) => {
+        if (!catList || catVisible.length === 0) return;
+        const wrapped = (nextIdx % catVisible.length + catVisible.length) % catVisible.length;
+        catActiveIdx = wrapped;
+        const items = catList.querySelectorAll(".font-combo-item");
+        items.forEach((el, idx) => {
+          const active = idx === wrapped;
+          el.classList.toggle("active", active);
+          if (active && scroll) el.scrollIntoView({ block: "nearest" });
+        });
+      };
       document.getElementById("history-refresh")?.addEventListener("click", () => void this.refreshHistory());
       document.getElementById("history-filter")?.addEventListener("input", (event) => {
         this.historyQuery = event.target.value;
         void this.refreshHistory();
       });
-      document.getElementById("add-snippet")?.addEventListener("click", () => snipDlg.showModal());
+      document.getElementById("add-snippet")?.addEventListener("click", () => {
+        if (snipName) snipName.value = "";
+        if (snipCmd) snipCmd.value = "";
+        const activeCat = this.deps.getActiveSnippetCategory?.();
+        if (snipCat) snipCat.value = activeCat && activeCat !== "all" ? activeCat : "\u5E38\u7528";
+        closeCatMenu();
+        syncCatClear();
+        snipDlg.showModal();
+      });
       document.getElementById("cancel-snippet")?.addEventListener("click", () => snipDlg.close());
+      snipDlg.addEventListener("cancel", (e) => {
+        if (catMenuOpen) {
+          e.preventDefault();
+          closeCatMenu();
+        }
+      });
+      snipDlg.addEventListener("close", () => closeCatMenu());
+      snipDlg.addEventListener("mousedown", (e) => {
+        if (catMenuOpen && catCombo && !catCombo.contains(e.target)) {
+          closeCatMenu();
+        }
+      });
+      snipCat?.addEventListener("click", () => {
+        if (!catMenuOpen) {
+          catQueryActive = false;
+          openCatMenu(true);
+        }
+      });
+      snipCat?.addEventListener("input", () => {
+        catQueryActive = true;
+        syncCatClear();
+        if (!catMenuOpen) openCatMenu(false);
+        else {
+          catActiveIdx = -1;
+          renderCatMenu(false);
+        }
+      });
+      snipCat?.addEventListener("keydown", (e) => {
+        if (e.key === "ArrowDown") {
+          e.preventDefault();
+          if (!catMenuOpen) {
+            catQueryActive = false;
+            openCatMenu(true);
+          } else {
+            updateCatActive(catActiveIdx + 1);
+          }
+          return;
+        }
+        if (e.key === "ArrowUp") {
+          e.preventDefault();
+          if (!catMenuOpen) {
+            catQueryActive = false;
+            openCatMenu(true);
+          } else {
+            updateCatActive(catActiveIdx < 0 ? catVisible.length - 1 : catActiveIdx - 1);
+          }
+          return;
+        }
+        if (e.key === "Enter" && catMenuOpen && catActiveIdx >= 0 && catVisible[catActiveIdx]) {
+          e.preventDefault();
+          chooseCat(catVisible[catActiveIdx]);
+          return;
+        }
+        if (e.key === "Escape" && catMenuOpen) {
+          e.preventDefault();
+          e.stopPropagation();
+          closeCatMenu();
+        }
+      });
+      catToggle?.addEventListener("mousedown", (e) => e.preventDefault());
+      catToggle?.addEventListener("click", () => {
+        if (catMenuOpen) closeCatMenu();
+        else {
+          catQueryActive = false;
+          openCatMenu(true);
+          snipCat?.focus();
+        }
+      });
+      catClear?.addEventListener("mousedown", (e) => e.preventDefault());
+      catClear?.addEventListener("click", () => {
+        if (!snipCat) return;
+        snipCat.value = "";
+        catQueryActive = false;
+        syncCatClear();
+        openCatMenu(false);
+        snipCat.focus();
+      });
+      catList?.addEventListener("mousedown", (e) => {
+        if (e.target?.closest(".font-combo-item")) e.preventDefault();
+      });
+      catList?.addEventListener("mousemove", (e) => {
+        const item = e.target?.closest(".font-combo-item");
+        if (!item) return;
+        const idx = Number(item.dataset.index);
+        if (Number.isInteger(idx) && idx !== catActiveIdx && catVisible[idx]) {
+          updateCatActive(idx, false);
+        }
+      });
+      catList?.addEventListener("click", (e) => {
+        const item = e.target?.closest(".font-combo-item");
+        if (!item) return;
+        const idx = Number(item.dataset.index);
+        const chosen = catVisible[idx];
+        if (chosen) chooseCat(chosen);
+      });
       document.getElementById("snippet-form")?.addEventListener("submit", async (e) => {
         e.preventDefault();
         try {
           await webApi.saveSnippet({
-            name: document.getElementById("snip-name").value,
-            category: document.getElementById("snip-cat").value,
-            command: document.getElementById("snip-cmd").value
+            name: snipName ? snipName.value : "",
+            category: snipCat ? snipCat.value.trim() || "\u5E38\u7528" : "\u5E38\u7528",
+            command: snipCmd ? snipCmd.value : ""
           });
           snipDlg.close();
           this.deps.reloadQuickOps?.();
@@ -10093,7 +10331,9 @@ WARNING: This link could potentially be dangerous`)) {
     confirm: confirmAction,
     reloadQuickOps: () => {
       void renderQuickOpsBar();
-    }
+    },
+    getSnippetCategories: () => mergeSnippetCategories(collectSnippetCategories(quickOpsAllItems)),
+    getActiveSnippetCategory: () => activeQuickOpsCategory
   });
   function handleWsEvent(msg) {
     const type = String(msg.type || "");
@@ -10192,27 +10432,51 @@ WARNING: This link could potentially be dangerous`)) {
     { icon: "\u{1F50D}", name: "\u5F53\u524D\u76EE\u5F55\u5927\u6587\u4EF6 Top10", category: "\u78C1\u76D8", command: "du -ah -d 1 . 2>/dev/null | sort -rh | head -n 10", isBuiltin: true },
     { icon: "\u{1F6A8}", name: "\u7CFB\u7EDF\u6838\u5FC3\u9519\u8BEF\u65E5\u5FD7", category: "\u7CFB\u7EDF", command: "journalctl -p 3 -xb -n 30 --no-pager 2>/dev/null || dmesg | tail -n 30", isBuiltin: true }
   ];
-  async function renderQuickOpsBar() {
+  var quickOpsAllItems = [...BUILTIN_QUICK_OPS];
+  var activeQuickOpsCategory = "all";
+  var quickOpsQuery = "";
+  function paintQuickOps() {
+    const catsEl = document.getElementById("quick-ops-cats");
     const container = document.getElementById("quick-ops-list");
     if (!container) return;
+    const categories = collectSnippetCategories(quickOpsAllItems);
+    if (activeQuickOpsCategory !== "all" && !categories.some((c) => c.toLowerCase() === activeQuickOpsCategory.toLowerCase())) {
+      activeQuickOpsCategory = "all";
+    }
+    if (catsEl) {
+      const chips = [];
+      const makeCatChip = (label, value) => {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "ops-cat-chip";
+        btn.setAttribute("role", "tab");
+        const active = activeQuickOpsCategory.toLowerCase() === value.toLowerCase();
+        btn.classList.toggle("active", active);
+        btn.setAttribute("aria-selected", active ? "true" : "false");
+        btn.textContent = label;
+        btn.addEventListener("click", (event) => {
+          event.stopPropagation();
+          activeQuickOpsCategory = value;
+          paintQuickOps();
+        });
+        return btn;
+      };
+      chips.push(makeCatChip("\u5168\u90E8", "all"));
+      for (const cat of categories) {
+        chips.push(makeCatChip(cat, cat));
+      }
+      catsEl.replaceChildren(...chips);
+    }
     container.textContent = "";
-    let userSnippets = [];
-    try {
-      userSnippets = await webApi.listSnippets();
-    } catch {
+    const visible = filterQuickOps(quickOpsAllItems, activeQuickOpsCategory, quickOpsQuery);
+    if (visible.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "ops-empty-hint";
+      empty.textContent = quickOpsQuery.trim() ? "\u6CA1\u6709\u5339\u914D\u7684\u5FEB\u6377\u6307\u4EE4\uFF0C\u53EF\u5C1D\u8BD5\u6E05\u7A7A\u641C\u7D22\u6216\u5207\u6362\u5206\u7C7B\u3002" : "\u5F53\u524D\u5206\u7C7B\u4E0B\u6682\u65E0\u5FEB\u6377\u6307\u4EE4\u3002";
+      container.appendChild(empty);
+      return;
     }
-    const items = [...BUILTIN_QUICK_OPS];
-    for (const s of userSnippets) {
-      items.push({
-        icon: "\u26A1",
-        name: s.name,
-        category: s.category || "\u81EA\u5B9A\u4E49",
-        command: s.command,
-        isBuiltin: false,
-        id: s.id
-      });
-    }
-    for (const op of items) {
+    for (const op of visible) {
       const chip = document.createElement("div");
       chip.className = "quick-chip";
       chip.title = `${op.name} [${op.category}]:
@@ -10260,6 +10524,28 @@ ${op.command}`;
       });
       container.appendChild(chip);
     }
+  }
+  async function renderQuickOpsBar() {
+    const container = document.getElementById("quick-ops-list");
+    if (!container) return;
+    let userSnippets = [];
+    try {
+      userSnippets = await webApi.listSnippets();
+    } catch {
+    }
+    const items = [...BUILTIN_QUICK_OPS];
+    for (const s of userSnippets) {
+      items.push({
+        icon: "\u26A1",
+        name: s.name,
+        category: s.category || "\u81EA\u5B9A\u4E49",
+        command: s.command,
+        isBuiltin: false,
+        id: s.id
+      });
+    }
+    quickOpsAllItems = items;
+    paintQuickOps();
   }
   async function refreshLive(kind) {
     if (kind === "snippets" || kind === "disk") {
@@ -11195,6 +11481,10 @@ ${op.command}`;
     tabSnippets?.addEventListener("click", (e) => {
       e.stopPropagation();
       switchOpsTab("snippets");
+    });
+    document.getElementById("snippet-filter")?.addEventListener("input", (e) => {
+      quickOpsQuery = e.target.value;
+      paintQuickOps();
     });
     tabHistory?.addEventListener("click", (e) => {
       e.stopPropagation();

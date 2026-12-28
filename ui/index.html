@@ -64,6 +64,10 @@
 
               <!-- Tab 1 内容：快捷指令视图 -->
               <div id="ops-view-snippets" class="ops-tab-view active" role="tabpanel" aria-labelledby="ops-tab-snippets">
+                <div class="ops-snippet-search-row">
+                  <input id="snippet-filter" type="search" placeholder="搜索名称、分类或命令..." autocomplete="off" aria-label="搜索快捷指令" />
+                </div>
+                <div id="quick-ops-cats" class="ops-cat-tabs" role="tablist" aria-label="快捷指令分类"></div>
                 <div id="quick-ops-list" class="quick-ops-list"></div>
                 <div class="ops-menu-footer">
                   <button id="add-snippet" class="btn-ghost-sm" type="button" title="新增自定义快捷命令">+ 新增快捷指令</button>
@@ -463,7 +467,29 @@
       <form id="snippet-form">
         <header class="dialog-head"><h2>新增快捷命令</h2></header>
         <label>名称<input id="snip-name" required /></label>
-        <label>分类<input id="snip-cat" value="常用" /></label>
+        <div class="field-group">
+          <label for="snip-cat">分类</label>
+          <span class="font-combobox" id="snip-cat-combobox">
+            <input
+              id="snip-cat"
+              class="font-combo-input"
+              type="text"
+              value="常用"
+              maxlength="40"
+              placeholder="选择已有分类或输入新分类"
+              autocomplete="off"
+              role="combobox"
+              aria-autocomplete="list"
+              aria-expanded="false"
+              aria-controls="snip-cat-menu"
+            />
+            <button type="button" id="clear-snip-cat" class="font-combo-clear" title="清空分类输入" aria-label="清空分类输入">✕</button>
+            <button type="button" id="toggle-snip-cat" class="font-combo-toggle" title="展开已有分类" aria-label="展开已有分类" tabindex="-1">▾</button>
+            <div id="snip-cat-menu" class="font-combo-menu hidden" role="listbox" aria-label="已有快捷命令分类">
+              <div id="snip-cat-list" class="font-combo-list"></div>
+            </div>
+          </span>
+        </div>
         <label>命令内容<textarea id="snip-cmd" required spellcheck="false"></textarea></label>
         <div class="dialog-actions"><button type="button" id="cancel-snippet">取消</button><button type="submit" class="primary">保存</button></div>
       </form>

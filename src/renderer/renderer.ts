@@ -13,7 +13,10 @@ import {
   broadcastRecipients,
   claimSingleFlight,
   clearScreenInput,
+  collectSnippetCategories,
   filterFontOptions,
+  filterQuickOps,
+  mergeSnippetCategories,
   quickCommandInput,
   inputDelivery,
   keystrokeRecipients,
@@ -485,6 +488,8 @@ const monCtrl = new MonitorAndToolsController({
   toast: showToast,
   confirm: confirmAction,
   reloadQuickOps: () => { void renderQuickOpsBar(); },
+  getSnippetCategories: () => mergeSnippetCategories(collectSnippetCategories(quickOpsAllItems)),
+  getActiveSnippetCategory: () => activeQuickOpsCategory,
 });
 
 function handleWsEvent(msg: Record<string, unknown>): void {
@@ -597,31 +602,61 @@ const BUILTIN_QUICK_OPS: QuickOpItem[] = [
   { icon: '🚨', name: '系统核心错误日志', category: '系统', command: 'journalctl -p 3 -xb -n 30 --no-pager 2>/dev/null || dmesg | tail -n 30', isBuiltin: true },
 ];
 
-async function renderQuickOpsBar(): Promise<void> {
+let quickOpsAllItems: QuickOpItem[] = [...BUILTIN_QUICK_OPS];
+let activeQuickOpsCategory = 'all';
+let quickOpsQuery = '';
+
+function paintQuickOps(): void {
+  const catsEl = document.getElementById('quick-ops-cats');
   const container = document.getElementById('quick-ops-list');
   if (!container) return;
+
+  const categories = collectSnippetCategories(quickOpsAllItems);
+  if (
+    activeQuickOpsCategory !== 'all'
+    && !categories.some((c) => c.toLowerCase() === activeQuickOpsCategory.toLowerCase())
+  ) {
+    activeQuickOpsCategory = 'all';
+  }
+
+  if (catsEl) {
+    const chips: HTMLButtonElement[] = [];
+    const makeCatChip = (label: string, value: string) => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'ops-cat-chip';
+      btn.setAttribute('role', 'tab');
+      const active = activeQuickOpsCategory.toLowerCase() === value.toLowerCase();
+      btn.classList.toggle('active', active);
+      btn.setAttribute('aria-selected', active ? 'true' : 'false');
+      btn.textContent = label;
+      btn.addEventListener('click', (event) => {
+        event.stopPropagation();
+        activeQuickOpsCategory = value;
+        paintQuickOps();
+      });
+      return btn;
+    };
+    chips.push(makeCatChip('全部', 'all'));
+    for (const cat of categories) {
+      chips.push(makeCatChip(cat, cat));
+    }
+    catsEl.replaceChildren(...chips);
+  }
+
   container.textContent = '';
-
-  let userSnippets: { id: string; name: string; category: string; command: string }[] = [];
-  try {
-    userSnippets = await webApi.listSnippets();
-  } catch {
-    // fallback
+  const visible = filterQuickOps(quickOpsAllItems, activeQuickOpsCategory, quickOpsQuery);
+  if (visible.length === 0) {
+    const empty = document.createElement('div');
+    empty.className = 'ops-empty-hint';
+    empty.textContent = quickOpsQuery.trim()
+      ? '没有匹配的快捷指令，可尝试清空搜索或切换分类。'
+      : '当前分类下暂无快捷指令。';
+    container.appendChild(empty);
+    return;
   }
 
-  const items: QuickOpItem[] = [...BUILTIN_QUICK_OPS];
-  for (const s of userSnippets) {
-    items.push({
-      icon: '⚡',
-      name: s.name,
-      category: s.category || '自定义',
-      command: s.command,
-      isBuiltin: false,
-      id: s.id,
-    });
-  }
-
-  for (const op of items) {
+  for (const op of visible) {
     const chip = document.createElement('div');
     chip.className = 'quick-chip';
     chip.title = `${op.name} [${op.category}]:\n${op.command}`;
@@ -672,6 +707,32 @@ async function renderQuickOpsBar(): Promise<void> {
     });
     container.appendChild(chip);
   }
+}
+
+async function renderQuickOpsBar(): Promise<void> {
+  const container = document.getElementById('quick-ops-list');
+  if (!container) return;
+
+  let userSnippets: { id: string; name: string; category: string; command: string }[] = [];
+  try {
+    userSnippets = await webApi.listSnippets();
+  } catch {
+    // fallback
+  }
+
+  const items: QuickOpItem[] = [...BUILTIN_QUICK_OPS];
+  for (const s of userSnippets) {
+    items.push({
+      icon: '⚡',
+      name: s.name,
+      category: s.category || '自定义',
+      command: s.command,
+      isBuiltin: false,
+      id: s.id,
+    });
+  }
+  quickOpsAllItems = items;
+  paintQuickOps();
 }
 
 async function refreshLive(kind: string): Promise<void> {
@@ -1713,6 +1774,10 @@ function bindGlobalUi(): void {
   tabSnippets?.addEventListener('click', (e) => {
     e.stopPropagation();
     switchOpsTab('snippets');
+  });
+  document.getElementById('snippet-filter')?.addEventListener('input', (e) => {
+    quickOpsQuery = (e.target as HTMLInputElement).value;
+    paintQuickOps();
   });
   tabHistory?.addEventListener('click', (e) => {
     e.stopPropagation();

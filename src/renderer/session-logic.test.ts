@@ -19,7 +19,10 @@ import {
   nextFindIndex,
   pasteNeedsConfirm,
   applyFontChoice,
+  collectSnippetCategories,
   filterFontOptions,
+  filterQuickOps,
+  mergeSnippetCategories,
   resolveTermFont,
   DEFAULT_TERM_FONT,
   settlePaste,
@@ -315,4 +318,21 @@ test('终端字体栈规范化并自动补齐等宽回退', () => {
   assert.deepEqual(filterFontOptions(['Consolas', 'JetBrains Mono', 'Arial'], 'Consolas, jet', true), ['JetBrains Mono']);
   assert.equal(applyFontChoice('Consolas', 'JetBrains Mono'), 'JetBrains Mono');
   assert.equal(applyFontChoice('JetBrains Mono, sar', 'Sarasa Term SC'), 'JetBrains Mono, Sarasa Term SC');
+});
+
+test('快捷指令分类聚合、弹窗候选与关键词筛选', () => {
+  const ops = [
+    { name: '系统负载', category: '系统', command: 'uptime' },
+    { name: '监听端口', category: '网络', command: 'ss -tulpn' },
+    { name: 'Git 状态', category: 'Git', command: 'git status' },
+    { name: 'Git 提交', category: 'git', command: 'git log' },
+    { name: '无分类', category: '  ', command: 'ls' },
+  ];
+  assert.deepEqual(collectSnippetCategories(ops), ['系统', '网络', 'Git']);
+  assert.deepEqual(mergeSnippetCategories(['系统', '网络']), ['常用', '系统', '网络']);
+  assert.deepEqual(mergeSnippetCategories(['系统', '常用', '网络']), ['系统', '常用', '网络']);
+  assert.deepEqual(filterQuickOps(ops, 'all', ''), ops);
+  assert.deepEqual(filterQuickOps(ops, 'Git', '').map((x) => x.name), ['Git 状态', 'Git 提交']);
+  assert.deepEqual(filterQuickOps(ops, 'all', 'ss -tulpn').map((x) => x.name), ['监听端口']);
+  assert.deepEqual(filterQuickOps(ops, '网络', 'uptime'), []);
 });

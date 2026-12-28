@@ -312,3 +312,49 @@ export function applyFontChoice(rawInput: string, chosen: string): string {
   const prefix = rawInput.slice(0, idx).trim();
   return prefix ? `${prefix}, ${chosen}` : chosen;
 }
+
+/** 汇总快捷指令中出现的所有非空分类（保持首次出现顺序并忽略大小写去重）。 */
+export function collectSnippetCategories(items: ReadonlyArray<{ category: string }>): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of items) {
+    const cat = item.category.trim();
+    if (!cat) continue;
+    const key = cat.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(cat);
+  }
+  return out;
+}
+
+/** 汇总新增快捷命令弹窗可选分类，确保默认分类「常用」始终可快速选择。 */
+export function mergeSnippetCategories(existing: ReadonlyArray<string>, fallback = '常用'): string[] {
+  const out = collectSnippetCategories(existing.map((category) => ({ category })));
+  const fb = fallback.trim();
+  if (fb && !out.some((cat) => cat.toLowerCase() === fb.toLowerCase())) {
+    out.unshift(fb);
+  }
+  return out;
+}
+
+/** 按分类与关键词（匹配名称、分类或命令内容）同时过滤快捷指令列表。 */
+export function filterQuickOps<T extends { name: string; category: string; command: string }>(
+  items: ReadonlyArray<T>,
+  selectedCategory: string,
+  rawQuery: string,
+): T[] {
+  const catFilter = selectedCategory.trim().toLowerCase();
+  const query = rawQuery.trim().toLowerCase();
+  return items.filter((item) => {
+    if (catFilter && catFilter !== 'all' && item.category.trim().toLowerCase() !== catFilter) {
+      return false;
+    }
+    if (!query) return true;
+    return (
+      item.name.toLowerCase().includes(query)
+      || item.category.toLowerCase().includes(query)
+      || item.command.toLowerCase().includes(query)
+    );
+  });
+}
