@@ -15,6 +15,7 @@ import type {
 declare global {
   interface Window {
     __TIANSHELL_TOKEN__?: string;
+    __TIANSHELL_DESKTOP__?: string;
   }
 }
 
@@ -74,7 +75,15 @@ export interface HistoryEntry {
 
 export const webApi = {
   getHosts: () => apiRequest<{ hosts: PublicHost[]; groups: HostGroup[]; dataDir: string }>('/api/hosts'),
-  saveHost: (draft: HostDraft) => apiRequest<PublicHost>('/api/hosts', { method: 'POST', body: JSON.stringify(draft) }),
+  // 桌面授权只随保存主机的请求发送，不能交给 MCP 或外部链接。
+  saveHost: (draft: HostDraft) => {
+    const grant = window.__TIANSHELL_DESKTOP__;
+    return apiRequest<PublicHost>('/api/hosts', {
+      method: 'POST', body: JSON.stringify(draft),
+      headers: grant ? { Authorization: 'Bearer ' + grant } : undefined,
+      redirect: 'error',
+    });
+  },
   deleteHost: (id: string) => apiRequest<boolean>(`/api/hosts/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   saveGroup: (name: string, id?: string) => apiRequest<HostGroup>('/api/groups', { method: 'POST', body: JSON.stringify({ name, id }) }),
   deleteGroup: (id: string) => apiRequest<boolean>(`/api/groups/${encodeURIComponent(id)}`, { method: 'DELETE' }),

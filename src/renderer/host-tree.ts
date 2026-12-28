@@ -261,10 +261,25 @@ export class HostTreeController {
       ? '留空则继续使用已保存的私钥'
       : '粘贴 OpenSSH ed25519、PKCS#8 或 PEM 私钥。加密私钥请填写下面的口令';
     phrase.placeholder = host?.hasPassphrase ? '留空则继续使用已保存的口令' : '私钥口令，没有就留空';
+    this.fillSudo(host);
     this.setAuth(host?.authType ?? 'password');
     (document.getElementById('form-error') as HTMLElement).textContent = '';
     document.getElementById('clear-fp-row')?.classList.toggle('hidden', !host?.fingerprint);
     dlg.showModal();
+  }
+
+  /** 每次打开都重置敏感输入，防止上一台主机的授权沿用到下一台。 */
+  private fillSudo(host?: PublicHost | null): void {
+    sudoInput('sudo-user').value = host?.sudoUsername ?? '';
+    const password = sudoInput('sudo-password');
+    password.value = '';
+    password.disabled = false;
+    password.placeholder = host?.hasSudoPassword ? '留空保留已保存的密码' : '默认使用登录密码';
+    sudoInput('clear-sudo').checked = false;
+    document.getElementById('clear-sudo-row')?.classList.toggle('hidden', !host?.hasSudoPassword);
+    sudoInput('auto-sudo').checked = host?.autoSudo ?? true;
+    sudoInput('read-credentials').checked = host?.allowCredentialRead ?? false;
+    sudoInput('read-credentials').disabled = !window.__TIANSHELL_DESKTOP__;
   }
 
   private setAuth(auth: 'password' | 'privateKey'): void {
@@ -319,6 +334,12 @@ export class HostTreeController {
   private bindEvents(): void {
     document.getElementById('filter')?.addEventListener('input', () => this.render());
     document.getElementById('add-host')?.addEventListener('click', () => this.openModal(null));
+    sudoInput('clear-sudo').addEventListener('change', () => {
+      sudoInput('sudo-password').disabled = sudoInput('clear-sudo').checked;
+    });
+    document.getElementById('host-dialog')?.addEventListener('close', () => {
+      sudoInput('sudo-password').value = '';
+    });
     document.getElementById('cancel-host')?.addEventListener('click', () => (document.getElementById('host-dialog') as HTMLDialogElement).close());
     document.getElementById('add-group')?.addEventListener('click', async () => {
       const name = await this.deps.promptText('输入新分组名称');
@@ -350,6 +371,11 @@ export class HostTreeController {
           port: Number((document.getElementById('field-port') as HTMLInputElement).value),
           username: (document.getElementById('field-user') as HTMLInputElement).value,
           authType: auth,
+          sudoUsername: sudoInput('sudo-user').value.trim(),
+          sudoPassword: sudoInput('clear-sudo').checked ? '' : sudoInput('sudo-password').value,
+          clearSudoPassword: sudoInput('clear-sudo').checked,
+          autoSudo: sudoInput('auto-sudo').checked,
+          allowCredentialRead: sudoInput('read-credentials').checked,
           secret: auth === 'password' ? (document.getElementById('field-password') as HTMLInputElement).value : (document.getElementById('field-key') as HTMLTextAreaElement).value,
           passphrase: (document.getElementById('field-passphrase') as HTMLInputElement).value,
           groupId: (document.getElementById('field-group') as HTMLSelectElement).value || null,
@@ -365,6 +391,11 @@ export class HostTreeController {
       }
     });
   }
+}
+
+/** 查找主机表单内的提权输入项。 */
+function sudoInput(name: string): HTMLInputElement {
+  return document.getElementById('field-' + name) as HTMLInputElement;
 }
 
 function resolveHostAiBadge(tags?: string[]): { label: string; cls: string; title: string } | null {

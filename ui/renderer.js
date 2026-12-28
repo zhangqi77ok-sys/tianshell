@@ -6265,7 +6265,16 @@ WARNING: This link could potentially be dangerous`)) {
   }
   var webApi = {
     getHosts: () => apiRequest("/api/hosts"),
-    saveHost: (draft) => apiRequest("/api/hosts", { method: "POST", body: JSON.stringify(draft) }),
+    // 桌面授权只随保存主机的请求发送，不能交给 MCP 或外部链接。
+    saveHost: (draft) => {
+      const grant = window.__TIANSHELL_DESKTOP__;
+      return apiRequest("/api/hosts", {
+        method: "POST",
+        body: JSON.stringify(draft),
+        headers: grant ? { Authorization: "Bearer " + grant } : void 0,
+        redirect: "error"
+      });
+    },
     deleteHost: (id) => apiRequest(`/api/hosts/${encodeURIComponent(id)}`, { method: "DELETE" }),
     saveGroup: (name, id) => apiRequest("/api/groups", { method: "POST", body: JSON.stringify({ name, id }) }),
     deleteGroup: (id) => apiRequest(`/api/groups/${encodeURIComponent(id)}`, { method: "DELETE" }),
@@ -6653,10 +6662,24 @@ WARNING: This link could potentially be dangerous`)) {
       password.placeholder = host?.authType === "password" ? "\u7559\u7A7A\u5219\u7EE7\u7EED\u4F7F\u7528\u5DF2\u4FDD\u5B58\u7684\u5BC6\u7801" : "\u767B\u5F55\u5BC6\u7801";
       key.placeholder = host?.authType === "privateKey" ? "\u7559\u7A7A\u5219\u7EE7\u7EED\u4F7F\u7528\u5DF2\u4FDD\u5B58\u7684\u79C1\u94A5" : "\u7C98\u8D34 OpenSSH ed25519\u3001PKCS#8 \u6216 PEM \u79C1\u94A5\u3002\u52A0\u5BC6\u79C1\u94A5\u8BF7\u586B\u5199\u4E0B\u9762\u7684\u53E3\u4EE4";
       phrase.placeholder = host?.hasPassphrase ? "\u7559\u7A7A\u5219\u7EE7\u7EED\u4F7F\u7528\u5DF2\u4FDD\u5B58\u7684\u53E3\u4EE4" : "\u79C1\u94A5\u53E3\u4EE4\uFF0C\u6CA1\u6709\u5C31\u7559\u7A7A";
+      this.fillSudo(host);
       this.setAuth(host?.authType ?? "password");
       document.getElementById("form-error").textContent = "";
       document.getElementById("clear-fp-row")?.classList.toggle("hidden", !host?.fingerprint);
       dlg.showModal();
+    }
+    /** 每次打开都重置敏感输入，防止上一台主机的授权沿用到下一台。 */
+    fillSudo(host) {
+      sudoInput("sudo-user").value = host?.sudoUsername ?? "";
+      const password = sudoInput("sudo-password");
+      password.value = "";
+      password.disabled = false;
+      password.placeholder = host?.hasSudoPassword ? "\u7559\u7A7A\u4FDD\u7559\u5DF2\u4FDD\u5B58\u7684\u5BC6\u7801" : "\u9ED8\u8BA4\u4F7F\u7528\u767B\u5F55\u5BC6\u7801";
+      sudoInput("clear-sudo").checked = false;
+      document.getElementById("clear-sudo-row")?.classList.toggle("hidden", !host?.hasSudoPassword);
+      sudoInput("auto-sudo").checked = host?.autoSudo ?? true;
+      sudoInput("read-credentials").checked = host?.allowCredentialRead ?? false;
+      sudoInput("read-credentials").disabled = !window.__TIANSHELL_DESKTOP__;
     }
     setAuth(auth) {
       document.querySelectorAll('input[name="auth"]').forEach((radio) => {
@@ -6704,6 +6727,12 @@ WARNING: This link could potentially be dangerous`)) {
     bindEvents() {
       document.getElementById("filter")?.addEventListener("input", () => this.render());
       document.getElementById("add-host")?.addEventListener("click", () => this.openModal(null));
+      sudoInput("clear-sudo").addEventListener("change", () => {
+        sudoInput("sudo-password").disabled = sudoInput("clear-sudo").checked;
+      });
+      document.getElementById("host-dialog")?.addEventListener("close", () => {
+        sudoInput("sudo-password").value = "";
+      });
       document.getElementById("cancel-host")?.addEventListener("click", () => document.getElementById("host-dialog").close());
       document.getElementById("add-group")?.addEventListener("click", async () => {
         const name = await this.deps.promptText("\u8F93\u5165\u65B0\u5206\u7EC4\u540D\u79F0");
@@ -6735,6 +6764,11 @@ WARNING: This link could potentially be dangerous`)) {
             port: Number(document.getElementById("field-port").value),
             username: document.getElementById("field-user").value,
             authType: auth,
+            sudoUsername: sudoInput("sudo-user").value.trim(),
+            sudoPassword: sudoInput("clear-sudo").checked ? "" : sudoInput("sudo-password").value,
+            clearSudoPassword: sudoInput("clear-sudo").checked,
+            autoSudo: sudoInput("auto-sudo").checked,
+            allowCredentialRead: sudoInput("read-credentials").checked,
             secret: auth === "password" ? document.getElementById("field-password").value : document.getElementById("field-key").value,
             passphrase: document.getElementById("field-passphrase").value,
             groupId: document.getElementById("field-group").value || null,
@@ -6751,6 +6785,9 @@ WARNING: This link could potentially be dangerous`)) {
       });
     }
   };
+  function sudoInput(name) {
+    return document.getElementById("field-" + name);
+  }
   function resolveHostAiBadge(tags) {
     if (!tags?.length) return null;
     if (tags.some((t) => t.toLowerCase() === "ai:deny")) {

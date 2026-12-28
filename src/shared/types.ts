@@ -15,6 +15,10 @@ export interface PublicHost {
   username: string;
   authType: AuthType;
   hasPassphrase: boolean;
+  sudoUsername?: string | null;
+  hasSudoPassword?: boolean;
+  autoSudo?: boolean;
+  allowCredentialRead?: boolean;
   fingerprint: string | null;
   groupId?: string | null;
   jumpHostId?: string | null;
@@ -34,6 +38,11 @@ export interface HostDraft {
   secret?: string;
   passphrase?: string;
   clearPassphrase?: boolean;
+  sudoUsername?: string;
+  sudoPassword?: string;
+  clearSudoPassword?: boolean;
+  autoSudo?: boolean;
+  allowCredentialRead?: boolean;
   clearFingerprint?: boolean;
   groupId?: string | null;
   jumpHostId?: string | null;
