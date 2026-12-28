@@ -752,6 +752,8 @@ button.danger:hover:not(:disabled) {
 .ops-cat-tabs {
   display: flex;
   flex-wrap: wrap;
+  max-height: 92px;
+  overflow-y: auto;
   gap: 4px;
   margin-bottom: 6px;
   flex-shrink: 0;
@@ -794,6 +796,7 @@ button.danger:hover:not(:disabled) {
   display: flex;
   flex-direction: column;
   gap: 4px;
+  min-height: 40px;
   max-height: 250px;
   overflow-y: auto;
   overflow-x: hidden;

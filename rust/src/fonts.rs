@@ -181,44 +181,14 @@ fn strip_trailing_paren_tag(s: &str) -> &str {
     s
 }
 
+/// 仅移除常规样式，保留可能属于字体族名的字重（如 Arial Black）。
 fn strip_font_style_suffixes(mut name: &str) -> &str {
-    const SUFFIXES: &[&str] = &[
-        " Bold Italic",
-        " Bold Oblique",
-        " SemiBold Italic",
-        " SemiBold",
-        " Semi Bold",
-        " ExtraBold",
-        " Extra Bold",
-        " UltraBold",
-        " ExtraLight",
-        " Extra Light",
-        " UltraLight",
-        " Regular",
-        " Italic",
-        " Oblique",
-        " Bold",
-        " Medium",
-        " Light",
-        " Thin",
-        " Black",
-        " Heavy",
-        " Normal",
-        " Book",
-    ];
-    loop {
-        let mut changed = false;
-        let lower = name.to_ascii_lowercase();
-        for suffix in SUFFIXES {
-            if lower.ends_with(&suffix.to_ascii_lowercase()) && name.len() > suffix.len() {
-                name = name[..name.len() - suffix.len()].trim_end();
-                changed = true;
-                break;
-            }
-        }
-        if !changed {
+    const STYLES: &[&str] = &["Regular", "Bold", "Italic", "Oblique"];
+    while let Some((family, style)) = name.rsplit_once(' ') {
+        if !STYLES.iter().any(|s| style.eq_ignore_ascii_case(s)) {
             break;
         }
+        name = family.trim_end();
     }
     name
 }
@@ -299,6 +269,14 @@ fn sort_and_dedup_fonts(raw: Vec<String>) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preserves_family_weight_names() {
+        for family in ["Arial Black", "Segoe UI Light", "Example Medium", "Example Book"] {
+            let entry = format!("{family} Italic (TrueType)");
+            assert_eq!(parse_windows_font_value(&entry), vec![family]);
+        }
+    }
 
     #[test]
     fn parses_windows_registry_font_names() {

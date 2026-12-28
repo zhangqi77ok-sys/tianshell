@@ -484,7 +484,7 @@ export class MonitorAndToolsController {
       if (snipName) snipName.value = '';
       if (snipCmd) snipCmd.value = '';
       const activeCat = this.deps.getActiveSnippetCategory?.();
-      if (snipCat) snipCat.value = activeCat && activeCat !== 'all' ? activeCat : '常用';
+      if (snipCat) snipCat.value = activeCat || '常用';
       closeCatMenu();
       syncCatClear();
       snipDlg.showModal();

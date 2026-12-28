@@ -7012,7 +7012,7 @@ WARNING: This link could potentially be dangerous`)) {
     const catFilter = selectedCategory.trim().toLowerCase();
     const query = rawQuery.trim().toLowerCase();
     return items.filter((item) => {
-      if (catFilter && catFilter !== "all" && item.category.trim().toLowerCase() !== catFilter) {
+      if (catFilter && item.category.trim().toLowerCase() !== catFilter) {
         return false;
       }
       if (!query) return true;
@@ -9393,7 +9393,7 @@ WARNING: This link could potentially be dangerous`)) {
         if (snipName) snipName.value = "";
         if (snipCmd) snipCmd.value = "";
         const activeCat = this.deps.getActiveSnippetCategory?.();
-        if (snipCat) snipCat.value = activeCat && activeCat !== "all" ? activeCat : "\u5E38\u7528";
+        if (snipCat) snipCat.value = activeCat || "\u5E38\u7528";
         closeCatMenu();
         syncCatClear();
         snipDlg.showModal();
@@ -10433,15 +10433,15 @@ WARNING: This link could potentially be dangerous`)) {
     { icon: "\u{1F6A8}", name: "\u7CFB\u7EDF\u6838\u5FC3\u9519\u8BEF\u65E5\u5FD7", category: "\u7CFB\u7EDF", command: "journalctl -p 3 -xb -n 30 --no-pager 2>/dev/null || dmesg | tail -n 30", isBuiltin: true }
   ];
   var quickOpsAllItems = [...BUILTIN_QUICK_OPS];
-  var activeQuickOpsCategory = "all";
+  var activeQuickOpsCategory = "";
   var quickOpsQuery = "";
   function paintQuickOps() {
     const catsEl = document.getElementById("quick-ops-cats");
     const container = document.getElementById("quick-ops-list");
     if (!container) return;
     const categories = collectSnippetCategories(quickOpsAllItems);
-    if (activeQuickOpsCategory !== "all" && !categories.some((c) => c.toLowerCase() === activeQuickOpsCategory.toLowerCase())) {
-      activeQuickOpsCategory = "all";
+    if (activeQuickOpsCategory && !categories.some((c) => c.toLowerCase() === activeQuickOpsCategory.toLowerCase())) {
+      activeQuickOpsCategory = "";
     }
     if (catsEl) {
       const chips = [];
@@ -10461,7 +10461,7 @@ WARNING: This link could potentially be dangerous`)) {
         });
         return btn;
       };
-      chips.push(makeCatChip("\u5168\u90E8", "all"));
+      chips.push(makeCatChip("\u5168\u90E8", ""));
       for (const cat of categories) {
         chips.push(makeCatChip(cat, cat));
       }
@@ -11622,6 +11622,9 @@ ${op.command}`;
     const fontComboMenu = document.getElementById("font-combo-menu");
     document.getElementById("open-settings")?.addEventListener("click", () => {
       closeFontMenu();
+      if (fontFamilyInput) fontFamilyInput.value = fontFamily;
+      const sizeInput = document.getElementById("set-font");
+      if (sizeInput) sizeInput.value = String(fontSize);
       syncFontClearBtn();
       syncFontPreview();
       setDlg.showModal();

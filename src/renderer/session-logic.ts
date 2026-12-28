@@ -338,7 +338,7 @@ export function mergeSnippetCategories(existing: ReadonlyArray<string>, fallback
   return out;
 }
 
-/** 按分类与关键词（匹配名称、分类或命令内容）同时过滤快捷指令列表。 */
+/** 空字符串表示不限制分类，用户可自由使用 all 等分类名。 */
 export function filterQuickOps<T extends { name: string; category: string; command: string }>(
   items: ReadonlyArray<T>,
   selectedCategory: string,
@@ -347,7 +347,7 @@ export function filterQuickOps<T extends { name: string; category: string; comma
   const catFilter = selectedCategory.trim().toLowerCase();
   const query = rawQuery.trim().toLowerCase();
   return items.filter((item) => {
-    if (catFilter && catFilter !== 'all' && item.category.trim().toLowerCase() !== catFilter) {
+    if (catFilter && item.category.trim().toLowerCase() !== catFilter) {
       return false;
     }
     if (!query) return true;

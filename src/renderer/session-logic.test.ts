@@ -331,8 +331,17 @@ test('快捷指令分类聚合、弹窗候选与关键词筛选', () => {
   assert.deepEqual(collectSnippetCategories(ops), ['系统', '网络', 'Git']);
   assert.deepEqual(mergeSnippetCategories(['系统', '网络']), ['常用', '系统', '网络']);
   assert.deepEqual(mergeSnippetCategories(['系统', '常用', '网络']), ['系统', '常用', '网络']);
-  assert.deepEqual(filterQuickOps(ops, 'all', ''), ops);
+  assert.deepEqual(filterQuickOps(ops, '', ''), ops);
   assert.deepEqual(filterQuickOps(ops, 'Git', '').map((x) => x.name), ['Git 状态', 'Git 提交']);
-  assert.deepEqual(filterQuickOps(ops, 'all', 'ss -tulpn').map((x) => x.name), ['监听端口']);
+  assert.deepEqual(filterQuickOps(ops, '', 'ss -tulpn').map((x) => x.name), ['监听端口']);
   assert.deepEqual(filterQuickOps(ops, '网络', 'uptime'), []);
+});
+
+test('All 是可搜索的普通分类，空分类才表示全部', () => {
+  const ops = [
+    { name: 'A', category: 'All', command: 'pwd' },
+    { name: 'B', category: '系统', command: 'pwd' },
+  ];
+  assert.deepEqual(filterQuickOps(ops, ' all ', 'pwd'), [ops[0]]);
+  assert.deepEqual(filterQuickOps(ops, '', 'pwd'), ops);
 });

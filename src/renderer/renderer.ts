@@ -603,7 +603,8 @@ const BUILTIN_QUICK_OPS: QuickOpItem[] = [
 ];
 
 let quickOpsAllItems: QuickOpItem[] = [...BUILTIN_QUICK_OPS];
-let activeQuickOpsCategory = 'all';
+// 分类收集时会排除空名称，因此空值不会与用户分类冲突。
+let activeQuickOpsCategory = '';
 let quickOpsQuery = '';
 
 function paintQuickOps(): void {
@@ -613,10 +614,10 @@ function paintQuickOps(): void {
 
   const categories = collectSnippetCategories(quickOpsAllItems);
   if (
-    activeQuickOpsCategory !== 'all'
+    activeQuickOpsCategory
     && !categories.some((c) => c.toLowerCase() === activeQuickOpsCategory.toLowerCase())
   ) {
-    activeQuickOpsCategory = 'all';
+    activeQuickOpsCategory = '';
   }
 
   if (catsEl) {
@@ -637,7 +638,7 @@ function paintQuickOps(): void {
       });
       return btn;
     };
-    chips.push(makeCatChip('全部', 'all'));
+    chips.push(makeCatChip('全部', ''));
     for (const cat of categories) {
       chips.push(makeCatChip(cat, cat));
     }
@@ -1929,6 +1930,10 @@ function bindGlobalUi(): void {
 
   document.getElementById('open-settings')?.addEventListener('click', () => {
     closeFontMenu();
+    // 每次从已保存值开始，避免取消或 Esc 关闭后再次提交草稿。
+    if (fontFamilyInput) fontFamilyInput.value = fontFamily;
+    const sizeInput = document.getElementById('set-font') as HTMLInputElement | null;
+    if (sizeInput) sizeInput.value = String(fontSize);
     syncFontClearBtn();
     syncFontPreview();
     setDlg.showModal();
