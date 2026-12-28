@@ -710,11 +710,74 @@ button.danger:hover:not(:disabled) {
 .ops-tab-view.active {
   display: flex;
 }
+.ops-snippet-search-row {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  margin-bottom: 6px;
+  flex-shrink: 0;
+}
+.ops-snippet-search-row #snippet-filter {
+  flex: 1;
+  height: 28px;
+  padding: 0 8px;
+  border-radius: 5px;
+  background: var(--inset-input-bg);
+  border: 1px solid var(--line);
+  color: var(--ink);
+  font-size: 11px;
+  outline: none;
+  transition: border-color 0.15s;
+}
+.ops-snippet-search-row #snippet-filter:focus {
+  border-color: var(--accent);
+}
+.ops-cat-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-bottom: 6px;
+  flex-shrink: 0;
+}
+.ops-cat-chip {
+  min-height: 20px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--subtle-bg);
+  color: var(--muted);
+  font-size: 10.5px;
+  line-height: 1.4;
+  cursor: pointer;
+  white-space: nowrap;
+  transition:
+    background 0.12s ease,
+    border-color 0.12s ease,
+    color 0.12s ease;
+}
+.ops-cat-chip:hover:not(.active) {
+  background: var(--hover-bg);
+  border-color: var(--border-hover);
+  color: var(--ink);
+}
+.ops-cat-chip.active {
+  background: var(--accent-bg-active);
+  border-color: var(--accent-border);
+  color: var(--accent-soft);
+  font-weight: 600;
+}
+.ops-empty-hint {
+  padding: 18px 10px;
+  text-align: center;
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.5;
+}
 .ops-menu .quick-ops-list {
   display: flex;
   flex-direction: column;
   gap: 4px;
-  max-height: 330px;
+  max-height: 250px;
   overflow-y: auto;
   overflow-x: hidden;
   padding-right: 4px;
@@ -3147,7 +3210,8 @@ dialog {
   width: min(480px, 92vw);
   box-shadow: var(--dialog-shadow);
 }
-dialog#settings-dialog {
+dialog#settings-dialog,
+dialog#snippet-dialog {
   overflow: visible;
 }
 dialog.wide-dialog {

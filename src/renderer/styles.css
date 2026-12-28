@@ -391,12 +391,72 @@ button.danger:hover:not(:disabled) { background: rgba(244, 63, 94, 0.1); border-
   display: flex;
 }
 
-/* 快捷指令列表项 */
+/* 快捷指令搜索、分类标签与列表项 */
+.ops-snippet-search-row {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  margin-bottom: 6px;
+  flex-shrink: 0;
+}
+.ops-snippet-search-row #snippet-filter {
+  flex: 1;
+  height: 28px;
+  padding: 0 8px;
+  border-radius: 5px;
+  background: var(--inset-input-bg);
+  border: 1px solid var(--line);
+  color: var(--ink);
+  font-size: 11px;
+  outline: none;
+  transition: border-color 0.15s;
+}
+.ops-snippet-search-row #snippet-filter:focus {
+  border-color: var(--accent);
+}
+.ops-cat-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-bottom: 6px;
+  flex-shrink: 0;
+}
+.ops-cat-chip {
+  min-height: 20px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--subtle-bg);
+  color: var(--muted);
+  font-size: 10.5px;
+  line-height: 1.4;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+}
+.ops-cat-chip:hover:not(.active) {
+  background: var(--hover-bg);
+  border-color: var(--border-hover);
+  color: var(--ink);
+}
+.ops-cat-chip.active {
+  background: var(--accent-bg-active);
+  border-color: var(--accent-border);
+  color: var(--accent-soft);
+  font-weight: 600;
+}
+.ops-empty-hint {
+  padding: 18px 10px;
+  text-align: center;
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.5;
+}
 .ops-menu .quick-ops-list {
   display: flex;
   flex-direction: column;
   gap: 4px;
-  max-height: 330px;
+  max-height: 250px;
   overflow-y: auto;
   overflow-x: hidden;
   padding-right: 4px;
@@ -1348,7 +1408,8 @@ button.danger:hover:not(:disabled) { background: rgba(244, 63, 94, 0.1); border-
 .history-cmd { font-family: "JetBrains Mono", Consolas, monospace; font-size: 11px; color: var(--ink); line-height: 1.35; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; word-break: break-all; white-space: pre-wrap; }
 
 dialog { background: var(--surface); color: var(--ink); border: 1px solid var(--line); border-radius: 8px; padding: 18px; width: min(480px, 92vw); box-shadow: var(--dialog-shadow); }
-dialog#settings-dialog { overflow: visible; }
+dialog#settings-dialog,
+dialog#snippet-dialog { overflow: visible; }
 dialog.wide-dialog { width: min(720px, 94vw); }
 dialog::backdrop { background: var(--dialog-backdrop); backdrop-filter: blur(4px); }
 .dialog-head h2 { margin: 0 0 3px; font-size: 14px; font-weight: 600; }
