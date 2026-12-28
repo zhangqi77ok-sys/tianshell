@@ -189,8 +189,10 @@ pub struct AppSettings {
     #[serde(rename = "monitorIntervalMs")]
     pub monitor_interval_ms: u64,
     pub theme: String,
-    #[serde(rename = "fontSize")]
+    #[serde(default, rename = "fontSize")]
     pub font_size: u8,
+    #[serde(default, rename = "fontFamily")]
+    pub font_family: String,
     #[serde(default, rename = "showHiddenFiles")]
     pub show_hidden_files: bool,
     #[serde(default = "default_mcp_policy", rename = "mcpPolicy")]
@@ -209,6 +211,7 @@ impl Default for AppSettings {
             monitor_interval_ms: 2500,
             theme: "dark".to_string(),
             font_size: 14,
+            font_family: String::new(),
             show_hidden_files: false,
             mcp_policy: default_mcp_policy(),
             mcp_block_dangerous: true,

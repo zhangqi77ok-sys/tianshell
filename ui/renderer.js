@@ -6385,6 +6385,7 @@ WARNING: This link could potentially be dangerous`)) {
     ),
     cancelTransfer: (tid) => apiRequest(`/api/transfers/${encodeURIComponent(tid)}/cancel`, { method: "POST" }),
     mcpInfo: () => apiRequest("/api/mcp"),
+    listFonts: () => apiRequest("/api/fonts"),
     getUpdateStatus: () => apiRequest("/api/update/status"),
     checkUpdate: () => apiRequest("/api/update/check", { method: "POST", body: JSON.stringify({}) }),
     ignoreUpdate: (version) => apiRequest("/api/update/ignore", {
@@ -6921,6 +6922,70 @@ WARNING: This link could potentially be dangerous`)) {
     if (current < 0) return forward ? 0 : count - 1;
     const step = forward ? 1 : -1;
     return (current + step + count) % count;
+  }
+  var DEFAULT_TERM_FONT = 'Consolas, "Cascadia Mono", "Courier New", monospace';
+  var GENERIC_FONT_FAMILIES = /* @__PURE__ */ new Set(["monospace", "sans-serif", "serif", "system-ui", "ui-monospace"]);
+  function resolveTermFont(raw) {
+    const trimmed = (raw ?? "").trim();
+    if (!trimmed || trimmed.length > 200 || /[\0\r\n;{}]/.test(trimmed)) {
+      return DEFAULT_TERM_FONT;
+    }
+    const tokens = [];
+    let buf = "";
+    let quote = null;
+    for (const ch of trimmed) {
+      if (quote) {
+        buf += ch;
+        if (ch === quote) quote = null;
+        continue;
+      }
+      if (ch === '"' || ch === "'") {
+        quote = ch;
+        buf += ch;
+        continue;
+      }
+      if (ch === ",") {
+        const part = buf.trim();
+        if (part) tokens.push(part);
+        buf = "";
+        continue;
+      }
+      buf += ch;
+    }
+    const tail = buf.trim();
+    if (tail) tokens.push(tail);
+    if (tokens.length === 0) return DEFAULT_TERM_FONT;
+    const formatted = tokens.map((part) => {
+      if (part.startsWith('"') && part.endsWith('"') || part.startsWith("'") && part.endsWith("'")) {
+        return part;
+      }
+      const lower = part.toLowerCase();
+      if (GENERIC_FONT_FAMILIES.has(lower)) return lower;
+      return /\s/.test(part) ? `"${part.replace(/"/g, "")}"` : part;
+    });
+    const hasGeneric = formatted.some((part) => GENERIC_FONT_FAMILIES.has(part.toLowerCase()));
+    if (!hasGeneric) {
+      const existing = new Set(formatted.map((part) => part.replace(/^["']|["']$/g, "").toLowerCase()));
+      for (const fb of ["Consolas", '"Cascadia Mono"', "monospace"]) {
+        if (!existing.has(fb.replace(/^["']|["']$/g, "").toLowerCase())) {
+          formatted.push(fb);
+        }
+      }
+    }
+    return formatted.join(", ");
+  }
+  function filterFontOptions(fonts, rawInput, queryActive) {
+    if (!queryActive) return fonts;
+    const lastSegment = rawInput.split(",").pop() ?? "";
+    const query = lastSegment.replace(/["']/g, "").trim().toLowerCase();
+    if (!query) return fonts;
+    return fonts.filter((name) => name.toLowerCase().includes(query));
+  }
+  function applyFontChoice(rawInput, chosen) {
+    const idx = rawInput.lastIndexOf(",");
+    if (idx < 0) return chosen;
+    const prefix = rawInput.slice(0, idx).trim();
+    return prefix ? `${prefix}, ${chosen}` : chosen;
   }
 
   // src/renderer/sftp-logic.ts
@@ -9641,7 +9706,6 @@ WARNING: This link could potentially be dangerous`)) {
   }
 
   // src/renderer/renderer.ts
-  var TERM_FONT = 'Consolas, "Cascadia Mono", "Courier New", monospace';
   var TERM_THEME = {
     background: "#0c0c0c",
     foreground: "#cccccc",
@@ -9707,6 +9771,173 @@ WARNING: This link could potentially be dangerous`)) {
   var secondaryId = null;
   var activeId = null;
   var fontSize = 14;
+  var fontFamily = "";
+  function currentTermFont() {
+    return resolveTermFont(fontFamily);
+  }
+  function syncFontPreview(overrideFamily) {
+    const preview = document.getElementById("set-font-preview");
+    if (!preview) return;
+    const rawFamily = overrideFamily ?? (document.getElementById("set-font-family")?.value ?? fontFamily);
+    const rawSize = Number(document.getElementById("set-font")?.value ?? fontSize);
+    const size = Number.isFinite(rawSize) && rawSize >= 11 && rawSize <= 22 ? rawSize : fontSize;
+    preview.style.fontFamily = resolveTermFont(rawFamily);
+    preview.style.fontSize = `${size}px`;
+  }
+  function syncFontClearBtn() {
+    const input = document.getElementById("set-font-family");
+    const clearBtn = document.getElementById("clear-font-family");
+    if (!input || !clearBtn) return;
+    clearBtn.classList.toggle("hidden", input.value.length === 0);
+  }
+  var fontsLoadSeq = 0;
+  var systemFontsAll = [];
+  var systemFontsMono = /* @__PURE__ */ new Set();
+  var fontFilterMode = "all";
+  var fontQueryActive = false;
+  var fontMenuOpen = false;
+  var fontActiveIndex = -1;
+  var fontVisibleItems = [];
+  function currentFontBaseList() {
+    if (fontFilterMode === "mono") {
+      return systemFontsAll.filter((name) => systemFontsMono.has(name.toLowerCase()));
+    }
+    return systemFontsAll;
+  }
+  function currentSelectedFontTokens() {
+    const raw = document.getElementById("set-font-family")?.value ?? "";
+    return new Set(
+      raw.split(",").map((s) => s.replace(/["']/g, "").trim().toLowerCase()).filter(Boolean)
+    );
+  }
+  function renderFontComboList(scrollToSelected = false) {
+    const listEl = document.getElementById("font-combo-list");
+    const countEl = document.getElementById("font-combo-count");
+    const input = document.getElementById("set-font-family");
+    if (!listEl || !input) return;
+    const base = currentFontBaseList();
+    fontVisibleItems = filterFontOptions(base, input.value, fontQueryActive);
+    if (countEl) {
+      countEl.textContent = fontQueryActive ? `${fontVisibleItems.length} / ${base.length}` : `${base.length} \u6B3E`;
+    }
+    if (fontVisibleItems.length === 0) {
+      fontActiveIndex = -1;
+      const empty = document.createElement("div");
+      empty.className = "font-combo-empty";
+      empty.textContent = systemFontsAll.length === 0 ? "\u672A\u8BFB\u53D6\u5230\u7CFB\u7EDF\u5B57\u4F53\uFF0C\u53EF\u76F4\u63A5\u5728\u4E0A\u65B9\u8F93\u5165\u5B57\u4F53\u540D" : "\u6CA1\u6709\u5339\u914D\u7684\u5B57\u4F53\uFF0C\u53EF\u6E05\u7A7A\u540E\u91CD\u9009\u6216\u76F4\u63A5\u8F93\u5165\u5B57\u4F53\u6808";
+      listEl.replaceChildren(empty);
+      return;
+    }
+    const selectedTokens = currentSelectedFontTokens();
+    if (scrollToSelected) {
+      const firstMatch = fontVisibleItems.findIndex((name) => selectedTokens.has(name.toLowerCase()));
+      fontActiveIndex = firstMatch >= 0 ? firstMatch : -1;
+    } else if (fontActiveIndex >= fontVisibleItems.length) {
+      fontActiveIndex = fontVisibleItems.length - 1;
+    }
+    const nodes = fontVisibleItems.map((name, idx) => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "font-combo-item";
+      btn.setAttribute("role", "option");
+      const isSelected = selectedTokens.has(name.toLowerCase());
+      if (isSelected) btn.classList.add("selected");
+      if (idx === fontActiveIndex) btn.classList.add("active");
+      btn.setAttribute("aria-selected", isSelected ? "true" : "false");
+      btn.dataset.index = String(idx);
+      const nameSpan = document.createElement("span");
+      nameSpan.className = "font-combo-name";
+      nameSpan.textContent = name;
+      nameSpan.style.fontFamily = resolveTermFont(name);
+      btn.appendChild(nameSpan);
+      const meta = document.createElement("span");
+      meta.className = "font-combo-meta";
+      if (systemFontsMono.has(name.toLowerCase()) && fontFilterMode === "all") {
+        const badge = document.createElement("span");
+        badge.className = "font-combo-badge";
+        badge.textContent = "\u7B49\u5BBD";
+        meta.appendChild(badge);
+      }
+      if (isSelected) {
+        const check = document.createElement("span");
+        check.className = "font-combo-check";
+        check.textContent = "\u2713";
+        meta.appendChild(check);
+      }
+      btn.appendChild(meta);
+      return btn;
+    });
+    listEl.replaceChildren(...nodes);
+    if (scrollToSelected && fontActiveIndex >= 0) {
+      nodes[fontActiveIndex]?.scrollIntoView({ block: "nearest" });
+    }
+  }
+  function updateFontComboActive(nextIndex, preview, scroll = true) {
+    const listEl = document.getElementById("font-combo-list");
+    if (!listEl || fontVisibleItems.length === 0) return;
+    const wrapped = (nextIndex % fontVisibleItems.length + fontVisibleItems.length) % fontVisibleItems.length;
+    fontActiveIndex = wrapped;
+    const items = listEl.querySelectorAll(".font-combo-item");
+    items.forEach((el, idx) => {
+      const active = idx === wrapped;
+      el.classList.toggle("active", active);
+      if (active && scroll) el.scrollIntoView({ block: "nearest" });
+    });
+    if (preview) {
+      syncFontPreview(fontVisibleItems[wrapped]);
+    }
+  }
+  function openFontMenu(scrollToSelected = true) {
+    const menu = document.getElementById("font-combo-menu");
+    const input = document.getElementById("set-font-family");
+    if (!menu || !input) return;
+    fontMenuOpen = true;
+    menu.classList.remove("hidden");
+    input.setAttribute("aria-expanded", "true");
+    renderFontComboList(scrollToSelected);
+  }
+  function closeFontMenu() {
+    const menu = document.getElementById("font-combo-menu");
+    const input = document.getElementById("set-font-family");
+    fontMenuOpen = false;
+    fontQueryActive = false;
+    fontActiveIndex = -1;
+    menu?.classList.add("hidden");
+    input?.setAttribute("aria-expanded", "false");
+    syncFontPreview();
+  }
+  function selectFontOption(name) {
+    const input = document.getElementById("set-font-family");
+    if (!input) return;
+    input.value = applyFontChoice(input.value, name);
+    syncFontClearBtn();
+    closeFontMenu();
+    input.focus();
+  }
+  async function loadSystemFonts() {
+    const seq = ++fontsLoadSeq;
+    const hintEl = document.getElementById("set-font-hint");
+    try {
+      const res = await webApi.listFonts();
+      if (seq !== fontsLoadSeq) return;
+      systemFontsAll = res.fonts;
+      systemFontsMono = new Set((res.monoFonts ?? []).map((n) => n.toLowerCase()));
+      if (hintEl) {
+        hintEl.textContent = res.fonts.length > 0 ? `\u5DF2\u8BFB\u53D6\u672C\u673A ${res.fonts.length} \u6B3E\u5B57\u4F53\uFF08\u5176\u4E2D\u7B49\u5BBD ${systemFontsMono.size} \u6B3E\uFF09\uFF1B\u70B9\u51FB\u8F93\u5165\u6846\u53EF\u91CD\u9009\u5168\u90E8\u5B57\u4F53\uFF0C\u7559\u7A7A\u6062\u590D\u9ED8\u8BA4\u3002` : "\u672A\u80FD\u8BFB\u53D6\u7CFB\u7EDF\u5B57\u4F53\u5217\u8868\uFF0C\u4ECD\u53EF\u624B\u52A8\u8F93\u5165\u5DF2\u5B89\u88C5\u7684\u5B57\u4F53\u540D\uFF0C\u7559\u7A7A\u6062\u590D\u9ED8\u8BA4\u3002";
+      }
+      if (fontMenuOpen) {
+        renderFontComboList(!fontQueryActive);
+      }
+    } catch {
+      if (seq !== fontsLoadSeq) return;
+      if (hintEl) {
+        hintEl.textContent = "\u672A\u80FD\u8BFB\u53D6\u7CFB\u7EDF\u5B57\u4F53\u5217\u8868\uFF0C\u4ECD\u53EF\u624B\u52A8\u8F93\u5165\u5DF2\u5B89\u88C5\u7684\u5B57\u4F53\u540D\uFF0C\u7559\u7A7A\u6062\u590D\u9ED8\u8BA4\u3002";
+      }
+      if (fontMenuOpen) {
+        renderFontComboList(false);
+      }
+    }
+  }
   var tabs = /* @__PURE__ */ new Map();
   var pendingConnections = /* @__PURE__ */ new Map();
   var cancelledHostIds = /* @__PURE__ */ new Set();
@@ -10223,7 +10454,7 @@ ${op.command}`;
     });
     stage2.appendChild(slot);
     const term = new import_xterm.Terminal({
-      fontFamily: TERM_FONT,
+      fontFamily: currentTermFont(),
       fontSize,
       fontWeight: 400,
       fontWeightBold: 600,
@@ -11095,10 +11326,145 @@ ${op.command}`;
       findInActiveTerm(event.target.value, !event.shiftKey);
     });
     const setDlg = document.getElementById("settings-dialog");
+    const fontCombobox = document.getElementById("font-combobox");
+    const fontFamilyInput = document.getElementById("set-font-family");
+    const fontComboList = document.getElementById("font-combo-list");
+    const fontComboMenu = document.getElementById("font-combo-menu");
     document.getElementById("open-settings")?.addEventListener("click", () => {
+      closeFontMenu();
+      syncFontClearBtn();
+      syncFontPreview();
       setDlg.showModal();
+      void loadSystemFonts();
       moreWrap?.classList.remove("open");
     });
+    setDlg.addEventListener("cancel", (e) => {
+      if (fontMenuOpen) {
+        e.preventDefault();
+        closeFontMenu();
+      }
+    });
+    setDlg.addEventListener("close", () => {
+      closeFontMenu();
+    });
+    setDlg.addEventListener("mousedown", (e) => {
+      if (fontMenuOpen && fontCombobox && !fontCombobox.contains(e.target)) {
+        closeFontMenu();
+      }
+    });
+    fontFamilyInput?.addEventListener("click", () => {
+      if (!fontMenuOpen) {
+        fontQueryActive = false;
+        openFontMenu(true);
+      }
+    });
+    fontFamilyInput?.addEventListener("input", () => {
+      fontQueryActive = true;
+      syncFontClearBtn();
+      syncFontPreview();
+      if (!fontMenuOpen) {
+        openFontMenu(false);
+      } else {
+        fontActiveIndex = -1;
+        renderFontComboList(false);
+      }
+    });
+    fontFamilyInput?.addEventListener("keydown", (e) => {
+      if (e.key === "ArrowDown") {
+        e.preventDefault();
+        if (!fontMenuOpen) {
+          fontQueryActive = false;
+          openFontMenu(true);
+        } else {
+          updateFontComboActive(fontActiveIndex + 1, true);
+        }
+        return;
+      }
+      if (e.key === "ArrowUp") {
+        e.preventDefault();
+        if (!fontMenuOpen) {
+          fontQueryActive = false;
+          openFontMenu(true);
+        } else {
+          updateFontComboActive(fontActiveIndex < 0 ? fontVisibleItems.length - 1 : fontActiveIndex - 1, true);
+        }
+        return;
+      }
+      if (e.key === "Enter" && fontMenuOpen && fontActiveIndex >= 0 && fontVisibleItems[fontActiveIndex]) {
+        e.preventDefault();
+        selectFontOption(fontVisibleItems[fontActiveIndex]);
+        return;
+      }
+      if (e.key === "Escape" && fontMenuOpen) {
+        e.preventDefault();
+        e.stopPropagation();
+        closeFontMenu();
+      }
+    });
+    document.getElementById("toggle-font-menu")?.addEventListener("mousedown", (e) => e.preventDefault());
+    document.getElementById("toggle-font-menu")?.addEventListener("click", () => {
+      if (fontMenuOpen) {
+        closeFontMenu();
+      } else {
+        fontQueryActive = false;
+        openFontMenu(true);
+        fontFamilyInput?.focus();
+      }
+    });
+    document.getElementById("clear-font-family")?.addEventListener("mousedown", (e) => e.preventDefault());
+    document.getElementById("clear-font-family")?.addEventListener("click", () => {
+      if (!fontFamilyInput) return;
+      fontFamilyInput.value = "";
+      fontQueryActive = false;
+      syncFontClearBtn();
+      syncFontPreview();
+      openFontMenu(false);
+      fontFamilyInput.focus();
+    });
+    document.getElementById("reset-font-family")?.addEventListener("click", () => {
+      if (!fontFamilyInput) return;
+      fontFamilyInput.value = "";
+      syncFontClearBtn();
+      closeFontMenu();
+    });
+    fontComboMenu?.querySelectorAll(".font-combo-tab").forEach((tabBtn) => {
+      tabBtn.addEventListener("mousedown", (e) => e.preventDefault());
+      tabBtn.addEventListener("click", () => {
+        const mode = tabBtn.dataset.fontFilter === "mono" ? "mono" : "all";
+        fontFilterMode = mode;
+        fontComboMenu.querySelectorAll(".font-combo-tab").forEach((btn) => {
+          const active = btn.dataset.fontFilter === mode;
+          btn.classList.toggle("active", active);
+          btn.setAttribute("aria-selected", active ? "true" : "false");
+        });
+        fontActiveIndex = -1;
+        renderFontComboList(!fontQueryActive);
+      });
+    });
+    fontComboList?.addEventListener("mousedown", (e) => {
+      if (e.target?.closest(".font-combo-item")) {
+        e.preventDefault();
+      }
+    });
+    fontComboList?.addEventListener("mousemove", (e) => {
+      const item = e.target?.closest(".font-combo-item");
+      if (!item) return;
+      const idx = Number(item.dataset.index);
+      if (Number.isInteger(idx) && idx !== fontActiveIndex && fontVisibleItems[idx]) {
+        updateFontComboActive(idx, true, false);
+      }
+    });
+    fontComboList?.addEventListener("mouseleave", () => {
+      syncFontPreview();
+    });
+    fontComboList?.addEventListener("click", (e) => {
+      const item = e.target?.closest(".font-combo-item");
+      if (!item) return;
+      const idx = Number(item.dataset.index);
+      const chosen = fontVisibleItems[idx];
+      if (chosen) selectFontOption(chosen);
+    });
+    document.getElementById("set-font")?.addEventListener("input", () => syncFontPreview());
     document.getElementById("check-update-btn")?.addEventListener("click", () => {
       moreWrap?.classList.remove("open");
       moreBtn?.setAttribute("aria-expanded", "false");
@@ -11126,9 +11492,11 @@ ${op.command}`;
       e.preventDefault();
       try {
         const dlInput = document.getElementById("set-download-dir");
+        const fontFamilyInput2 = document.getElementById("set-font-family");
         const s = await webApi.updateSettings({
           theme: document.getElementById("set-theme").value,
           fontSize: Number(document.getElementById("set-font").value),
+          fontFamily: fontFamilyInput2 ? fontFamilyInput2.value.trim() : "",
           monitorIntervalMs: Number(document.getElementById("set-interval").value),
           showHiddenFiles: document.getElementById("set-hidden").checked,
           downloadDir: dlInput ? dlInput.value.trim() : "",
@@ -11136,6 +11504,7 @@ ${op.command}`;
           mcpBlockDangerous: document.getElementById("set-mcp-block-dangerous").checked
         });
         fontSize = s.fontSize;
+        fontFamily = s.fontFamily || "";
         document.documentElement.setAttribute("data-theme", s.theme);
         syncThemeToggle();
         applyTermTheme();
@@ -11146,9 +11515,17 @@ ${op.command}`;
           dlInput.value = s.downloadDir || "";
           dlInput.placeholder = effDir || "\u9ED8\u8BA4\u4F7F\u7528\u7CFB\u7EDF\u4E0B\u8F7D\u76EE\u5F55 (Downloads)";
         }
+        if (fontFamilyInput2) fontFamilyInput2.value = fontFamily;
+        syncFontClearBtn();
+        syncFontPreview();
         currentMcpPolicy = normalizeMcpPolicy(s.mcpPolicy);
         renderMcpPolicyPill(currentMcpPolicy);
-        for (const tab of tabs.values()) tab.term.options.fontSize = fontSize;
+        const resolvedFont = currentTermFont();
+        for (const tab of tabs.values()) {
+          tab.term.options.fontSize = fontSize;
+          tab.term.options.fontFamily = resolvedFont;
+          tab.lastResize = null;
+        }
         fitVisibleTabs();
         setDlg.close();
         showToast("\u5DE5\u4F5C\u53F0\u8BBE\u7F6E\u5DF2\u5E94\u7528");
@@ -11284,6 +11661,7 @@ ${op.command}`;
   async function applySettings() {
     const s = await webApi.getSettings();
     fontSize = s.fontSize;
+    fontFamily = s.fontFamily || "";
     document.documentElement.setAttribute("data-theme", s.theme);
     syncThemeToggle();
     applyTermTheme();
@@ -11294,6 +11672,7 @@ ${op.command}`;
     renderMcpPolicyPill(currentMcpPolicy);
     const theme = document.getElementById("set-theme");
     const font = document.getElementById("set-font");
+    const fontFamilyInput = document.getElementById("set-font-family");
     const interval = document.getElementById("set-interval");
     const hidden = document.getElementById("set-hidden");
     const dlInput = document.getElementById("set-download-dir");
@@ -11301,6 +11680,8 @@ ${op.command}`;
     const dangerChk = document.getElementById("set-mcp-block-dangerous");
     if (theme) theme.value = s.theme;
     if (font) font.value = String(s.fontSize);
+    if (fontFamilyInput) fontFamilyInput.value = fontFamily;
+    syncFontPreview();
     if (interval) interval.value = String(s.monitorIntervalMs);
     if (hidden) hidden.checked = s.showHiddenFiles;
     if (dlInput) {
@@ -11309,7 +11690,11 @@ ${op.command}`;
     }
     if (policySel) policySel.value = currentMcpPolicy;
     if (dangerChk) dangerChk.checked = s.mcpBlockDangerous !== false;
-    for (const tab of tabs.values()) tab.term.options.fontSize = fontSize;
+    const resolvedFont = currentTermFont();
+    for (const tab of tabs.values()) {
+      tab.term.options.fontSize = fontSize;
+      tab.term.options.fontFamily = resolvedFont;
+    }
     for (const tab of tabs.values()) tab.lastResize = null;
     fitVisibleTabs();
   }

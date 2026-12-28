@@ -3,6 +3,7 @@
 pub mod auth;
 pub mod bindings;
 pub mod download_grant;
+pub mod fonts;
 pub mod hands;
 pub mod history;
 pub mod http_server;

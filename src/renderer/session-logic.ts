@@ -238,3 +238,77 @@ export function nextFindIndex(current: number, count: number, forward: boolean):
   const step = forward ? 1 : -1;
   return (current + step + count) % count;
 }
+
+export const DEFAULT_TERM_FONT = 'Consolas, "Cascadia Mono", "Courier New", monospace';
+
+const GENERIC_FONT_FAMILIES = new Set(['monospace', 'sans-serif', 'serif', 'system-ui', 'ui-monospace']);
+
+/** 把用户输入的单个字体名或逗号分隔字体栈整理成 xterm 可用的 fontFamily，并确保有等宽回退。 */
+export function resolveTermFont(raw?: string): string {
+  const trimmed = (raw ?? '').trim();
+  if (!trimmed || trimmed.length > 200 || /[\0\r\n;{}]/.test(trimmed)) {
+    return DEFAULT_TERM_FONT;
+  }
+  const tokens: string[] = [];
+  let buf = '';
+  let quote: '"' | "'" | null = null;
+  for (const ch of trimmed) {
+    if (quote) {
+      buf += ch;
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      buf += ch;
+      continue;
+    }
+    if (ch === ',') {
+      const part = buf.trim();
+      if (part) tokens.push(part);
+      buf = '';
+      continue;
+    }
+    buf += ch;
+  }
+  const tail = buf.trim();
+  if (tail) tokens.push(tail);
+  if (tokens.length === 0) return DEFAULT_TERM_FONT;
+
+  const formatted = tokens.map((part) => {
+    if ((part.startsWith('"') && part.endsWith('"')) || (part.startsWith("'") && part.endsWith("'"))) {
+      return part;
+    }
+    const lower = part.toLowerCase();
+    if (GENERIC_FONT_FAMILIES.has(lower)) return lower;
+    return /\s/.test(part) ? `"${part.replace(/"/g, '')}"` : part;
+  });
+
+  const hasGeneric = formatted.some((part) => GENERIC_FONT_FAMILIES.has(part.toLowerCase()));
+  if (!hasGeneric) {
+    const existing = new Set(formatted.map((part) => part.replace(/^["']|["']$/g, '').toLowerCase()));
+    for (const fb of ['Consolas', '"Cascadia Mono"', 'monospace']) {
+      if (!existing.has(fb.replace(/^["']|["']$/g, '').toLowerCase())) {
+        formatted.push(fb);
+      }
+    }
+  }
+  return formatted.join(', ');
+}
+
+/** 仅在用户主动输入检索时按当前片段（支持逗号字体栈最后一个词）筛选字体；否则返回完整列表。 */
+export function filterFontOptions(fonts: string[], rawInput: string, queryActive: boolean): string[] {
+  if (!queryActive) return fonts;
+  const lastSegment = rawInput.split(',').pop() ?? '';
+  const query = lastSegment.replace(/["']/g, '').trim().toLowerCase();
+  if (!query) return fonts;
+  return fonts.filter((name) => name.toLowerCase().includes(query));
+}
+
+/** 选定字体后回填输入框：若是单个字体则直接替换；若已在编写逗号字体栈，则仅替换末尾正在检索的片段。 */
+export function applyFontChoice(rawInput: string, chosen: string): string {
+  const idx = rawInput.lastIndexOf(',');
+  if (idx < 0) return chosen;
+  const prefix = rawInput.slice(0, idx).trim();
+  return prefix ? `${prefix}, ${chosen}` : chosen;
+}

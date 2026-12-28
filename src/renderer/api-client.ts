@@ -252,6 +252,8 @@ export const webApi = {
   mcpInfo: () =>
     apiRequest<{ url: string; sseUrl: string; transport: string; tools: string[] }>('/api/mcp'),
 
+  listFonts: () => apiRequest<{ fonts: string[]; monoFonts?: string[] }>('/api/fonts'),
+
   getUpdateStatus: () => apiRequest<UpdateState>('/api/update/status'),
   checkUpdate: () => apiRequest<UpdateState>('/api/update/check', { method: 'POST', body: JSON.stringify({}) }),
   ignoreUpdate: (version: string) =>

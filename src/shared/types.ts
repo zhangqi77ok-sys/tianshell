@@ -212,6 +212,7 @@ export interface UpdateState {
 export interface AppSettings {
   theme: 'dark' | 'light';
   fontSize: number;
+  fontFamily?: string;
   showHiddenFiles: boolean;
   monitorIntervalMs: number;
   mcpPolicy?: McpPolicy;

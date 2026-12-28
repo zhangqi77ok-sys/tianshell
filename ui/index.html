@@ -501,6 +501,41 @@
         <header class="dialog-head"><h2>工作台设置</h2></header>
         <label>主题<select id="set-theme"><option value="dark">暗色工作台 (Dark)</option><option value="light">明亮工作台 (Light)</option></select></label>
         <label>终端字号 (px)<input id="set-font" type="number" min="11" max="22" value="14" /></label>
+        <div class="field-group">
+          <label for="set-font-family">终端字体</label>
+          <span class="token-row font-picker-row">
+            <span class="font-combobox" id="font-combobox">
+              <input
+                id="set-font-family"
+                class="mono font-combo-input"
+                type="text"
+                maxlength="200"
+                placeholder="留空默认：Consolas, Cascadia Mono, monospace"
+                spellcheck="false"
+                autocomplete="off"
+                role="combobox"
+                aria-autocomplete="list"
+                aria-expanded="false"
+                aria-controls="font-combo-menu"
+              />
+              <button type="button" id="clear-font-family" class="font-combo-clear hidden" title="清空输入" aria-label="清空输入">✕</button>
+              <button type="button" id="toggle-font-menu" class="font-combo-toggle" title="展开全部本机字体" aria-label="展开全部本机字体" tabindex="-1">▾</button>
+              <div id="font-combo-menu" class="font-combo-menu hidden" role="listbox" aria-label="本机已安装字体">
+                <div class="font-combo-head">
+                  <div class="font-combo-tabs" role="tablist" aria-label="字体筛选">
+                    <button type="button" class="font-combo-tab active" data-font-filter="all" role="tab" aria-selected="true">全部</button>
+                    <button type="button" class="font-combo-tab" data-font-filter="mono" role="tab" aria-selected="false">等宽</button>
+                  </div>
+                  <span id="font-combo-count" class="font-combo-count"></span>
+                </div>
+                <div id="font-combo-list" class="font-combo-list"></div>
+              </div>
+            </span>
+            <button type="button" id="reset-font-family" title="恢复默认终端字体">默认</button>
+          </span>
+          <span id="set-font-hint" class="field-hint">支持输入本机已安装的字体名或逗号分隔的字体栈，留空恢复默认。</span>
+          <span id="set-font-preview" class="font-preview">Abc 123 中文 0O1lI [] {} -&gt;</span>
+        </div>
         <label>监控采样间隔 (ms)<input id="set-interval" type="number" min="1000" max="10000" step="500" value="2500" /></label>
         <label class="check"><input id="set-hidden" type="checkbox" />SFTP 显示隐藏文件</label>
         <label>下载存放目录

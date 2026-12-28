@@ -24,6 +24,7 @@ use crate::download_grant::{
     archive_batch_request, archive_failure, archive_request_with_format, DownloadGrants,
     DownloadKind,
 };
+use crate::fonts::list_system_fonts_grouped;
 use crate::mcp_config::{cursor_user_mcp_path, sync_detected_mcp_clients, write_cursor_mcp_file};
 use crate::history::CommandHistory;
 use crate::hub::SessionHub;
@@ -277,6 +278,7 @@ fn router(state: AppState) -> Router {
         .route("/api/tunnels", get(list_tunnels).post(save_tunnel))
         .route("/api/tunnels/:id", delete(delete_tunnel))
         .route("/api/settings", get(get_settings).put(put_settings))
+        .route("/api/fonts", get(list_fonts))
         .route("/api/sessions", post(open_session))
         .route("/api/sessions/:id", delete(close_session))
         .route("/api/sessions/:id/metrics", get(session_metrics))
@@ -699,6 +701,13 @@ fn settings_payload(settings: &AppSettings) -> Value {
         );
     }
     val
+}
+
+async fn list_fonts(_auth: Authed) -> Response {
+    let (fonts, mono_fonts) = tokio::task::spawn_blocking(list_system_fonts_grouped)
+        .await
+        .unwrap_or_default();
+    json_ok(json!({ "fonts": fonts, "monoFonts": mono_fonts }))
 }
 
 async fn get_settings(_auth: Authed, State(state): State<AppState>) -> Response {

@@ -9,13 +9,16 @@ import { HostTreeController } from './host-tree.js';
 import { MonitorAndToolsController } from './monitor-panel.js';
 import {
   acceptLiveMetrics,
+  applyFontChoice,
   broadcastRecipients,
   claimSingleFlight,
   clearScreenInput,
+  filterFontOptions,
   quickCommandInput,
   inputDelivery,
   keystrokeRecipients,
   nextFindIndex,
+  resolveTermFont,
   shouldNotifyLinkDown,
   planSessionOpen,
   resizeIfChanged,
@@ -44,7 +47,6 @@ interface TabState {
   lastResize: { cols: number; rows: number } | null;
 }
 
-const TERM_FONT = 'Consolas, "Cascadia Mono", "Courier New", monospace';
 const TERM_THEME = {
   background: '#0c0c0c',
   foreground: '#cccccc',
@@ -117,6 +119,202 @@ let currentSplitMode: SplitMode = 'single';
 let secondaryId: string | null = null;
 let activeId: string | null = null;
 let fontSize = 14;
+let fontFamily = '';
+
+function currentTermFont(): string {
+  return resolveTermFont(fontFamily);
+}
+
+function syncFontPreview(overrideFamily?: string): void {
+  const preview = document.getElementById('set-font-preview');
+  if (!preview) return;
+  const rawFamily = overrideFamily ?? ((document.getElementById('set-font-family') as HTMLInputElement | null)?.value ?? fontFamily);
+  const rawSize = Number((document.getElementById('set-font') as HTMLInputElement | null)?.value ?? fontSize);
+  const size = Number.isFinite(rawSize) && rawSize >= 11 && rawSize <= 22 ? rawSize : fontSize;
+  preview.style.fontFamily = resolveTermFont(rawFamily);
+  preview.style.fontSize = `${size}px`;
+}
+
+function syncFontClearBtn(): void {
+  const input = document.getElementById('set-font-family') as HTMLInputElement | null;
+  const clearBtn = document.getElementById('clear-font-family');
+  if (!input || !clearBtn) return;
+  clearBtn.classList.toggle('hidden', input.value.length === 0);
+}
+
+type FontFilterMode = 'all' | 'mono';
+let fontsLoadSeq = 0;
+let systemFontsAll: string[] = [];
+let systemFontsMono = new Set<string>();
+let fontFilterMode: FontFilterMode = 'all';
+let fontQueryActive = false;
+let fontMenuOpen = false;
+let fontActiveIndex = -1;
+let fontVisibleItems: string[] = [];
+
+function currentFontBaseList(): string[] {
+  if (fontFilterMode === 'mono') {
+    return systemFontsAll.filter((name) => systemFontsMono.has(name.toLowerCase()));
+  }
+  return systemFontsAll;
+}
+
+function currentSelectedFontTokens(): Set<string> {
+  const raw = (document.getElementById('set-font-family') as HTMLInputElement | null)?.value ?? '';
+  return new Set(
+    raw
+      .split(',')
+      .map((s) => s.replace(/["']/g, '').trim().toLowerCase())
+      .filter(Boolean),
+  );
+}
+
+function renderFontComboList(scrollToSelected = false): void {
+  const listEl = document.getElementById('font-combo-list');
+  const countEl = document.getElementById('font-combo-count');
+  const input = document.getElementById('set-font-family') as HTMLInputElement | null;
+  if (!listEl || !input) return;
+
+  const base = currentFontBaseList();
+  fontVisibleItems = filterFontOptions(base, input.value, fontQueryActive);
+  if (countEl) {
+    countEl.textContent = fontQueryActive
+      ? `${fontVisibleItems.length} / ${base.length}`
+      : `${base.length} 款`;
+  }
+
+  if (fontVisibleItems.length === 0) {
+    fontActiveIndex = -1;
+    const empty = document.createElement('div');
+    empty.className = 'font-combo-empty';
+    empty.textContent = systemFontsAll.length === 0
+      ? '未读取到系统字体，可直接在上方输入字体名'
+      : '没有匹配的字体，可清空后重选或直接输入字体栈';
+    listEl.replaceChildren(empty);
+    return;
+  }
+
+  const selectedTokens = currentSelectedFontTokens();
+  if (scrollToSelected) {
+    const firstMatch = fontVisibleItems.findIndex((name) => selectedTokens.has(name.toLowerCase()));
+    fontActiveIndex = firstMatch >= 0 ? firstMatch : -1;
+  } else if (fontActiveIndex >= fontVisibleItems.length) {
+    fontActiveIndex = fontVisibleItems.length - 1;
+  }
+
+  const nodes = fontVisibleItems.map((name, idx) => {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'font-combo-item';
+    btn.setAttribute('role', 'option');
+    const isSelected = selectedTokens.has(name.toLowerCase());
+    if (isSelected) btn.classList.add('selected');
+    if (idx === fontActiveIndex) btn.classList.add('active');
+    btn.setAttribute('aria-selected', isSelected ? 'true' : 'false');
+    btn.dataset.index = String(idx);
+
+    const nameSpan = document.createElement('span');
+    nameSpan.className = 'font-combo-name';
+    nameSpan.textContent = name;
+    nameSpan.style.fontFamily = resolveTermFont(name);
+    btn.appendChild(nameSpan);
+
+    const meta = document.createElement('span');
+    meta.className = 'font-combo-meta';
+    if (systemFontsMono.has(name.toLowerCase()) && fontFilterMode === 'all') {
+      const badge = document.createElement('span');
+      badge.className = 'font-combo-badge';
+      badge.textContent = '等宽';
+      meta.appendChild(badge);
+    }
+    if (isSelected) {
+      const check = document.createElement('span');
+      check.className = 'font-combo-check';
+      check.textContent = '✓';
+      meta.appendChild(check);
+    }
+    btn.appendChild(meta);
+    return btn;
+  });
+
+  listEl.replaceChildren(...nodes);
+  if (scrollToSelected && fontActiveIndex >= 0) {
+    nodes[fontActiveIndex]?.scrollIntoView({ block: 'nearest' });
+  }
+}
+
+function updateFontComboActive(nextIndex: number, preview: boolean, scroll = true): void {
+  const listEl = document.getElementById('font-combo-list');
+  if (!listEl || fontVisibleItems.length === 0) return;
+  const wrapped = ((nextIndex % fontVisibleItems.length) + fontVisibleItems.length) % fontVisibleItems.length;
+  fontActiveIndex = wrapped;
+  const items = listEl.querySelectorAll<HTMLButtonElement>('.font-combo-item');
+  items.forEach((el, idx) => {
+    const active = idx === wrapped;
+    el.classList.toggle('active', active);
+    if (active && scroll) el.scrollIntoView({ block: 'nearest' });
+  });
+  if (preview) {
+    syncFontPreview(fontVisibleItems[wrapped]);
+  }
+}
+
+function openFontMenu(scrollToSelected = true): void {
+  const menu = document.getElementById('font-combo-menu');
+  const input = document.getElementById('set-font-family') as HTMLInputElement | null;
+  if (!menu || !input) return;
+  fontMenuOpen = true;
+  menu.classList.remove('hidden');
+  input.setAttribute('aria-expanded', 'true');
+  renderFontComboList(scrollToSelected);
+}
+
+function closeFontMenu(): void {
+  const menu = document.getElementById('font-combo-menu');
+  const input = document.getElementById('set-font-family') as HTMLInputElement | null;
+  fontMenuOpen = false;
+  fontQueryActive = false;
+  fontActiveIndex = -1;
+  menu?.classList.add('hidden');
+  input?.setAttribute('aria-expanded', 'false');
+  syncFontPreview();
+}
+
+function selectFontOption(name: string): void {
+  const input = document.getElementById('set-font-family') as HTMLInputElement | null;
+  if (!input) return;
+  input.value = applyFontChoice(input.value, name);
+  syncFontClearBtn();
+  closeFontMenu();
+  input.focus();
+}
+
+async function loadSystemFonts(): Promise<void> {
+  const seq = ++fontsLoadSeq;
+  const hintEl = document.getElementById('set-font-hint');
+  try {
+    const res = await webApi.listFonts();
+    if (seq !== fontsLoadSeq) return;
+    systemFontsAll = res.fonts;
+    systemFontsMono = new Set((res.monoFonts ?? []).map((n) => n.toLowerCase()));
+    if (hintEl) {
+      hintEl.textContent = res.fonts.length > 0
+        ? `已读取本机 ${res.fonts.length} 款字体（其中等宽 ${systemFontsMono.size} 款）；点击输入框可重选全部字体，留空恢复默认。`
+        : '未能读取系统字体列表，仍可手动输入已安装的字体名，留空恢复默认。';
+    }
+    if (fontMenuOpen) {
+      renderFontComboList(!fontQueryActive);
+    }
+  } catch {
+    if (seq !== fontsLoadSeq) return;
+    if (hintEl) {
+      hintEl.textContent = '未能读取系统字体列表，仍可手动输入已安装的字体名，留空恢复默认。';
+    }
+    if (fontMenuOpen) {
+      renderFontComboList(false);
+    }
+  }
+}
 const tabs = new Map<string, TabState>();
 interface PendingConnect {
   alias: string;
@@ -688,7 +886,7 @@ function createTermInstance(info: ConnectInfo, focusIfExisting = true): void {
   stage.appendChild(slot);
 
   const term = new Terminal({
-    fontFamily: TERM_FONT,
+    fontFamily: currentTermFont(),
     fontSize,
     fontWeight: 400,
     fontWeightBold: 600,
@@ -1659,10 +1857,148 @@ function bindGlobalUi(): void {
   });
 
   const setDlg = document.getElementById('settings-dialog') as HTMLDialogElement;
+  const fontCombobox = document.getElementById('font-combobox');
+  const fontFamilyInput = document.getElementById('set-font-family') as HTMLInputElement | null;
+  const fontComboList = document.getElementById('font-combo-list');
+  const fontComboMenu = document.getElementById('font-combo-menu');
+
   document.getElementById('open-settings')?.addEventListener('click', () => {
+    closeFontMenu();
+    syncFontClearBtn();
+    syncFontPreview();
     setDlg.showModal();
+    void loadSystemFonts();
     moreWrap?.classList.remove('open');
   });
+  setDlg.addEventListener('cancel', (e) => {
+    if (fontMenuOpen) {
+      e.preventDefault();
+      closeFontMenu();
+    }
+  });
+  setDlg.addEventListener('close', () => {
+    closeFontMenu();
+  });
+  setDlg.addEventListener('mousedown', (e) => {
+    if (fontMenuOpen && fontCombobox && !fontCombobox.contains(e.target as Node)) {
+      closeFontMenu();
+    }
+  });
+
+  fontFamilyInput?.addEventListener('click', () => {
+    if (!fontMenuOpen) {
+      fontQueryActive = false;
+      openFontMenu(true);
+    }
+  });
+  fontFamilyInput?.addEventListener('input', () => {
+    fontQueryActive = true;
+    syncFontClearBtn();
+    syncFontPreview();
+    if (!fontMenuOpen) {
+      openFontMenu(false);
+    } else {
+      fontActiveIndex = -1;
+      renderFontComboList(false);
+    }
+  });
+  fontFamilyInput?.addEventListener('keydown', (e) => {
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      if (!fontMenuOpen) {
+        fontQueryActive = false;
+        openFontMenu(true);
+      } else {
+        updateFontComboActive(fontActiveIndex + 1, true);
+      }
+      return;
+    }
+    if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      if (!fontMenuOpen) {
+        fontQueryActive = false;
+        openFontMenu(true);
+      } else {
+        updateFontComboActive(fontActiveIndex < 0 ? fontVisibleItems.length - 1 : fontActiveIndex - 1, true);
+      }
+      return;
+    }
+    if (e.key === 'Enter' && fontMenuOpen && fontActiveIndex >= 0 && fontVisibleItems[fontActiveIndex]) {
+      e.preventDefault();
+      selectFontOption(fontVisibleItems[fontActiveIndex]);
+      return;
+    }
+    if (e.key === 'Escape' && fontMenuOpen) {
+      e.preventDefault();
+      e.stopPropagation();
+      closeFontMenu();
+    }
+  });
+
+  document.getElementById('toggle-font-menu')?.addEventListener('mousedown', (e) => e.preventDefault());
+  document.getElementById('toggle-font-menu')?.addEventListener('click', () => {
+    if (fontMenuOpen) {
+      closeFontMenu();
+    } else {
+      fontQueryActive = false;
+      openFontMenu(true);
+      fontFamilyInput?.focus();
+    }
+  });
+  document.getElementById('clear-font-family')?.addEventListener('mousedown', (e) => e.preventDefault());
+  document.getElementById('clear-font-family')?.addEventListener('click', () => {
+    if (!fontFamilyInput) return;
+    fontFamilyInput.value = '';
+    fontQueryActive = false;
+    syncFontClearBtn();
+    syncFontPreview();
+    openFontMenu(false);
+    fontFamilyInput.focus();
+  });
+  document.getElementById('reset-font-family')?.addEventListener('click', () => {
+    if (!fontFamilyInput) return;
+    fontFamilyInput.value = '';
+    syncFontClearBtn();
+    closeFontMenu();
+  });
+  fontComboMenu?.querySelectorAll<HTMLButtonElement>('.font-combo-tab').forEach((tabBtn) => {
+    tabBtn.addEventListener('mousedown', (e) => e.preventDefault());
+    tabBtn.addEventListener('click', () => {
+      const mode = tabBtn.dataset.fontFilter === 'mono' ? 'mono' : 'all';
+      fontFilterMode = mode;
+      fontComboMenu.querySelectorAll<HTMLButtonElement>('.font-combo-tab').forEach((btn) => {
+        const active = btn.dataset.fontFilter === mode;
+        btn.classList.toggle('active', active);
+        btn.setAttribute('aria-selected', active ? 'true' : 'false');
+      });
+      fontActiveIndex = -1;
+      renderFontComboList(!fontQueryActive);
+    });
+  });
+  fontComboList?.addEventListener('mousedown', (e) => {
+    if ((e.target as HTMLElement | null)?.closest('.font-combo-item')) {
+      e.preventDefault();
+    }
+  });
+  fontComboList?.addEventListener('mousemove', (e) => {
+    const item = (e.target as HTMLElement | null)?.closest<HTMLButtonElement>('.font-combo-item');
+    if (!item) return;
+    const idx = Number(item.dataset.index);
+    if (Number.isInteger(idx) && idx !== fontActiveIndex && fontVisibleItems[idx]) {
+      updateFontComboActive(idx, true, false);
+    }
+  });
+  fontComboList?.addEventListener('mouseleave', () => {
+    syncFontPreview();
+  });
+  fontComboList?.addEventListener('click', (e) => {
+    const item = (e.target as HTMLElement | null)?.closest<HTMLButtonElement>('.font-combo-item');
+    if (!item) return;
+    const idx = Number(item.dataset.index);
+    const chosen = fontVisibleItems[idx];
+    if (chosen) selectFontOption(chosen);
+  });
+  document.getElementById('set-font')?.addEventListener('input', () => syncFontPreview());
   document.getElementById('check-update-btn')?.addEventListener('click', () => {
     moreWrap?.classList.remove('open');
     moreBtn?.setAttribute('aria-expanded', 'false');
@@ -1690,9 +2026,11 @@ function bindGlobalUi(): void {
     e.preventDefault();
     try {
       const dlInput = document.getElementById('set-download-dir') as HTMLInputElement | null;
+      const fontFamilyInput = document.getElementById('set-font-family') as HTMLInputElement | null;
       const s = await webApi.updateSettings({
         theme: (document.getElementById('set-theme') as HTMLSelectElement).value as 'dark' | 'light',
         fontSize: Number((document.getElementById('set-font') as HTMLInputElement).value),
+        fontFamily: fontFamilyInput ? fontFamilyInput.value.trim() : '',
         monitorIntervalMs: Number((document.getElementById('set-interval') as HTMLInputElement).value),
         showHiddenFiles: (document.getElementById('set-hidden') as HTMLInputElement).checked,
         downloadDir: dlInput ? dlInput.value.trim() : '',
@@ -1700,6 +2038,7 @@ function bindGlobalUi(): void {
         mcpBlockDangerous: (document.getElementById('set-mcp-block-dangerous') as HTMLInputElement).checked,
       });
       fontSize = s.fontSize;
+      fontFamily = s.fontFamily || '';
       document.documentElement.setAttribute('data-theme', s.theme);
       syncThemeToggle();
       applyTermTheme();
@@ -1710,9 +2049,17 @@ function bindGlobalUi(): void {
         dlInput.value = s.downloadDir || '';
         dlInput.placeholder = effDir || '默认使用系统下载目录 (Downloads)';
       }
+      if (fontFamilyInput) fontFamilyInput.value = fontFamily;
+      syncFontClearBtn();
+      syncFontPreview();
       currentMcpPolicy = normalizeMcpPolicy(s.mcpPolicy);
       renderMcpPolicyPill(currentMcpPolicy);
-      for (const tab of tabs.values()) tab.term.options.fontSize = fontSize;
+      const resolvedFont = currentTermFont();
+      for (const tab of tabs.values()) {
+        tab.term.options.fontSize = fontSize;
+        tab.term.options.fontFamily = resolvedFont;
+        tab.lastResize = null;
+      }
       fitVisibleTabs();
       setDlg.close();
       showToast('工作台设置已应用');
@@ -1863,6 +2210,7 @@ async function cycleMcpPolicy(): Promise<void> {
 async function applySettings(): Promise<void> {
   const s = await webApi.getSettings();
   fontSize = s.fontSize;
+  fontFamily = s.fontFamily || '';
   document.documentElement.setAttribute('data-theme', s.theme);
   syncThemeToggle();
   applyTermTheme();
@@ -1873,6 +2221,7 @@ async function applySettings(): Promise<void> {
   renderMcpPolicyPill(currentMcpPolicy);
   const theme = document.getElementById('set-theme') as HTMLSelectElement | null;
   const font = document.getElementById('set-font') as HTMLInputElement | null;
+  const fontFamilyInput = document.getElementById('set-font-family') as HTMLInputElement | null;
   const interval = document.getElementById('set-interval') as HTMLInputElement | null;
   const hidden = document.getElementById('set-hidden') as HTMLInputElement | null;
   const dlInput = document.getElementById('set-download-dir') as HTMLInputElement | null;
@@ -1880,6 +2229,8 @@ async function applySettings(): Promise<void> {
   const dangerChk = document.getElementById('set-mcp-block-dangerous') as HTMLInputElement | null;
   if (theme) theme.value = s.theme;
   if (font) font.value = String(s.fontSize);
+  if (fontFamilyInput) fontFamilyInput.value = fontFamily;
+  syncFontPreview();
   if (interval) interval.value = String(s.monitorIntervalMs);
   if (hidden) hidden.checked = s.showHiddenFiles;
   if (dlInput) {
@@ -1888,7 +2239,11 @@ async function applySettings(): Promise<void> {
   }
   if (policySel) policySel.value = currentMcpPolicy;
   if (dangerChk) dangerChk.checked = s.mcpBlockDangerous !== false;
-  for (const tab of tabs.values()) tab.term.options.fontSize = fontSize;
+  const resolvedFont = currentTermFont();
+  for (const tab of tabs.values()) {
+    tab.term.options.fontSize = fontSize;
+    tab.term.options.fontFamily = resolvedFont;
+  }
   for (const tab of tabs.values()) tab.lastResize = null;
   fitVisibleTabs();
 }
