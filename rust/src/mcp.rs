@@ -171,11 +171,15 @@ pub(crate) fn pool_key_for_chain(chain: &[SshTarget]) -> String {
         .join("->")
 }
 
+mod sudo;
+
 pub fn tool_names() -> &'static [&'static str] {
     &[
         "workbench_overview",
         "list_hosts",
         "add_host",
+        "read_host_credentials",
+        "sudo_run",
         "list_groups",
         "list_terminal_sessions",
         "open_terminal",
@@ -354,11 +358,14 @@ impl McpHandler {
             "initialize" => Ok(self.handle_initialize(req.params.as_ref())),
             "tools/list" => Ok(self.handle_tools_list()),
             "tools/call" => {
-                let value = match self.handle_tools_call(req.params.unwrap_or_else(|| json!({}))) {
-                    Ok(value) => value,
+                let params = req.params.unwrap_or_else(|| json!({}));
+                let grant = params["name"] == "read_host_credentials";
+                // 只有授权工具成功返回的固定字段可含明文，错误与其他工具仍统一脱敏。
+                Ok(match self.handle_tools_call(params) {
+                    Ok(value) if grant => value,
+                    Ok(value) => self.scrub_tool(value),
                     Err(message) => tool_text(self.scrub(&message), true),
-                };
-                Ok(self.scrub_tool(value))
+                })
             }
             "ping" | "logging/setLevel" | "notifications/initialized" => Ok(json!({})),
             "resources/list" => Ok(json!({
@@ -447,7 +454,7 @@ impl McpHandler {
                 "resources": {"subscribe": false, "listChanged": false}
             },
             "serverInfo": {"name": "tianshell", "version": VERSION},
-            "instructions": "TianShell 是 SSH/SFTP 交互工作台与记忆中枢。按场景直达首选工具：\n1. 摸底现场：首次操作优先调用 workbench_overview（或读取资源 tianshell://overview），1 次拿到权限策略、已开终端、主机列表、项目绑定与活跃隧道。\n2. 定位与新增主机：host 参数支持别名、id、唯一 IP、host:port 或 user@host；若用户提供了新服务器连接信息且不在列表，直接调用 add_host 加密入库（私钥优先传 private_key_path）。\n3. 执行与看屏：优先复用已打开终端（用户实时可见）；短命令用 run_command，长命令用 start_command + poll_command(cursor) + cancel_command；不想干扰用户交互终端时传 isolate=true。\n4. 文件与只读探索：搜日志用 remote_grep，找文件用 remote_find，修改配置优先用 sftp_patch（保留其它行与密钥，勿盲覆写），任意大文件/整目录直传用 sftp_transfer。\n5. 批量与绑定：多机巡检用 batch_run；已有项目绑定直接传 binding 自动补齐 host 与 cwd。\n6. 安全边界：严格遵守 mcpPolicy（full/readonly/paused）及主机标签 ai:deny / ai:readonly；所有返回值均已脱敏，绝不猜测或索要未提供的密码。"
+            "instructions": "TianShell 是 SSH/SFTP 交互工作台与记忆中枢。按场景直达首选工具：\n1. 摸底现场：首次操作优先调用 workbench_overview（或读取资源 tianshell://overview），1 次拿到权限策略、已开终端、主机列表、项目绑定与活跃隧道。\n2. 定位与新增主机：host 参数支持别名、id、唯一 IP、host:port 或 user@host；若用户提供了新服务器连接信息且不在列表，直接调用 add_host 加密入库（私钥优先传 private_key_path）。\n3. 执行与看屏：优先复用已打开终端（用户实时可见）；短命令用 run_command，长命令用 start_command + poll_command(cursor) + cancel_command；不想干扰用户交互终端时传 isolate=true。\n4. 文件与只读探索：搜日志用 remote_grep，找文件用 remote_find，修改配置优先用 sftp_patch（保留其它行与密钥，勿盲覆写），任意大文件/整目录直传用 sftp_transfer。\n5. 批量与绑定：多机巡检用 batch_run；已有项目绑定直接传 binding 自动补齐 host 与 cwd。\n6. 安全边界：严格遵守 mcpPolicy（full/readonly/paused）及主机标签 ai:deny / ai:readonly；需要 sudo 时直接调用 sudo_run(host,command)，传不含 sudo 的命令，无需先 sudo -v。只有用户明确要求获取密码时才使用 read_host_credentials，切勿把密码写入命令、日志或普通回复。"
         })
     }
 
@@ -456,6 +463,16 @@ impl McpHandler {
             "tools": [
                 tool_def("workbench_overview", "【推荐首调】一次性返回工作台全景状态：当前 mcpPolicy、已打开终端（含 cwd/忙碌态）、公开主机列表（含分组/标签/备注，零凭据）、项目绑定与活跃隧道，1 跳掌握现场。One-shot overview of policy, open tabs, saved hosts, bindings, and active tunnels.", json!({"type": "object", "properties": {}}), json!([])),
                 tool_def("list_hosts", "列出本机保存的 SSH 主机（含分组与跳板机关联，不含密码私钥）。List saved SSH hosts without secrets.", json!({"type": "object", "properties": {}}), json!([])),
+                tool_def("read_host_credentials", "仅限桌面端已明确授权的单台主机。返回明文登录和 sudo 账号密码，绝不返回私钥。仅用户要求读取时调用，提权请用 sudo_run。", json!({
+                    "type":"object", "properties":{"host":{"type":"string","description":"已授权的主机 ID 或唯一别名"}},
+                    "required":["host"],"additionalProperties":false
+                }), json!(["host"])),
+                tool_def("sudo_run", "用主机保存的凭据自动提权执行单条非交互命令。独立通道，不改变当前终端，验证可传 true，禁止在参数中输入密码。", json!({
+                    "type":"object","properties":{
+                        "host":{"type":"string","description":"目标主机 ID 或别名"},
+                        "command":{"type":"string","description":"不带 sudo 前缀的非交互 shell 命令，如 id -u"}
+                    },"required":["host","command"],"additionalProperties":false
+                }), json!(["host","command"])),
                 tool_def("add_host", "向本机主机列表新增一台 SSH 服务器（仅新增，不覆盖或修改已有主机；凭据经 AES-256-GCM 加密落盘且绝不回显；私钥建议优先传 private_key_path 由后端直读避免明文进上下文；受 mcpPolicy 与 ai:deny 护栏约束）。Add a new SSH host to the saved list without modifying existing entries.", json!({
                     "type": "object",
                     "properties": {
@@ -885,6 +902,8 @@ impl McpHandler {
         match name {
             "workbench_overview" => self.tool_workbench_overview(),
             "list_hosts" => self.tool_list_hosts(),
+            "read_host_credentials" => self.read_credentials(&args),
+            "sudo_run" => self.sudo_run(&args),
             "add_host" => self.tool_add_host(args),
             "list_groups" => self.tool_list_groups(),
             "list_terminal_sessions" => self.tool_terminal_sessions(),
@@ -1317,7 +1336,7 @@ impl McpHandler {
                 return Err(format!("目标主机已配置标签 `ai:readonly`，仅允许只读查询，已拦截 `{name}`。"));
             }
         }
-        if block_dangerous && matches!(name, "run_command" | "start_command" | "write_terminal" | "batch_run") {
+        if block_dangerous && matches!(name, "sudo_run" | "run_command" | "start_command" | "write_terminal" | "batch_run") {
             let input = args
                 .get("command")
                 .or_else(|| args.get("data"))
@@ -1603,6 +1622,52 @@ mod tests {
         let key = load_or_create_master_key(&dir.path().join("vault.key")).unwrap();
         let store = HostStore::load(dir.path().join("hosts.json"), key).unwrap();
         McpHandler::from_hosts(Arc::new(Mutex::new(store)))
+    }
+
+    #[test]
+    fn sudo_permission_and_credentials_are_scoped() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = load_or_create_master_key(&dir.path().join("vault.key")).unwrap();
+        let store = HostStore::load(dir.path().join("hosts.json"), key).unwrap();
+        let mut handler = McpHandler::with_terminals(Arc::new(Mutex::new(store)), Some(SessionHub::new(1000)));
+        let settings = Arc::new(Mutex::new(SettingsStore::load(dir.path().join("settings.json")).unwrap()));
+        handler.settings = Some(settings.clone());
+        let mut draft = json!({"alias":"demo","host":"example.org","username":"ops","authType":"password","secret":"login-only"});
+        let host = lock(&handler.hosts).save_draft(&draft).unwrap();
+        draft["id"] = json!(host.id);
+        let call = || handler.handle_tools_call(json!({"name":"read_host_credentials","arguments":{"host":"demo"}}));
+        assert!(call().is_err());
+        draft["allowCredentialRead"] = json!(true);
+        lock(&handler.hosts).save_draft(&draft).unwrap();
+        let credentials = || serde_json::from_str::<Value>(call().unwrap()["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(credentials()["sudoPassword"], "login-only");
+        draft["sudoUsername"] = json!("admin");
+        draft["sudoPassword"] = json!("separate-test");
+        draft["autoSudo"] = json!(false);
+        lock(&handler.hosts).save_draft(&draft).unwrap();
+        assert_eq!(credentials()["sudoUsername"], "admin");
+        assert_eq!(credentials()["sudoPassword"], "separate-test");
+        assert!(!handler.tool_list_hosts().unwrap().to_string().contains("separate-test"));
+        let run = |cmd: &str| handler.handle_tools_call(json!({"name":"sudo_run","arguments":{"host":"demo","command":cmd}}));
+        assert!(run("id").unwrap_err().contains("自动提权"));
+        assert!(run("rm -rf /").unwrap_err().contains("高危"));
+        for tag in ["ai:deny", "ai:readonly"] {
+            draft["tags"] = json!([tag]);
+            lock(&handler.hosts).save_draft(&draft).unwrap();
+            assert!(call().is_err());
+        }
+        draft["tags"] = json!([]);
+        draft["authType"] = json!("privateKey");
+        draft["secret"] = json!("-----BEGIN PRIVATE KEY-----");
+        draft["clearSudoPassword"] = json!(true);
+        lock(&handler.hosts).save_draft(&draft).unwrap();
+        assert!(credentials()["password"].is_null() && credentials()["sudoPassword"].is_null());
+        assert!(!call().unwrap().to_string().contains("PRIVATE KEY"));
+        for mode in ["readonly", "paused"] {
+            lock(&settings).apply_patch(&json!({"mcpPolicy":mode})).unwrap();
+            assert!(call().is_err());
+            assert!(run("id").is_err());
+        }
     }
 
     #[test]
@@ -2182,7 +2247,7 @@ mod tests {
         let ov_val: Value = serde_json::from_str(ov_res["content"][0]["text"].as_str().unwrap()).unwrap();
         assert_eq!(ov_val["mcpPolicy"], "paused");
 
-        // 5. 门禁：全部 46 个工具的所有参数属性必须具备非空 description
+        // 5. 门禁：全部工具的所有参数属性必须具备非空 description
         let list = handler.handle_tools_list();
         let tools = list["tools"].as_array().unwrap();
         assert_eq!(tools.len(), tool_names().len());
