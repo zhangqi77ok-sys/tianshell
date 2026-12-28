@@ -19,9 +19,9 @@
         <div class="nav-left">
           <div class="brand">
             <svg class="mark" viewBox="0 0 36 36" aria-hidden="true">
-              <rect x="1.5" y="1.5" width="33" height="33" rx="8" fill="#15181f" stroke="rgba(255,255,255,0.08)" />
-              <path d="M11 13l5 5-5 5" fill="none" stroke="#3b82f6" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" />
-              <path d="M19 23h8" fill="none" stroke="#10b981" stroke-width="2.2" stroke-linecap="round" />
+              <rect class="mark-bg" x="1.5" y="1.5" width="33" height="33" rx="8" />
+              <path class="mark-prompt" d="M11 13l5 5-5 5" fill="none" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" />
+              <path class="mark-cursor" d="M19 23h8" fill="none" stroke-width="2.2" stroke-linecap="round" />
             </svg>
             <span class="brand-name">TianShell</span>
           </div>
@@ -129,15 +129,6 @@
             <span class="mcp-policy-dot" aria-hidden="true"></span>
             <span id="mcp-policy-label">AI: 完整</span>
           </button>
-          <div class="split-controls term-only" id="split-controls">
-            <button id="split-single" class="btn-split active" type="button" title="单屏展示">单屏</button>
-            <button id="split-horizontal" class="btn-split" type="button" title="左右双终端同屏分屏">左右</button>
-            <button id="split-vertical" class="btn-split" type="button" title="上下双终端同屏分屏">上下</button>
-          </div>
-          <label class="toggle-chip term-only" title="默认关闭。打开后，按键进入当前终端，以及标签上另外勾选且仍连接的会话。本机终端和已断开的标签默认不勾选。">
-            <input id="broadcast-toggle" type="checkbox" /> 广播
-          </label>
-          <button id="search-toggle" class="btn-tool term-only" type="button" title="在终端中查找 (Ctrl+F)">查找</button>
           <div class="nav-more-wrap">
             <button id="nav-more" class="btn-tool" type="button" aria-haspopup="menu" aria-expanded="false">
               <span>更多</span>
@@ -154,9 +145,21 @@
           </div>
           <!-- 沉浸式窗口三钮 (仅桌面端生效，位于右侧符合 Windows 习惯) -->
           <div class="window-controls" id="window-controls">
-            <button id="win-min" class="win-btn win-min" type="button" title="最小化" aria-label="最小化">─</button>
-            <button id="win-max" class="win-btn win-max" type="button" title="最大化/还原" aria-label="最大化">□</button>
-            <button id="win-close" class="win-btn win-close" type="button" title="关闭" aria-label="关闭">✕</button>
+            <button id="win-min" class="win-btn win-min" type="button" title="最小化" aria-label="最小化">
+              <svg class="win-icon" viewBox="0 0 10 10" aria-hidden="true">
+                <line x1="0.5" y1="5" x2="9.5" y2="5" />
+              </svg>
+            </button>
+            <button id="win-max" class="win-btn win-max" type="button" title="最大化/还原" aria-label="最大化">
+              <svg class="win-icon" viewBox="0 0 10 10" aria-hidden="true">
+                <rect x="0.75" y="0.75" width="8.5" height="8.5" rx="0.5" />
+              </svg>
+            </button>
+            <button id="win-close" class="win-btn win-close" type="button" title="关闭" aria-label="关闭">
+              <svg class="win-icon" viewBox="0 0 10 10" aria-hidden="true">
+                <path d="M0.75 0.75L9.25 9.25M9.25 0.75L0.75 9.25" />
+              </svg>
+            </button>
           </div>
         </div>
       </header>
@@ -190,6 +193,17 @@
           <header class="tabbar" id="session-bar">
             <div id="tabs" class="tabs" role="tablist" aria-label="已打开的会话"></div>
             <div id="session-context" class="session-context">没有选中的会话</div>
+            <div class="tabbar-term-tools term-only">
+              <div class="split-controls" id="split-controls">
+                <button id="split-single" class="btn-split active" type="button" title="单屏展示">单屏</button>
+                <button id="split-horizontal" class="btn-split" type="button" title="左右双终端同屏分屏">左右</button>
+                <button id="split-vertical" class="btn-split" type="button" title="上下双终端同屏分屏">上下</button>
+              </div>
+              <label class="toggle-chip" title="默认关闭。打开后，按键进入当前终端，以及标签上另外勾选且仍连接的会话。本机终端和已断开的标签默认不勾选。">
+                <input id="broadcast-toggle" type="checkbox" /> 广播
+              </label>
+              <button id="search-toggle" class="btn-tool" type="button" title="在终端中查找 (Ctrl+F)">查找</button>
+            </div>
             <button id="new-tab-local" class="btn-tool-sm" type="button" title="打开本机终端">+ 本机终端</button>
           </header>
           <div class="view-stack">
