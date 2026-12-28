@@ -438,7 +438,7 @@ button.danger:hover:not(:disabled) {
   display: flex;
   align-items: center;
   gap: 12px;
-  flex: 1 1 0;
+  flex: 0 0 24%;
   min-width: 0;
   overflow: hidden;
 }
@@ -491,6 +491,11 @@ button.danger:hover:not(:disabled) {
   align-items: center;
   padding: 0;
   flex-shrink: 0;
+}
+.nav-left .brand .mark {
+  width: 22px;
+  height: 22px;
+  flex: none;
 }
 .nav-left .brand .mark .mark-bg {
   fill: var(--mark-bg);
@@ -614,8 +619,20 @@ button.danger:hover:not(:disabled) {
   align-items: center;
   justify-content: flex-end;
   gap: 5px;
-  flex: 1 0 auto;
+  flex: 1 1 0;
+  min-width: 0;
   height: 100%;
+}
+.nav-right > :not(.ai-activity-pill) {
+  flex: none;
+}
+.global-nav :is(.seg-item, .btn-tool, .btn-split-toggle) {
+  transition-property:
+    background-color,
+    border-color,
+    color,
+    box-shadow,
+    transform;
 }
 .btn-tool {
   background: var(--elevated);
@@ -1616,6 +1633,8 @@ button.danger:hover:not(:disabled) {
   margin-bottom: 8px;
 }
 .ai-activity-pill {
+  order: -1;
+  min-width: 0;
   display: inline-flex;
   align-items: center;
   gap: 6px;
@@ -1633,12 +1652,17 @@ button.danger:hover:not(:disabled) {
   pointer-events: none;
   white-space: nowrap;
 }
+.ai-activity-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 .ai-activity-pill.hidden {
   display: none !important;
   opacity: 0;
   transform: translateY(-4px);
 }
 .ai-pill-dot {
+  flex: none;
   width: 6px;
   height: 6px;
   border-radius: 50%;

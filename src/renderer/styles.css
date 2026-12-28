@@ -170,7 +170,8 @@ button.danger:hover:not(:disabled) { background: rgba(244, 63, 94, 0.1); border-
   display: flex;
   align-items: center;
   gap: 12px;
-  flex: 1 1 0;
+  /* 主机栏按窗口分配宽度，避免右侧活动文本改变导航按钮的位置。 */
+  flex: 0 0 24%;
   min-width: 0;
   overflow: hidden;
 }
@@ -220,6 +221,7 @@ button.danger:hover:not(:disabled) { background: rgba(244, 63, 94, 0.1); border-
   background: var(--active-bg);
 }
 .nav-left .brand { display: flex; gap: 8px; align-items: center; padding: 0; flex-shrink: 0; }
+.nav-left .brand .mark { width: 22px; height: 22px; flex: none; }
 .nav-left .brand .mark .mark-bg { fill: var(--mark-bg); stroke: var(--mark-border); transition: fill 0.15s ease, stroke 0.15s ease; }
 .nav-left .brand .mark .mark-prompt { stroke: var(--accent); }
 .nav-left .brand .mark .mark-cursor { stroke: var(--teal); }
@@ -298,8 +300,14 @@ button.danger:hover:not(:disabled) { background: rgba(244, 63, 94, 0.1); border-
   align-items: center;
   justify-content: flex-end;
   gap: 5px;
-  flex: 1 0 auto;
+  flex: 1 1 0;
+  min-width: 0;
   height: 100%;
+}
+.nav-right > :not(.ai-activity-pill) { flex: none; }
+/* 切换紧凑布局时尺寸立即生效，避免按钮在断点两侧滑动。 */
+.global-nav :is(.seg-item, .btn-tool, .btn-split-toggle) {
+  transition-property: background-color, border-color, color, box-shadow, transform;
 }
 .btn-tool {
   background: var(--elevated);
@@ -730,6 +738,9 @@ button.danger:hover:not(:disabled) { background: rgba(244, 63, 94, 0.1); border-
 
 /* AI Activity Pill in Global Navigation */
 .ai-activity-pill {
+  /* 只占用操作按钮前的剩余空间，长主机 ID 不得挤走菜单或窗口三钮。 */
+  order: -1;
+  min-width: 0;
   display: inline-flex;
   align-items: center;
   gap: 6px;
@@ -748,6 +759,8 @@ button.danger:hover:not(:disabled) { background: rgba(244, 63, 94, 0.1); border-
   white-space: nowrap;
 }
 
+.ai-activity-text { overflow: hidden; text-overflow: ellipsis; }
+
 .ai-activity-pill.hidden {
   display: none !important;
   opacity: 0;
@@ -755,6 +768,7 @@ button.danger:hover:not(:disabled) { background: rgba(244, 63, 94, 0.1); border-
 }
 
 .ai-pill-dot {
+  flex: none;
   width: 6px;
   height: 6px;
   border-radius: 50%;
