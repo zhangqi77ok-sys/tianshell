@@ -89,7 +89,7 @@ $CargoToml = Get-Content (Join-Path $ProjectRoot "Cargo.toml") -Raw
 if ($CargoToml -match 'version\s*=\s*"([^"]+)"') {
     $Version = $matches[1]
 } else {
-    $Version = "0.0.2"
+    $Version = "0.0.3"
 }
 
 Write-Host "[3/3] Compiling installer (v$Version)..." -ForegroundColor Yellow
