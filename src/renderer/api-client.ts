@@ -85,7 +85,31 @@ export const webApi = {
     });
   },
   deleteHost: (id: string) => apiRequest<boolean>(`/api/hosts/${encodeURIComponent(id)}`, { method: 'DELETE' }),
-  saveGroup: (name: string, id?: string) => apiRequest<HostGroup>('/api/groups', { method: 'POST', body: JSON.stringify({ name, id }) }),
+  deleteHosts: (ids: string[]) =>
+    apiRequest<{ deleted: number }>('/api/hosts/batch-delete', {
+      method: 'POST',
+      body: JSON.stringify({ ids }),
+    }),
+  moveHostGroup: (id: string, groupId: string | null) =>
+    apiRequest<PublicHost>(`/api/hosts/${encodeURIComponent(id)}/group`, {
+      method: 'PUT',
+      body: JSON.stringify({ groupId }),
+    }),
+  moveHostsGroup: (ids: string[], groupId: string | null) =>
+    apiRequest<PublicHost[]>('/api/hosts/group', {
+      method: 'PUT',
+      body: JSON.stringify({ ids, groupId }),
+    }),
+  saveGroup: (name: string, id?: string, parentId?: string | null) =>
+    apiRequest<HostGroup>('/api/groups', {
+      method: 'POST',
+      body: JSON.stringify(parentId === undefined ? { name, id } : { name, id, parentId }),
+    }),
+  reorderGroups: (payload: { ids: string[]; movedId?: string; parentId?: string | null }) =>
+    apiRequest<HostGroup[]>('/api/groups/order', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
   deleteGroup: (id: string) => apiRequest<boolean>(`/api/groups/${encodeURIComponent(id)}`, { method: 'DELETE' }),
 
   listHistory: (query = '') => {

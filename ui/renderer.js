@@ -6276,7 +6276,26 @@ WARNING: This link could potentially be dangerous`)) {
       });
     },
     deleteHost: (id) => apiRequest(`/api/hosts/${encodeURIComponent(id)}`, { method: "DELETE" }),
-    saveGroup: (name, id) => apiRequest("/api/groups", { method: "POST", body: JSON.stringify({ name, id }) }),
+    deleteHosts: (ids) => apiRequest("/api/hosts/batch-delete", {
+      method: "POST",
+      body: JSON.stringify({ ids })
+    }),
+    moveHostGroup: (id, groupId) => apiRequest(`/api/hosts/${encodeURIComponent(id)}/group`, {
+      method: "PUT",
+      body: JSON.stringify({ groupId })
+    }),
+    moveHostsGroup: (ids, groupId) => apiRequest("/api/hosts/group", {
+      method: "PUT",
+      body: JSON.stringify({ ids, groupId })
+    }),
+    saveGroup: (name, id, parentId) => apiRequest("/api/groups", {
+      method: "POST",
+      body: JSON.stringify(parentId === void 0 ? { name, id } : { name, id, parentId })
+    }),
+    reorderGroups: (payload) => apiRequest("/api/groups/order", {
+      method: "PUT",
+      body: JSON.stringify(payload)
+    }),
     deleteGroup: (id) => apiRequest(`/api/groups/${encodeURIComponent(id)}`, { method: "DELETE" }),
     listHistory: (query = "") => {
       const params = new URLSearchParams({ limit: "80" });
@@ -6426,378 +6445,6 @@ WARNING: This link could potentially be dangerous`)) {
         return socket?.readyState ?? WebSocket.CLOSED;
       }
     };
-  }
-
-  // src/renderer/host-tree.ts
-  var HostTreeController = class {
-    constructor(deps) {
-      this.deps = deps;
-      this.bindEvents();
-    }
-    hosts = [];
-    groups = [];
-    editingHost = null;
-    collapsed = /* @__PURE__ */ new Set();
-    async refresh() {
-      const res = await webApi.getHosts();
-      this.hosts = res.hosts;
-      this.groups = res.groups;
-      document.getElementById("data-dir").textContent = res.dataDir;
-      this.render();
-    }
-    render() {
-      const q = document.getElementById("filter").value.trim().toLowerCase();
-      const tree = document.getElementById("host-tree");
-      tree.textContent = "";
-      if (!q && this.hosts.length === 0 && this.groups.length === 0) {
-        const note = document.createElement("p");
-        note.className = "tree-empty";
-        note.textContent = "\u8FD8\u6CA1\u6709\u4E3B\u673A\u3002\u7528\u300C+ \u4E3B\u673A\u300D\u6DFB\u52A0\uFF0C\u5217\u8868\u4F1A\u8DDF\u7740\u53D8\u3002";
-        tree.appendChild(note);
-        return;
-      }
-      const filtered = this.hosts.filter(
-        (h) => !q || h.alias.toLowerCase().includes(q) || h.host.includes(q) || (h.tags ?? []).some((t) => t.toLowerCase().includes(q))
-      );
-      const buckets = [
-        ...this.groups.map((g) => ({ id: g.id, title: g.name, list: filtered.filter((h) => h.groupId === g.id) })),
-        { id: null, title: "\u672A\u5206\u7EC4\u4E3B\u673A", list: filtered.filter((h) => !h.groupId || !this.groups.some((g) => g.id === h.groupId)) }
-      ];
-      for (const bucket of buckets) {
-        if (!bucket.list.length && bucket.id === null && this.groups.length > 0) continue;
-        const key = bucket.id ?? "__none__";
-        const hdr = document.createElement("div");
-        hdr.className = "group-hdr";
-        const toggle = document.createElement("button");
-        toggle.type = "button";
-        toggle.className = "group-toggle";
-        toggle.textContent = `${this.collapsed.has(key) ? "\u25B8" : "\u25BE"} ${bucket.title} (${bucket.list.length})`;
-        toggle.addEventListener("click", () => {
-          if (this.collapsed.has(key)) this.collapsed.delete(key);
-          else this.collapsed.add(key);
-          this.render();
-        });
-        hdr.appendChild(toggle);
-        if (bucket.id) {
-          const groupId = bucket.id;
-          const currentName = bucket.title;
-          const groupOps = document.createElement("span");
-          groupOps.className = "group-ops";
-          const rename = document.createElement("button");
-          rename.type = "button";
-          rename.className = "group-rename";
-          rename.textContent = "\u91CD\u547D\u540D";
-          rename.setAttribute("aria-label", `\u91CD\u547D\u540D\u5206\u7EC4 ${bucket.title}`);
-          rename.addEventListener("click", (event) => {
-            event.stopPropagation();
-            void this.renameGroup(groupId, currentName);
-          });
-          const delGroup = document.createElement("button");
-          delGroup.type = "button";
-          delGroup.className = "group-delete danger";
-          delGroup.textContent = "\u5220\u9664";
-          delGroup.setAttribute("aria-label", `\u5220\u9664\u5206\u7EC4 ${bucket.title}`);
-          delGroup.addEventListener("click", (event) => {
-            event.stopPropagation();
-            void this.deleteGroup(groupId, currentName, bucket.list.length);
-          });
-          groupOps.append(rename, delGroup);
-          hdr.appendChild(groupOps);
-        }
-        tree.appendChild(hdr);
-        if (this.collapsed.has(key)) continue;
-        for (const h of bucket.list) tree.appendChild(this.renderHostRow(h));
-      }
-    }
-    renderHostRow(h) {
-      const item = document.createElement("div");
-      item.className = "host-item";
-      item.id = `host-${h.id}`;
-      const ui = this.deps.getHostUi?.(h.id);
-      const isOnline = Boolean(this.deps.getActiveHostIds?.().has(h.id));
-      if (ui?.selected) item.classList.add("selected");
-      if (ui?.connecting) item.classList.add("connecting");
-      if (ui?.error) item.classList.add("failed");
-      item.setAttribute("aria-selected", ui?.selected ? "true" : "false");
-      const left = document.createElement("div");
-      left.className = "host-info";
-      const alias = document.createElement("div");
-      alias.className = "host-alias";
-      if (isOnline) {
-        const dot = document.createElement("span");
-        dot.className = "online-dot";
-        dot.title = "\u5728\u7EBF\u6D3B\u8DC3\u8FDE\u63A5\u4E2D";
-        alias.appendChild(dot);
-      }
-      const aliasText = document.createTextNode(`${h.jumpHostId ? "\u{1F500} " : ""}${h.alias}`);
-      alias.appendChild(aliasText);
-      const aiBadge = resolveHostAiBadge(h.tags);
-      if (aiBadge) {
-        const badge = document.createElement("span");
-        badge.className = `host-ai-badge ${aiBadge.cls}`;
-        badge.textContent = aiBadge.label;
-        badge.title = aiBadge.title;
-        alias.appendChild(badge);
-      }
-      const meta = document.createElement("div");
-      meta.className = "host-meta mono";
-      meta.textContent = `${h.username}@${h.host}:${h.port}`;
-      left.append(alias, meta);
-      if (ui?.error) {
-        const err = document.createElement("div");
-        err.className = "host-error";
-        err.textContent = ui.error;
-        left.append(err);
-      }
-      const ops = document.createElement("div");
-      ops.className = "host-actions";
-      const connectBtn = document.createElement("button");
-      connectBtn.type = "button";
-      connectBtn.className = "host-connect-btn";
-      if (ui?.cancelling) {
-        connectBtn.textContent = "\u53D6\u6D88\u4E2D";
-        connectBtn.disabled = true;
-      } else if (ui?.connecting) {
-        connectBtn.textContent = "\u53D6\u6D88";
-        connectBtn.title = "\u53D6\u6D88\u8FD9\u6B21\u8FDE\u63A5";
-        connectBtn.addEventListener("click", (e) => {
-          e.stopPropagation();
-          this.deps.onCancelConnect?.(h.id);
-        });
-      } else if (isOnline) {
-        connectBtn.textContent = "\u5207\u6362";
-        connectBtn.title = "\u5207\u5230\u8FD9\u53F0\u4E3B\u673A\u5DF2\u7ECF\u6253\u5F00\u7684\u4F1A\u8BDD";
-        connectBtn.addEventListener("click", (e) => {
-          e.stopPropagation();
-          this.deps.onOpenHost(h.id);
-        });
-      } else {
-        connectBtn.textContent = "\u8FDE\u63A5";
-        connectBtn.title = "\u8FDE\u63A5\u6B64\u8FDC\u7A0B\u4E3B\u673A";
-        connectBtn.addEventListener("click", (e) => {
-          e.stopPropagation();
-          this.deps.onOpenHost(h.id);
-        });
-      }
-      const editBtn = document.createElement("button");
-      editBtn.type = "button";
-      editBtn.className = "host-btn-icon";
-      editBtn.textContent = "\u270F\uFE0F";
-      editBtn.title = "\u7F16\u8F91\u4E3B\u673A\u914D\u7F6E";
-      editBtn.setAttribute("aria-label", "\u7F16\u8F91\u4E3B\u673A");
-      editBtn.addEventListener("click", (e) => {
-        e.stopPropagation();
-        this.openModal(h);
-      });
-      const delBtn = document.createElement("button");
-      delBtn.type = "button";
-      delBtn.className = "host-btn-icon";
-      delBtn.textContent = "\u{1F5D1}\uFE0F";
-      delBtn.title = "\u5220\u9664\u4E3B\u673A";
-      delBtn.setAttribute("aria-label", `\u5220\u9664\u4E3B\u673A ${h.alias}`);
-      delBtn.addEventListener("click", async (e) => {
-        e.stopPropagation();
-        const ok = await this.deps.confirm(
-          `\u5220\u9664\u4E3B\u673A\u300C${h.alias}\u300D\uFF1F`,
-          "\u8FD9\u53F0\u4E3B\u673A\u7684\u914D\u7F6E\u4F1A\u4ECE\u672C\u673A\u79FB\u9664\uFF0C\u5DF2\u4FDD\u5B58\u7684\u5BC6\u7801\u6216\u79C1\u94A5\u4E5F\u4F1A\u4E00\u8D77\u5220\u6389\u3002"
-        );
-        if (!ok) return;
-        try {
-          await webApi.deleteHost(h.id);
-          await this.refresh();
-        } catch (err) {
-          this.deps.toast(err instanceof Error ? err.message : "\u5220\u9664\u4E3B\u673A\u5931\u8D25", "error");
-        }
-      });
-      ops.append(connectBtn);
-      if (isOnline && !ui?.connecting) {
-        const again = document.createElement("button");
-        again.type = "button";
-        again.className = "host-again-btn";
-        again.textContent = "\u518D\u5F00";
-        again.title = "\u518D\u5F00\u4E00\u4E2A SSH \u4F1A\u8BDD\uFF0C\u5F53\u524D\u6807\u7B7E\u4FDD\u7559";
-        again.setAttribute("aria-label", `\u518D\u5F00\u4E00\u4E2A\u5230 ${h.alias} \u7684\u4F1A\u8BDD`);
-        again.addEventListener("click", (e) => {
-          e.stopPropagation();
-          this.deps.onOpenAnother(h.id);
-        });
-        ops.append(again);
-      }
-      ops.append(editBtn, delBtn);
-      item.append(left, ops);
-      item.addEventListener("click", () => this.deps.onSelectHost?.(h.id));
-      item.addEventListener("dblclick", (event) => {
-        if (event.target?.closest(".host-actions")) return;
-        if (event.shiftKey) this.deps.onOpenAnother(h.id);
-        else this.deps.onOpenHost(h.id);
-      });
-      return item;
-    }
-    openModal(host) {
-      this.editingHost = host;
-      const dlg = document.getElementById("host-dialog");
-      document.getElementById("dialog-title").textContent = host ? `\u7F16\u8F91 ${host.alias}` : "\u6DFB\u52A0\u4E3B\u673A";
-      this.fillSelect("field-group", "\u9ED8\u8BA4\u672A\u5206\u7EC4", this.groups.map((g) => ({ value: g.id, label: g.name })));
-      this.fillSelect(
-        "field-jump",
-        "\u76F4\u8FDE (\u65E0\u8DF3\u677F\u673A)",
-        this.hosts.filter((c) => !host || c.id !== host.id).map((c) => ({ value: c.id, label: `${c.alias} (${c.host})` }))
-      );
-      document.getElementById("field-alias").value = host?.alias ?? "";
-      document.getElementById("field-host").value = host?.host ?? "";
-      document.getElementById("field-port").value = String(host?.port ?? 22);
-      document.getElementById("field-user").value = host?.username ?? "";
-      document.getElementById("field-group").value = host?.groupId ?? "";
-      document.getElementById("field-jump").value = host?.jumpHostId ?? "";
-      document.getElementById("field-tags").value = (host?.tags ?? []).join(", ");
-      document.getElementById("field-notes").value = host?.notes ?? "";
-      const password = document.getElementById("field-password");
-      const key = document.getElementById("field-key");
-      const phrase = document.getElementById("field-passphrase");
-      password.value = "";
-      key.value = "";
-      phrase.value = "";
-      const pick = document.getElementById("pick-key-file");
-      if (pick) pick.value = "";
-      document.getElementById("field-clear-fp").checked = false;
-      password.placeholder = host?.authType === "password" ? "\u7559\u7A7A\u5219\u7EE7\u7EED\u4F7F\u7528\u5DF2\u4FDD\u5B58\u7684\u5BC6\u7801" : "\u767B\u5F55\u5BC6\u7801";
-      key.placeholder = host?.authType === "privateKey" ? "\u7559\u7A7A\u5219\u7EE7\u7EED\u4F7F\u7528\u5DF2\u4FDD\u5B58\u7684\u79C1\u94A5" : "\u7C98\u8D34 OpenSSH ed25519\u3001PKCS#8 \u6216 PEM \u79C1\u94A5\u3002\u52A0\u5BC6\u79C1\u94A5\u8BF7\u586B\u5199\u4E0B\u9762\u7684\u53E3\u4EE4";
-      phrase.placeholder = host?.hasPassphrase ? "\u7559\u7A7A\u5219\u7EE7\u7EED\u4F7F\u7528\u5DF2\u4FDD\u5B58\u7684\u53E3\u4EE4" : "\u79C1\u94A5\u53E3\u4EE4\uFF0C\u6CA1\u6709\u5C31\u7559\u7A7A";
-      this.fillSudo(host);
-      this.setAuth(host?.authType ?? "password");
-      document.getElementById("form-error").textContent = "";
-      document.getElementById("clear-fp-row")?.classList.toggle("hidden", !host?.fingerprint);
-      dlg.showModal();
-    }
-    /** 每次打开都重置敏感输入，防止上一台主机的授权沿用到下一台。 */
-    fillSudo(host) {
-      sudoInput("sudo-user").value = host?.sudoUsername ?? "";
-      const password = sudoInput("sudo-password");
-      password.value = "";
-      password.disabled = false;
-      password.placeholder = host?.hasSudoPassword ? "\u7559\u7A7A\u4FDD\u7559\u5DF2\u4FDD\u5B58\u7684\u5BC6\u7801" : "\u9ED8\u8BA4\u4F7F\u7528\u767B\u5F55\u5BC6\u7801";
-      sudoInput("clear-sudo").checked = false;
-      document.getElementById("clear-sudo-row")?.classList.toggle("hidden", !host?.hasSudoPassword);
-      sudoInput("auto-sudo").checked = host?.autoSudo ?? true;
-      sudoInput("read-credentials").checked = host?.allowCredentialRead ?? false;
-      sudoInput("read-credentials").disabled = !window.__TIANSHELL_DESKTOP__;
-    }
-    setAuth(auth) {
-      document.querySelectorAll('input[name="auth"]').forEach((radio) => {
-        radio.checked = radio.value === auth;
-      });
-      document.getElementById("password-field")?.classList.toggle("hidden", auth === "privateKey");
-      document.getElementById("key-field")?.classList.toggle("hidden", auth !== "privateKey");
-    }
-    fillSelect(id, defaultLabel, opts) {
-      const sel = document.getElementById(id);
-      sel.textContent = "";
-      const def = document.createElement("option");
-      def.value = "";
-      def.textContent = defaultLabel;
-      sel.appendChild(def);
-      for (const o of opts) {
-        const el = document.createElement("option");
-        el.value = o.value;
-        el.textContent = o.label;
-        sel.appendChild(el);
-      }
-    }
-    async renameGroup(groupId, currentName) {
-      const name = await this.deps.promptText("\u91CD\u547D\u540D\u5206\u7EC4", currentName);
-      if (!name || name === currentName) return;
-      try {
-        await webApi.saveGroup(name, groupId);
-        await this.refresh();
-      } catch (err) {
-        this.deps.toast(err instanceof Error ? err.message : "\u91CD\u547D\u540D\u5206\u7EC4\u5931\u8D25", "error");
-      }
-    }
-    async deleteGroup(groupId, name, hostCount) {
-      const detail = hostCount > 0 ? `\u5206\u7EC4\u4E0B\u4ECD\u6709 ${hostCount} \u53F0\u4E3B\u673A\uFF0C\u5220\u9664\u5206\u7EC4\u540E\u8FD9\u4E9B\u4E3B\u673A\u5C06\u81EA\u52A8\u79FB\u56DE\u300C\u672A\u5206\u7EC4\u4E3B\u673A\u300D\uFF0C\u51ED\u636E\u4E0D\u53D7\u5F71\u54CD\u3002` : "\u5220\u9664\u540E\u8BE5\u7A7A\u5206\u7EC4\u5C06\u4ECE\u5DE6\u4FA7\u5217\u8868\u79FB\u9664\u3002";
-      const ok = await this.deps.confirm(`\u5220\u9664\u5206\u7EC4\u300C${name}\u300D\uFF1F`, detail);
-      if (!ok) return;
-      try {
-        await webApi.deleteGroup(groupId);
-        await this.refresh();
-        this.deps.toast(`\u5DF2\u5220\u9664\u5206\u7EC4\u300C${name}\u300D`);
-      } catch (err) {
-        this.deps.toast(err instanceof Error ? err.message : "\u5220\u9664\u5206\u7EC4\u5931\u8D25", "error");
-      }
-    }
-    bindEvents() {
-      document.getElementById("filter")?.addEventListener("input", () => this.render());
-      document.getElementById("add-host")?.addEventListener("click", () => this.openModal(null));
-      sudoInput("clear-sudo").addEventListener("change", () => {
-        sudoInput("sudo-password").disabled = sudoInput("clear-sudo").checked;
-      });
-      document.getElementById("host-dialog")?.addEventListener("close", () => {
-        sudoInput("sudo-password").value = "";
-      });
-      document.getElementById("cancel-host")?.addEventListener("click", () => document.getElementById("host-dialog").close());
-      document.getElementById("add-group")?.addEventListener("click", async () => {
-        const name = await this.deps.promptText("\u8F93\u5165\u65B0\u5206\u7EC4\u540D\u79F0");
-        if (!name) return;
-        try {
-          await webApi.saveGroup(name);
-          await this.refresh();
-        } catch (err) {
-          this.deps.toast(err instanceof Error ? err.message : "\u6DFB\u52A0\u5206\u7EC4\u5931\u8D25", "error");
-        }
-      });
-      document.querySelectorAll('input[name="auth"]').forEach((r) => r.addEventListener("change", () => {
-        const isKey = document.querySelector('input[name="auth"]:checked').value === "privateKey";
-        document.getElementById("password-field")?.classList.toggle("hidden", isKey);
-        document.getElementById("key-field")?.classList.toggle("hidden", !isKey);
-      }));
-      const pickFile = document.getElementById("pick-key-file");
-      pickFile?.addEventListener("change", async () => {
-        if (pickFile.files?.[0]) document.getElementById("field-key").value = await pickFile.files[0].text();
-      });
-      document.getElementById("host-form")?.addEventListener("submit", async (e) => {
-        e.preventDefault();
-        const auth = document.querySelector('input[name="auth"]:checked').value;
-        try {
-          await webApi.saveHost({
-            id: this.editingHost?.id,
-            alias: document.getElementById("field-alias").value,
-            host: document.getElementById("field-host").value,
-            port: Number(document.getElementById("field-port").value),
-            username: document.getElementById("field-user").value,
-            authType: auth,
-            sudoUsername: sudoInput("sudo-user").value.trim(),
-            sudoPassword: sudoInput("clear-sudo").checked ? "" : sudoInput("sudo-password").value,
-            clearSudoPassword: sudoInput("clear-sudo").checked,
-            autoSudo: sudoInput("auto-sudo").checked,
-            allowCredentialRead: sudoInput("read-credentials").checked,
-            secret: auth === "password" ? document.getElementById("field-password").value : document.getElementById("field-key").value,
-            passphrase: document.getElementById("field-passphrase").value,
-            groupId: document.getElementById("field-group").value || null,
-            jumpHostId: document.getElementById("field-jump").value || null,
-            tags: document.getElementById("field-tags").value.split(",").map((t) => t.trim()).filter(Boolean),
-            notes: document.getElementById("field-notes").value,
-            clearFingerprint: document.getElementById("field-clear-fp").checked
-          });
-          document.getElementById("host-dialog").close();
-          await this.refresh();
-        } catch (err) {
-          document.getElementById("form-error").textContent = err instanceof Error ? err.message : "\u4FDD\u5B58\u5931\u8D25";
-        }
-      });
-    }
-  };
-  function sudoInput(name) {
-    return document.getElementById("field-" + name);
-  }
-  function resolveHostAiBadge(tags) {
-    if (!tags?.length) return null;
-    if (tags.some((t) => t.toLowerCase() === "ai:deny")) {
-      return { label: "AI \u7981\u7528", cls: "deny", title: "\u4E3B\u673A\u5E26\u6709 ai:deny \u6807\u7B7E\uFF0C\u5DF2\u7981\u6B62\u6240\u6709 AI MCP \u5DE5\u5177\u8BBF\u95EE" };
-    }
-    if (tags.some((t) => t.toLowerCase() === "ai:readonly")) {
-      return { label: "AI \u53EA\u8BFB", cls: "readonly", title: "\u4E3B\u673A\u5E26\u6709 ai:readonly \u6807\u7B7E\uFF0C\u4EC5\u5141\u8BB8 AI \u6267\u884C\u53EA\u8BFB\u67E5\u8BE2" };
-    }
-    return null;
   }
 
   // src/renderer/session-logic.ts
@@ -7018,6 +6665,1634 @@ WARNING: This link could potentially be dangerous`)) {
       if (!query) return true;
       return item.name.toLowerCase().includes(query) || item.category.toLowerCase().includes(query) || item.command.toLowerCase().includes(query);
     });
+  }
+  function resolveEffectiveGroupId(groupId, groups) {
+    if (!groupId) return null;
+    return groups.some((g) => g.id === groupId) ? groupId : null;
+  }
+  function hostsNeedingGroupMove(hostIds, hosts, targetGroupId, groups) {
+    if (targetGroupId !== null && !groups.some((g) => g.id === targetGroupId)) return [];
+    const byId = new Map(hosts.map((h) => [h.id, h]));
+    const seen = /* @__PURE__ */ new Set();
+    const out = [];
+    for (const id of hostIds) {
+      if (seen.has(id)) continue;
+      const host = byId.get(id);
+      if (!host) continue;
+      if (resolveEffectiveGroupId(host.groupId, groups) !== targetGroupId) {
+        seen.add(id);
+        out.push(id);
+      }
+    }
+    return out;
+  }
+  function computeHostSelection(params) {
+    const { visibleIds, currentSelected, anchorId, clickedId, ctrlKey, shiftKey } = params;
+    const visibleSet = new Set(visibleIds);
+    const current = currentSelected.filter((id, idx) => visibleSet.has(id) && currentSelected.indexOf(id) === idx);
+    if (shiftKey && anchorId && visibleSet.has(anchorId) && visibleSet.has(clickedId)) {
+      const start = visibleIds.indexOf(anchorId);
+      const end = visibleIds.indexOf(clickedId);
+      const range = visibleIds.slice(Math.min(start, end), Math.max(start, end) + 1);
+      if (ctrlKey) {
+        const merged = new Set(current);
+        for (const id of range) merged.add(id);
+        return { selected: Array.from(merged), anchorId };
+      }
+      return { selected: range, anchorId };
+    }
+    if (ctrlKey) {
+      const set = new Set(current);
+      if (set.has(clickedId)) set.delete(clickedId);
+      else if (visibleSet.has(clickedId)) set.add(clickedId);
+      return { selected: Array.from(set), anchorId: clickedId };
+    }
+    return { selected: visibleSet.has(clickedId) ? [clickedId] : [], anchorId: clickedId };
+  }
+  function rectsIntersect(a, b) {
+    return a.left <= b.right && a.right >= b.left && a.top <= b.bottom && a.bottom >= b.top;
+  }
+  function resolveBoxSelection(baseSelected, hitIds, additive) {
+    const out = new Set(additive ? baseSelected : []);
+    for (const id of hitIds) out.add(id);
+    return Array.from(out);
+  }
+  var MAX_GROUP_DEPTH = 3;
+  function normalizeGroupParents(groups) {
+    const valid = new Set(groups.map((g) => g.id));
+    const rawParent = /* @__PURE__ */ new Map();
+    for (const g of groups) {
+      const pid = g.parentId && g.parentId.trim() ? g.parentId.trim() : null;
+      rawParent.set(g.id, pid && valid.has(pid) && pid !== g.id ? pid : null);
+    }
+    const normalized = /* @__PURE__ */ new Map();
+    for (const g of groups) {
+      let curr = rawParent.get(g.id) ?? null;
+      const seen = /* @__PURE__ */ new Set([g.id]);
+      let hasCycle = false;
+      while (curr) {
+        if (seen.has(curr)) {
+          hasCycle = true;
+          break;
+        }
+        seen.add(curr);
+        curr = rawParent.get(curr) ?? null;
+      }
+      normalized.set(g.id, hasCycle ? null : rawParent.get(g.id) ?? null);
+    }
+    return normalized;
+  }
+  function sortGroupsByOrder(list) {
+    return list.sort((a, b) => a.order - b.order || a.name.localeCompare(b.name, "zh-CN"));
+  }
+  function buildGroupTree(groups) {
+    const parentMap = normalizeGroupParents(groups);
+    const childrenByParent = /* @__PURE__ */ new Map();
+    for (const g of groups) {
+      const pid = parentMap.get(g.id) ?? null;
+      const bucket = childrenByParent.get(pid);
+      if (bucket) bucket.push(g);
+      else childrenByParent.set(pid, [g]);
+    }
+    const byId = /* @__PURE__ */ new Map();
+    const flat = [];
+    const build = (pid, depth) => {
+      const list = sortGroupsByOrder(childrenByParent.get(pid) ?? []);
+      return list.map((group) => {
+        const prefix = depth > 0 ? `${"\u3000".repeat(depth)}\u2514 ` : "";
+        flat.push({ group, parentId: pid, depth, label: `${prefix}${group.name}` });
+        const node = {
+          group,
+          parentId: pid,
+          depth,
+          children: []
+        };
+        byId.set(group.id, node);
+        node.children = build(group.id, depth + 1);
+        return node;
+      });
+    };
+    return { roots: build(null, 0), flat, byId };
+  }
+  function getGroupSubtreeIds(groupId, groups) {
+    const { byId } = buildGroupTree(groups);
+    const node = byId.get(groupId);
+    if (!node) return [];
+    const out = [];
+    const walk = (n) => {
+      out.push(n.group.id);
+      for (const child of n.children) walk(child);
+    };
+    walk(node);
+    return out;
+  }
+  function nodeSubtreeHeight(node) {
+    if (node.children.length === 0) return 0;
+    return 1 + Math.max(...node.children.map(nodeSubtreeHeight));
+  }
+  function canMoveGroupToParent(movedId, targetParentId, groups, maxDepth = MAX_GROUP_DEPTH) {
+    const { byId } = buildGroupTree(groups);
+    const movedNode = byId.get(movedId);
+    if (!movedNode) return false;
+    if (targetParentId === null) return true;
+    if (targetParentId === movedId) return false;
+    const parentNode = byId.get(targetParentId);
+    if (!parentNode) return false;
+    const descendants = new Set(getGroupSubtreeIds(movedId, groups));
+    if (descendants.has(targetParentId)) return false;
+    return parentNode.depth + 1 + nodeSubtreeHeight(movedNode) < maxDepth;
+  }
+  function computeGroupReorder(groups, movedId, targetId, position, maxDepth = MAX_GROUP_DEPTH) {
+    const { roots, byId } = buildGroupTree(groups);
+    const movedNode = byId.get(movedId);
+    if (!movedNode) return null;
+    if (targetId === null) {
+      if (movedNode.parentId === null) return null;
+      const ids = roots.map((n) => n.group.id).filter((id) => id !== movedId);
+      ids.push(movedId);
+      return { ids, parentId: null };
+    }
+    if (movedId === targetId) return null;
+    const targetNode = byId.get(targetId);
+    if (!targetNode) return null;
+    if (position === "into") {
+      if (!canMoveGroupToParent(movedId, targetId, groups, maxDepth)) return null;
+      if (movedNode.parentId === targetId) return null;
+      const ids = targetNode.children.map((n) => n.group.id).filter((id) => id !== movedId);
+      ids.push(movedId);
+      return { ids, parentId: targetId };
+    }
+    const nextParentId = targetNode.parentId;
+    if (!canMoveGroupToParent(movedId, nextParentId, groups, maxDepth)) return null;
+    const siblingNodes = nextParentId ? byId.get(nextParentId)?.children ?? [] : roots;
+    const currentSiblings = siblingNodes.map((n) => n.group.id);
+    const withoutMoved = currentSiblings.filter((id) => id !== movedId);
+    const idx = withoutMoved.indexOf(targetId);
+    if (idx < 0) return null;
+    const insertAt = position === "before" ? idx : idx + 1;
+    withoutMoved.splice(insertAt, 0, movedId);
+    if (movedNode.parentId === nextParentId && withoutMoved.length === currentSiblings.length && withoutMoved.every((id, i) => id === currentSiblings[i])) {
+      return null;
+    }
+    return { ids: withoutMoved, parentId: nextParentId };
+  }
+  function computeGroupSearchAutoExpand(groups, directMatchingGroupIds) {
+    const parentMap = normalizeGroupParents(groups);
+    const expanded = /* @__PURE__ */ new Set();
+    for (const gid of directMatchingGroupIds) {
+      let curr = gid;
+      const seen = /* @__PURE__ */ new Set();
+      while (curr && !seen.has(curr)) {
+        seen.add(curr);
+        expanded.add(curr);
+        curr = parentMap.get(curr) ?? null;
+      }
+    }
+    return expanded;
+  }
+  function sanitizeCollapsedKeys(raw, validGroupIds) {
+    if (!Array.isArray(raw)) return [];
+    const seen = /* @__PURE__ */ new Set();
+    const out = [];
+    for (const item of raw) {
+      if (typeof item !== "string") continue;
+      if (item !== "__none__" && !validGroupIds.has(item)) continue;
+      if (seen.has(item)) continue;
+      seen.add(item);
+      out.push(item);
+    }
+    return out;
+  }
+
+  // src/renderer/host-tree.ts
+  var HOST_DRAG_MIME = "application/x-tianshell-host-ids";
+  var GROUP_DRAG_MIME = "application/x-tianshell-group-id";
+  var COLLAPSED_STORAGE_KEY = "tianshell.hostTree.collapsed.v1";
+  var UNGROUP_KEY = "__none__";
+  var MARQUEE_THRESHOLD_PX = 4;
+  var UNGROUP_DROP_DEFAULT_TEXT = "\u62D6\u5230\u6B64\u5904\u79FB\u56DE\u300C\u672A\u5206\u7EC4\u4E3B\u673A\u300D";
+  var ROOT_GROUP_DROP_DEFAULT_TEXT = "\u62D6\u5230\u6B64\u5904\u79FB\u56DE\u9876\u7EA7\u5206\u7EC4";
+  var BATCH_CONNECT_CONFIRM_THRESHOLD = 5;
+  var HostTreeController = class {
+    constructor(deps) {
+      this.deps = deps;
+      this.loadCollapsedState();
+      this.bindEvents();
+    }
+    hosts = [];
+    groups = [];
+    editingHost = null;
+    collapsed = /* @__PURE__ */ new Set();
+    selectedHostIds = /* @__PURE__ */ new Set();
+    selectionAnchorId = null;
+    visibleHostIds = [];
+    draggingHostIds = [];
+    draggingGroupId = null;
+    activeDropEl = null;
+    activeGroupDrop = null;
+    movingHostIds = /* @__PURE__ */ new Set();
+    dragBadgeEl = null;
+    isBoxSelecting = false;
+    boxSelectMode = false;
+    suppressNextClick = false;
+    cleanupMarquee = null;
+    submenuTriggerEl = null;
+    loadCollapsedState() {
+      try {
+        const raw = window.localStorage.getItem(COLLAPSED_STORAGE_KEY);
+        if (!raw) return;
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) {
+          for (const item of parsed) {
+            if (typeof item === "string" && item) this.collapsed.add(item);
+          }
+        }
+      } catch {
+      }
+    }
+    saveCollapsedState() {
+      try {
+        window.localStorage.setItem(COLLAPSED_STORAGE_KEY, JSON.stringify(Array.from(this.collapsed)));
+      } catch {
+      }
+    }
+    pruneCollapsedState() {
+      const validGroupIds = new Set(this.groups.map((g) => g.id));
+      const cleaned = sanitizeCollapsedKeys(Array.from(this.collapsed), validGroupIds);
+      if (cleaned.length !== this.collapsed.size) {
+        this.collapsed.clear();
+        for (const k of cleaned) this.collapsed.add(k);
+        this.saveCollapsedState();
+      }
+    }
+    expandAllGroups() {
+      if (this.collapsed.size === 0) return;
+      this.collapsed.clear();
+      this.saveCollapsedState();
+      this.render();
+    }
+    collapseAllGroups() {
+      for (const g of this.groups) this.collapsed.add(g.id);
+      this.collapsed.add(UNGROUP_KEY);
+      this.saveCollapsedState();
+      this.render();
+    }
+    async refresh() {
+      const res = await webApi.getHosts();
+      this.hosts = res.hosts;
+      this.groups = res.groups;
+      this.pruneCollapsedState();
+      document.getElementById("data-dir").textContent = res.dataDir;
+      this.render();
+    }
+    /** 外部同步当前选中主机（如切换标签页或新开 SSH 时），保持单选高亮一致。 */
+    setSelection(hostIds, anchorId = null) {
+      this.applySelection(hostIds, anchorId ?? hostIds[hostIds.length - 1] ?? null);
+    }
+    getSelectedHostIds() {
+      return Array.from(this.selectedHostIds);
+    }
+    applySelection(hostIds, anchorId) {
+      const validIds = new Set(this.hosts.map((h) => h.id));
+      this.selectedHostIds.clear();
+      for (const id of hostIds) {
+        if (validIds.has(id)) this.selectedHostIds.add(id);
+      }
+      this.selectionAnchorId = anchorId && validIds.has(anchorId) ? anchorId : null;
+      this.syncSelectionDom();
+      const list = Array.from(this.selectedHostIds);
+      const primary = this.selectionAnchorId && this.selectedHostIds.has(this.selectionAnchorId) ? this.selectionAnchorId : list[list.length - 1] ?? null;
+      this.deps.onSelectionChange?.(list, primary);
+      this.deps.onSelectHost?.(primary);
+    }
+    syncSelectionDom() {
+      document.querySelectorAll("#host-tree .host-item").forEach((el) => {
+        const id = el.dataset.hostId ?? "";
+        const selected = Boolean(id && this.selectedHostIds.has(id));
+        el.classList.toggle("selected", selected);
+        el.setAttribute("aria-selected", selected ? "true" : "false");
+      });
+      const bar = document.getElementById("host-selection-bar");
+      const countEl = document.getElementById("host-selection-count");
+      const count = this.selectedHostIds.size;
+      if (bar && countEl) {
+        bar.classList.toggle("hidden", count <= 1);
+        if (count > 1) {
+          countEl.textContent = `\u5DF2\u9009 ${count} \u53F0`;
+        }
+      }
+    }
+    render() {
+      this.closeContextMenus();
+      const q = document.getElementById("filter").value.trim().toLowerCase();
+      const tree = document.getElementById("host-tree");
+      tree.textContent = "";
+      this.activeDropEl = null;
+      this.activeGroupDrop = null;
+      this.visibleHostIds = [];
+      const validHostIds = new Set(this.hosts.map((h) => h.id));
+      for (const id of Array.from(this.selectedHostIds)) {
+        if (!validHostIds.has(id)) this.selectedHostIds.delete(id);
+      }
+      if (this.selectionAnchorId && !validHostIds.has(this.selectionAnchorId)) {
+        this.selectionAnchorId = null;
+      }
+      const canDragHost = this.groups.length > 0;
+      this.draggingHostIds = canDragHost ? this.draggingHostIds.filter((id) => validHostIds.has(id)) : [];
+      const { roots, byId } = buildGroupTree(this.groups);
+      if (this.draggingGroupId && !byId.has(this.draggingGroupId)) {
+        this.draggingGroupId = null;
+      }
+      const draggingSubgroup = Boolean(this.draggingGroupId && byId.get(this.draggingGroupId)?.parentId);
+      tree.classList.toggle("is-dragging-host", this.draggingHostIds.length > 0);
+      tree.classList.toggle("is-dragging-subgroup", draggingSubgroup);
+      if (!q && this.hosts.length === 0 && this.groups.length === 0) {
+        const note = document.createElement("p");
+        note.className = "tree-empty";
+        note.textContent = "\u8FD8\u6CA1\u6709\u4E3B\u673A\u3002\u7528\u300C+ \u4E3B\u673A\u300D\u6DFB\u52A0\uFF0C\u5217\u8868\u4F1A\u8DDF\u7740\u53D8\u3002";
+        tree.appendChild(note);
+        this.syncSelectionDom();
+        return;
+      }
+      const activeIds = this.deps.getActiveHostIds?.() ?? /* @__PURE__ */ new Set();
+      const filtered = this.hosts.filter(
+        (h) => !q || h.alias.toLowerCase().includes(q) || h.host.toLowerCase().includes(q) || (h.tags ?? []).some((t) => t.toLowerCase().includes(q))
+      );
+      const directHostsByGroup = /* @__PURE__ */ new Map();
+      for (const h of filtered) {
+        const key = resolveEffectiveGroupId(h.groupId, this.groups);
+        const list = directHostsByGroup.get(key);
+        if (list) list.push(h);
+        else directHostsByGroup.set(key, [h]);
+      }
+      const autoExpand = q ? computeGroupSearchAutoExpand(
+        this.groups,
+        Array.from(directHostsByGroup.keys()).filter((k) => k !== null)
+      ) : /* @__PURE__ */ new Set();
+      const subtreeHostIds = (node) => {
+        const ids = (directHostsByGroup.get(node.group.id) ?? []).map((h) => h.id);
+        for (const child of node.children) {
+          ids.push(...subtreeHostIds(child));
+        }
+        return ids;
+      };
+      const renderGroupNode = (node) => {
+        const allIds = subtreeHostIds(node);
+        if (q && allIds.length === 0) return null;
+        const directHosts = directHostsByGroup.get(node.group.id) ?? [];
+        const onlineCount = allIds.filter((id) => activeIds.has(id)).length;
+        const isExpanded = q ? autoExpand.has(node.group.id) : !this.collapsed.has(node.group.id);
+        const section = document.createElement("section");
+        section.className = `group-section group-depth-${node.depth}`;
+        section.dataset.groupId = node.group.id;
+        this.bindSectionHostDrop(section, node.group.id);
+        const hdr = this.buildGroupHeader({
+          id: node.group.id,
+          title: node.group.name,
+          depth: node.depth,
+          expanded: isExpanded,
+          totalCount: allIds.length,
+          onlineCount,
+          subtreeHostIds: allIds,
+          directHostCount: directHosts.length,
+          childGroupCount: node.children.length
+        });
+        section.appendChild(hdr);
+        if (isExpanded && (directHosts.length > 0 || node.children.length > 0)) {
+          const childrenWrap = document.createElement("div");
+          childrenWrap.className = "group-children";
+          for (const h of directHosts) {
+            this.visibleHostIds.push(h.id);
+            childrenWrap.appendChild(this.renderHostRow(h, activeIds));
+          }
+          for (const child of node.children) {
+            const childEl = renderGroupNode(child);
+            if (childEl) {
+              childEl.classList.add("is-nested-group");
+              childrenWrap.appendChild(childEl);
+            }
+          }
+          section.appendChild(childrenWrap);
+        }
+        return section;
+      };
+      for (const root of roots) {
+        const el = renderGroupNode(root);
+        if (el) tree.appendChild(el);
+      }
+      const ungroupedHosts = directHostsByGroup.get(null) ?? [];
+      const showUngrouped = ungroupedHosts.length > 0 || this.groups.length === 0;
+      if (showUngrouped && (!q || ungroupedHosts.length > 0)) {
+        const section = document.createElement("section");
+        section.className = "group-section group-depth-0";
+        section.dataset.groupId = "";
+        this.bindSectionHostDrop(section, null);
+        const isExpanded = q ? true : !this.collapsed.has(UNGROUP_KEY);
+        const ungroupedIds = ungroupedHosts.map((h) => h.id);
+        const onlineCount = ungroupedIds.filter((id) => activeIds.has(id)).length;
+        section.appendChild(this.buildGroupHeader({
+          id: null,
+          title: "\u672A\u5206\u7EC4\u4E3B\u673A",
+          depth: 0,
+          expanded: isExpanded,
+          totalCount: ungroupedHosts.length,
+          onlineCount,
+          subtreeHostIds: ungroupedIds,
+          directHostCount: ungroupedHosts.length,
+          childGroupCount: 0
+        }));
+        if (isExpanded) {
+          for (const h of ungroupedHosts) {
+            this.visibleHostIds.push(h.id);
+            section.appendChild(this.renderHostRow(h, activeIds));
+          }
+        }
+        tree.appendChild(section);
+      }
+      if (canDragHost && !showUngrouped) {
+        const ungroupZone = document.createElement("div");
+        ungroupZone.className = "group-drop-ungroup host-ungroup-zone";
+        ungroupZone.dataset.groupId = "";
+        ungroupZone.textContent = UNGROUP_DROP_DEFAULT_TEXT;
+        this.bindSectionHostDrop(ungroupZone, null);
+        tree.appendChild(ungroupZone);
+      }
+      if (this.groups.some((g) => Boolean(g.parentId))) {
+        const rootZone = document.createElement("div");
+        rootZone.className = "group-drop-ungroup group-root-zone";
+        rootZone.textContent = ROOT_GROUP_DROP_DEFAULT_TEXT;
+        this.bindRootGroupDrop(rootZone);
+        tree.appendChild(rootZone);
+      }
+      if (q && this.visibleHostIds.length === 0) {
+        const note = document.createElement("p");
+        note.className = "tree-empty";
+        note.textContent = `\u6CA1\u6709\u5339\u914D\u300C${q}\u300D\u7684\u4E3B\u673A\u3002`;
+        tree.appendChild(note);
+      }
+      this.syncSelectionDom();
+    }
+    buildGroupHeader(meta) {
+      const key = meta.id ?? UNGROUP_KEY;
+      const hdr = document.createElement("div");
+      hdr.className = "group-hdr";
+      if (meta.id) {
+        hdr.classList.add("draggable-group");
+        hdr.draggable = true;
+        if (this.draggingGroupId === meta.id) hdr.classList.add("dragging-group");
+        this.bindGroupDragAndDrop(hdr, meta.id);
+      }
+      const toggle = document.createElement("span");
+      toggle.className = "group-toggle";
+      toggle.setAttribute("role", "button");
+      toggle.setAttribute("tabindex", "0");
+      toggle.setAttribute("aria-expanded", meta.expanded ? "true" : "false");
+      const arrow = document.createElement("span");
+      arrow.textContent = meta.expanded ? "\u25BE" : "\u25B8";
+      const titleText = document.createElement("span");
+      titleText.className = "group-title-text";
+      titleText.textContent = meta.title;
+      const count = document.createElement("span");
+      count.className = "group-count";
+      if (meta.onlineCount > 0) {
+        const online = document.createElement("span");
+        online.className = "group-count-online";
+        online.textContent = String(meta.onlineCount);
+        count.append("(", online, `/${meta.totalCount})`);
+        count.title = `\u5728\u7EBF ${meta.onlineCount} / \u5171 ${meta.totalCount} \u53F0\u4E3B\u673A`;
+      } else {
+        count.textContent = `(${meta.totalCount})`;
+      }
+      toggle.append(arrow, titleText, count);
+      const doToggle = () => {
+        if (this.collapsed.has(key)) this.collapsed.delete(key);
+        else this.collapsed.add(key);
+        this.saveCollapsedState();
+        this.render();
+      };
+      toggle.addEventListener("click", doToggle);
+      toggle.addEventListener("keydown", (e) => {
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          doToggle();
+        }
+      });
+      hdr.appendChild(toggle);
+      if (meta.id) {
+        const groupId = meta.id;
+        const currentName = meta.title;
+        const groupOps = document.createElement("span");
+        groupOps.className = "group-ops";
+        const rename = document.createElement("button");
+        rename.type = "button";
+        rename.className = "group-rename";
+        rename.textContent = "\u91CD\u547D\u540D";
+        rename.setAttribute("aria-label", `\u91CD\u547D\u540D\u5206\u7EC4 ${meta.title}`);
+        rename.addEventListener("click", (event) => {
+          event.stopPropagation();
+          void this.renameGroup(groupId, currentName);
+        });
+        const delGroup = document.createElement("button");
+        delGroup.type = "button";
+        delGroup.className = "group-delete danger";
+        delGroup.textContent = "\u5220\u9664";
+        delGroup.setAttribute("aria-label", `\u5220\u9664\u5206\u7EC4 ${meta.title}`);
+        delGroup.addEventListener("click", (event) => {
+          event.stopPropagation();
+          void this.deleteGroup(groupId, currentName, meta.directHostCount, meta.childGroupCount);
+        });
+        groupOps.append(rename, delGroup);
+        hdr.appendChild(groupOps);
+      }
+      const dropHint = document.createElement("span");
+      dropHint.className = "group-drop-hint";
+      dropHint.setAttribute("aria-hidden", "true");
+      dropHint.textContent = meta.id ? "\u79FB\u81F3\u6B64\u5206\u7EC4" : "\u79FB\u51FA\u5206\u7EC4";
+      hdr.appendChild(dropHint);
+      hdr.addEventListener("contextmenu", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        this.openGroupContextMenu(e.clientX, e.clientY, meta);
+      });
+      return hdr;
+    }
+    renderHostRow(h, activeIds) {
+      const item = document.createElement("div");
+      item.className = "host-item";
+      item.id = `host-${h.id}`;
+      item.dataset.hostId = h.id;
+      const canDrag = this.groups.length > 0;
+      item.draggable = canDrag;
+      if (canDrag) item.classList.add("draggable");
+      if (this.draggingHostIds.includes(h.id)) item.classList.add("dragging");
+      item.addEventListener("dragstart", (e) => {
+        const target = e.target;
+        if (e.altKey || this.isBoxSelecting || this.groups.length === 0 || target?.closest(".host-actions, button")) {
+          e.preventDefault();
+          return;
+        }
+        if (this.boxSelectMode && !this.selectedHostIds.has(h.id)) {
+          e.preventDefault();
+          return;
+        }
+        e.stopPropagation();
+        this.closeContextMenus();
+        if (!this.selectedHostIds.has(h.id)) {
+          this.applySelection([h.id], h.id);
+        }
+        const visibleDrag = this.visibleHostIds.filter((id) => this.selectedHostIds.has(id));
+        this.draggingHostIds = visibleDrag.includes(h.id) ? visibleDrag : [h.id];
+        for (const id of this.draggingHostIds) {
+          document.getElementById(`host-${id}`)?.classList.add("dragging");
+        }
+        document.getElementById("host-tree")?.classList.add("is-dragging-host");
+        if (e.dataTransfer) {
+          e.dataTransfer.effectAllowed = "move";
+          e.dataTransfer.setData(HOST_DRAG_MIME, JSON.stringify(this.draggingHostIds));
+          if (this.draggingHostIds.length > 1) {
+            this.showDragBadge(e.dataTransfer, `\u79FB\u52A8 ${this.draggingHostIds.length} \u53F0\u4E3B\u673A`);
+          }
+        }
+      });
+      item.addEventListener("dragend", () => this.clearDragState());
+      const ui = this.deps.getHostUi?.(h.id);
+      const isOnline = activeIds.has(h.id);
+      const isSelected = this.selectedHostIds.has(h.id);
+      if (isSelected) item.classList.add("selected");
+      if (ui?.connecting) item.classList.add("connecting");
+      if (ui?.error) item.classList.add("failed");
+      item.setAttribute("aria-selected", isSelected ? "true" : "false");
+      const left = document.createElement("div");
+      left.className = "host-info";
+      const alias = document.createElement("div");
+      alias.className = "host-alias";
+      if (isOnline) {
+        const dot = document.createElement("span");
+        dot.className = "online-dot";
+        dot.title = "\u5728\u7EBF\u6D3B\u8DC3\u8FDE\u63A5\u4E2D";
+        alias.appendChild(dot);
+      }
+      const aliasText = document.createTextNode(`${h.jumpHostId ? "\u{1F500} " : ""}${h.alias}`);
+      alias.appendChild(aliasText);
+      const aiBadge = resolveHostAiBadge(h.tags);
+      if (aiBadge) {
+        const badge = document.createElement("span");
+        badge.className = `host-ai-badge ${aiBadge.cls}`;
+        badge.textContent = aiBadge.label;
+        badge.title = aiBadge.title;
+        alias.appendChild(badge);
+      }
+      const meta = document.createElement("div");
+      meta.className = "host-meta mono";
+      meta.textContent = `${h.username}@${h.host}:${h.port}`;
+      left.append(alias, meta);
+      if (ui?.error) {
+        const err = document.createElement("div");
+        err.className = "host-error";
+        err.textContent = ui.error;
+        left.append(err);
+      }
+      const ops = document.createElement("div");
+      ops.className = "host-actions";
+      const connectBtn = document.createElement("button");
+      connectBtn.type = "button";
+      connectBtn.className = "host-connect-btn";
+      if (ui?.cancelling) {
+        connectBtn.textContent = "\u53D6\u6D88\u4E2D";
+        connectBtn.disabled = true;
+      } else if (ui?.connecting) {
+        connectBtn.textContent = "\u53D6\u6D88";
+        connectBtn.title = "\u53D6\u6D88\u8FD9\u6B21\u8FDE\u63A5";
+        connectBtn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          this.deps.onCancelConnect?.(h.id);
+        });
+      } else if (isOnline) {
+        connectBtn.textContent = "\u5207\u6362";
+        connectBtn.title = "\u5207\u5230\u8FD9\u53F0\u4E3B\u673A\u5DF2\u7ECF\u6253\u5F00\u7684\u4F1A\u8BDD";
+        connectBtn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          this.deps.onOpenHost(h.id);
+        });
+      } else {
+        connectBtn.textContent = "\u8FDE\u63A5";
+        connectBtn.title = "\u8FDE\u63A5\u6B64\u8FDC\u7A0B\u4E3B\u673A";
+        connectBtn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          this.deps.onOpenHost(h.id);
+        });
+      }
+      const editBtn = document.createElement("button");
+      editBtn.type = "button";
+      editBtn.className = "host-btn-icon";
+      editBtn.textContent = "\u270F\uFE0F";
+      editBtn.title = "\u7F16\u8F91\u4E3B\u673A\u914D\u7F6E";
+      editBtn.setAttribute("aria-label", "\u7F16\u8F91\u4E3B\u673A");
+      editBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        this.openModal(h);
+      });
+      const delBtn = document.createElement("button");
+      delBtn.type = "button";
+      delBtn.className = "host-btn-icon";
+      delBtn.textContent = "\u{1F5D1}\uFE0F";
+      delBtn.title = "\u5220\u9664\u4E3B\u673A";
+      delBtn.setAttribute("aria-label", `\u5220\u9664\u4E3B\u673A ${h.alias}`);
+      delBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        void this.deleteHostsWithConfirm([h.id]);
+      });
+      ops.append(connectBtn);
+      if (isOnline && !ui?.connecting) {
+        const again = document.createElement("button");
+        again.type = "button";
+        again.className = "host-again-btn";
+        again.textContent = "\u518D\u5F00";
+        again.title = "\u518D\u5F00\u4E00\u4E2A SSH \u4F1A\u8BDD\uFF0C\u5F53\u524D\u6807\u7B7E\u4FDD\u7559";
+        again.setAttribute("aria-label", `\u518D\u5F00\u4E00\u4E2A\u5230 ${h.alias} \u7684\u4F1A\u8BDD`);
+        again.addEventListener("click", (e) => {
+          e.stopPropagation();
+          this.deps.onOpenAnother(h.id);
+        });
+        ops.append(again);
+      }
+      ops.append(editBtn, delBtn);
+      item.append(left, ops);
+      item.addEventListener("click", (event) => {
+        if (event.target?.closest(".host-actions, button")) return;
+        document.getElementById("host-tree")?.focus({ preventScroll: true });
+        const next = computeHostSelection({
+          visibleIds: this.visibleHostIds,
+          currentSelected: Array.from(this.selectedHostIds),
+          anchorId: this.selectionAnchorId,
+          clickedId: h.id,
+          ctrlKey: event.ctrlKey || event.metaKey,
+          shiftKey: event.shiftKey
+        });
+        this.applySelection(next.selected, next.anchorId);
+      });
+      item.addEventListener("dblclick", (event) => {
+        if (event.ctrlKey || event.metaKey) return;
+        if (event.target?.closest(".host-actions, button")) return;
+        if (event.shiftKey) this.deps.onOpenAnother(h.id);
+        else this.deps.onOpenHost(h.id);
+      });
+      item.addEventListener("contextmenu", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        if (!this.selectedHostIds.has(h.id)) {
+          this.applySelection([h.id], h.id);
+        }
+        const targetIds = this.visibleHostIds.filter((id) => this.selectedHostIds.has(id));
+        this.openHostContextMenu(e.clientX, e.clientY, targetIds.length > 0 ? targetIds : [h.id]);
+      });
+      return item;
+    }
+    openModal(host, defaultGroupId) {
+      this.editingHost = host;
+      const dlg = document.getElementById("host-dialog");
+      document.getElementById("dialog-title").textContent = host ? `\u7F16\u8F91 ${host.alias}` : "\u6DFB\u52A0\u4E3B\u673A";
+      const { flat } = buildGroupTree(this.groups);
+      this.fillSelect("field-group", "\u9ED8\u8BA4\u672A\u5206\u7EC4", flat.map((item) => ({ value: item.group.id, label: item.label })));
+      this.fillSelect(
+        "field-jump",
+        "\u76F4\u8FDE (\u65E0\u8DF3\u677F\u673A)",
+        this.hosts.filter((c) => !host || c.id !== host.id).map((c) => ({ value: c.id, label: `${c.alias} (${c.host})` }))
+      );
+      document.getElementById("field-alias").value = host?.alias ?? "";
+      document.getElementById("field-host").value = host?.host ?? "";
+      document.getElementById("field-port").value = String(host?.port ?? 22);
+      document.getElementById("field-user").value = host?.username ?? "";
+      const initialGroupId = host ? host.groupId ?? "" : defaultGroupId ?? "";
+      document.getElementById("field-group").value = initialGroupId;
+      document.getElementById("field-jump").value = host?.jumpHostId ?? "";
+      document.getElementById("field-tags").value = (host?.tags ?? []).join(", ");
+      document.getElementById("field-notes").value = host?.notes ?? "";
+      const password = document.getElementById("field-password");
+      const key = document.getElementById("field-key");
+      const phrase = document.getElementById("field-passphrase");
+      password.value = "";
+      key.value = "";
+      phrase.value = "";
+      const pick = document.getElementById("pick-key-file");
+      if (pick) pick.value = "";
+      document.getElementById("field-clear-fp").checked = false;
+      password.placeholder = host?.authType === "password" ? "\u7559\u7A7A\u5219\u7EE7\u7EED\u4F7F\u7528\u5DF2\u4FDD\u5B58\u7684\u5BC6\u7801" : "\u767B\u5F55\u5BC6\u7801";
+      key.placeholder = host?.authType === "privateKey" ? "\u7559\u7A7A\u5219\u7EE7\u7EED\u4F7F\u7528\u5DF2\u4FDD\u5B58\u7684\u79C1\u94A5" : "\u7C98\u8D34 OpenSSH ed25519\u3001PKCS#8 \u6216 PEM \u79C1\u94A5\u3002\u52A0\u5BC6\u79C1\u94A5\u8BF7\u586B\u5199\u4E0B\u9762\u7684\u53E3\u4EE4";
+      phrase.placeholder = host?.hasPassphrase ? "\u7559\u7A7A\u5219\u7EE7\u7EED\u4F7F\u7528\u5DF2\u4FDD\u5B58\u7684\u53E3\u4EE4" : "\u79C1\u94A5\u53E3\u4EE4\uFF0C\u6CA1\u6709\u5C31\u7559\u7A7A";
+      this.fillSudo(host);
+      this.setAuth(host?.authType ?? "password");
+      document.getElementById("form-error").textContent = "";
+      document.getElementById("clear-fp-row")?.classList.toggle("hidden", !host?.fingerprint);
+      dlg.showModal();
+    }
+    /** 每次打开都重置敏感输入，防止上一台主机的授权沿用到下一台。 */
+    fillSudo(host) {
+      sudoInput("sudo-user").value = host?.sudoUsername ?? "";
+      const password = sudoInput("sudo-password");
+      password.value = "";
+      password.disabled = false;
+      password.placeholder = host?.hasSudoPassword ? "\u7559\u7A7A\u4FDD\u7559\u5DF2\u4FDD\u5B58\u7684\u5BC6\u7801" : "\u9ED8\u8BA4\u4F7F\u7528\u767B\u5F55\u5BC6\u7801";
+      sudoInput("clear-sudo").checked = false;
+      document.getElementById("clear-sudo-row")?.classList.toggle("hidden", !host?.hasSudoPassword);
+      sudoInput("auto-sudo").checked = host?.autoSudo ?? true;
+      sudoInput("read-credentials").checked = host?.allowCredentialRead ?? false;
+      sudoInput("read-credentials").disabled = !window.__TIANSHELL_DESKTOP__;
+    }
+    setAuth(auth) {
+      document.querySelectorAll('input[name="auth"]').forEach((radio) => {
+        radio.checked = radio.value === auth;
+      });
+      document.getElementById("password-field")?.classList.toggle("hidden", auth === "privateKey");
+      document.getElementById("key-field")?.classList.toggle("hidden", auth !== "privateKey");
+    }
+    fillSelect(id, defaultLabel, opts) {
+      const sel = document.getElementById(id);
+      sel.textContent = "";
+      const def = document.createElement("option");
+      def.value = "";
+      def.textContent = defaultLabel;
+      sel.appendChild(def);
+      for (const o of opts) {
+        const el = document.createElement("option");
+        el.value = o.value;
+        el.textContent = o.label;
+        sel.appendChild(el);
+      }
+    }
+    showDragBadge(dt, label) {
+      this.dragBadgeEl?.remove();
+      const badge = document.createElement("div");
+      badge.className = "host-drag-badge";
+      badge.textContent = label;
+      document.body.appendChild(badge);
+      this.dragBadgeEl = badge;
+      dt.setDragImage(badge, 14, 14);
+      window.setTimeout(() => {
+        if (this.dragBadgeEl === badge) {
+          badge.remove();
+          this.dragBadgeEl = null;
+        }
+      }, 0);
+    }
+    setDropTarget(el, hintText) {
+      if (this.activeDropEl && this.activeDropEl !== el) {
+        this.resetDropElText(this.activeDropEl);
+        this.activeDropEl.classList.remove("drop-target");
+      }
+      this.activeDropEl = el;
+      if (el) {
+        el.classList.add("drop-target");
+        if (hintText !== void 0) {
+          if (el.classList.contains("group-drop-ungroup")) {
+            el.textContent = hintText;
+          } else {
+            const hint = el.querySelector(":scope > .group-hdr > .group-drop-hint");
+            if (hint) hint.textContent = hintText;
+          }
+        }
+      }
+    }
+    setGroupDropIndicator(el, position, hintText) {
+      if (this.activeGroupDrop && (this.activeGroupDrop.el !== el || this.activeGroupDrop.position !== position)) {
+        this.clearGroupDropClasses(this.activeGroupDrop.el);
+        this.activeGroupDrop = null;
+      }
+      if (!el || !position) return;
+      el.classList.remove("drop-before", "drop-after", "drop-into", "drop-target");
+      if (el.classList.contains("group-root-zone")) {
+        el.classList.add("drop-target");
+      } else {
+        el.classList.add(`drop-${position}`);
+        if (position === "into" && hintText) {
+          const hint = el.querySelector(".group-drop-hint");
+          if (hint) hint.textContent = hintText;
+        }
+      }
+      this.activeGroupDrop = { el, position };
+    }
+    clearGroupDropClasses(el) {
+      el.classList.remove("drop-before", "drop-after", "drop-into", "drop-target");
+      if (el.classList.contains("group-root-zone")) {
+        el.textContent = ROOT_GROUP_DROP_DEFAULT_TEXT;
+      } else {
+        const hint = el.querySelector(".group-drop-hint");
+        const sec = el.closest(".group-section");
+        if (hint) hint.textContent = sec?.dataset.groupId ? "\u79FB\u81F3\u6B64\u5206\u7EC4" : "\u79FB\u51FA\u5206\u7EC4";
+      }
+    }
+    resetDropElText(el) {
+      if (el.classList.contains("group-root-zone")) {
+        el.textContent = ROOT_GROUP_DROP_DEFAULT_TEXT;
+      } else if (el.classList.contains("group-drop-ungroup")) {
+        el.textContent = UNGROUP_DROP_DEFAULT_TEXT;
+      } else {
+        const hint = el.querySelector(":scope > .group-hdr > .group-drop-hint");
+        if (hint) hint.textContent = el.dataset.groupId ? "\u79FB\u81F3\u6B64\u5206\u7EC4" : "\u79FB\u51FA\u5206\u7EC4";
+      }
+    }
+    clearDragState() {
+      this.draggingHostIds = [];
+      this.draggingGroupId = null;
+      this.setDropTarget(null);
+      this.setGroupDropIndicator(null, null);
+      this.dragBadgeEl?.remove();
+      this.dragBadgeEl = null;
+      const tree = document.getElementById("host-tree");
+      tree?.classList.remove("is-dragging-host", "is-dragging-subgroup");
+      document.querySelectorAll(".host-item.dragging").forEach((el) => el.classList.remove("dragging"));
+      document.querySelectorAll(".group-hdr.dragging-group").forEach((el) => el.classList.remove("dragging-group"));
+    }
+    parseDroppedHostIds(e) {
+      if (this.draggingHostIds.length > 0) return this.draggingHostIds.slice();
+      const raw = e.dataTransfer?.getData(HOST_DRAG_MIME);
+      if (!raw) return [];
+      try {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) return parsed.filter((id) => typeof id === "string" && Boolean(id));
+      } catch {
+      }
+      return [];
+    }
+    bindSectionHostDrop(el, targetGroupId) {
+      const getPending = () => hostsNeedingGroupMove(this.draggingHostIds, this.hosts, targetGroupId, this.groups);
+      const buildHint = (count) => {
+        if (el.classList.contains("group-drop-ungroup")) {
+          return count > 1 ? `\u79FB\u51FA ${count} \u53F0\u81F3\u300C\u672A\u5206\u7EC4\u4E3B\u673A\u300D` : UNGROUP_DROP_DEFAULT_TEXT;
+        }
+        if (targetGroupId) return count > 1 ? `\u79FB\u5165 ${count} \u53F0` : "\u79FB\u81F3\u6B64\u5206\u7EC4";
+        return count > 1 ? `\u79FB\u51FA ${count} \u53F0` : "\u79FB\u51FA\u5206\u7EC4";
+      };
+      el.addEventListener("dragenter", (e) => {
+        if (this.draggingHostIds.length === 0) return;
+        const pending = getPending();
+        if (pending.length === 0) return;
+        e.preventDefault();
+        e.stopPropagation();
+        if (e.dataTransfer) e.dataTransfer.dropEffect = "move";
+        this.setDropTarget(el, buildHint(pending.length));
+      });
+      el.addEventListener("dragover", (e) => {
+        if (this.draggingHostIds.length === 0) return;
+        const pending = getPending();
+        if (pending.length === 0) {
+          if (this.activeDropEl === el) this.setDropTarget(null);
+          return;
+        }
+        e.preventDefault();
+        e.stopPropagation();
+        if (e.dataTransfer) e.dataTransfer.dropEffect = "move";
+        this.setDropTarget(el, buildHint(pending.length));
+      });
+      el.addEventListener("dragleave", (e) => {
+        if (e.relatedTarget instanceof Node && el.contains(e.relatedTarget)) return;
+        if (this.activeDropEl === el) this.setDropTarget(null);
+      });
+      el.addEventListener("drop", (e) => {
+        if (this.draggingGroupId) return;
+        const hostIds = this.parseDroppedHostIds(e);
+        if (hostIds.length === 0) return;
+        e.preventDefault();
+        e.stopPropagation();
+        this.clearDragState();
+        void this.moveHostsToGroup(hostIds, targetGroupId);
+      });
+    }
+    bindGroupDragAndDrop(hdr, groupId) {
+      hdr.addEventListener("dragstart", (e) => {
+        const target = e.target;
+        if (e.altKey || this.isBoxSelecting || target?.closest(".group-ops, button")) {
+          e.preventDefault();
+          return;
+        }
+        e.stopPropagation();
+        this.closeContextMenus();
+        this.draggingGroupId = groupId;
+        hdr.classList.add("dragging-group");
+        const group = this.groups.find((g) => g.id === groupId);
+        if (group?.parentId) {
+          document.getElementById("host-tree")?.classList.add("is-dragging-subgroup");
+        }
+        if (e.dataTransfer) {
+          e.dataTransfer.effectAllowed = "move";
+          e.dataTransfer.setData(GROUP_DRAG_MIME, groupId);
+          if (group) this.showDragBadge(e.dataTransfer, `\u79FB\u52A8\u5206\u7EC4\u300C${group.name}\u300D`);
+        }
+      });
+      hdr.addEventListener("dragend", () => this.clearDragState());
+      const resolvePos = (e) => {
+        const rect = hdr.getBoundingClientRect();
+        const ratio = rect.height > 0 ? (e.clientY - rect.top) / rect.height : 0.5;
+        if (ratio < 0.28) return "before";
+        if (ratio > 0.72) return "after";
+        return "into";
+      };
+      const handleOver = (e) => {
+        if (!this.draggingGroupId || this.draggingGroupId === groupId) return;
+        const pos = resolvePos(e);
+        const plan = computeGroupReorder(this.groups, this.draggingGroupId, groupId, pos, MAX_GROUP_DEPTH);
+        if (!plan) {
+          if (this.activeGroupDrop?.el === hdr) this.setGroupDropIndicator(null, null);
+          return;
+        }
+        e.preventDefault();
+        e.stopPropagation();
+        if (e.dataTransfer) e.dataTransfer.dropEffect = "move";
+        this.setGroupDropIndicator(hdr, pos, pos === "into" ? "\u8BBE\u4E3A\u5B50\u5206\u7EC4" : void 0);
+      };
+      hdr.addEventListener("dragenter", handleOver);
+      hdr.addEventListener("dragover", handleOver);
+      hdr.addEventListener("dragleave", (e) => {
+        if (e.relatedTarget instanceof Node && hdr.contains(e.relatedTarget)) return;
+        if (this.activeGroupDrop?.el === hdr) this.setGroupDropIndicator(null, null);
+      });
+      hdr.addEventListener("drop", (e) => {
+        const movedId = this.draggingGroupId || e.dataTransfer?.getData(GROUP_DRAG_MIME) || null;
+        if (!movedId || movedId === groupId) return;
+        const pos = resolvePos(e);
+        const plan = computeGroupReorder(this.groups, movedId, groupId, pos, MAX_GROUP_DEPTH);
+        e.preventDefault();
+        e.stopPropagation();
+        this.clearDragState();
+        if (!plan) return;
+        void this.applyGroupReorder(movedId, plan.ids, plan.parentId, pos === "into");
+      });
+    }
+    bindRootGroupDrop(el) {
+      el.addEventListener("dragover", (e) => {
+        if (!this.draggingGroupId) return;
+        const plan = computeGroupReorder(this.groups, this.draggingGroupId, null, "after", MAX_GROUP_DEPTH);
+        if (!plan) return;
+        e.preventDefault();
+        e.stopPropagation();
+        if (e.dataTransfer) e.dataTransfer.dropEffect = "move";
+        this.setGroupDropIndicator(el, "after");
+      });
+      el.addEventListener("dragleave", (e) => {
+        if (e.relatedTarget instanceof Node && el.contains(e.relatedTarget)) return;
+        if (this.activeGroupDrop?.el === el) this.setGroupDropIndicator(null, null);
+      });
+      el.addEventListener("drop", (e) => {
+        const movedId = this.draggingGroupId || e.dataTransfer?.getData(GROUP_DRAG_MIME) || null;
+        if (!movedId) return;
+        const plan = computeGroupReorder(this.groups, movedId, null, "after", MAX_GROUP_DEPTH);
+        e.preventDefault();
+        e.stopPropagation();
+        this.clearDragState();
+        if (!plan) return;
+        void this.applyGroupReorder(movedId, plan.ids, null, false);
+      });
+    }
+    async applyGroupReorder(movedId, ids, parentId, expandParent) {
+      try {
+        await webApi.reorderGroups({ ids, movedId, parentId });
+        if (expandParent && parentId) {
+          this.collapsed.delete(parentId);
+          this.saveCollapsedState();
+        }
+        await this.refresh();
+      } catch (err) {
+        this.deps.toast(err instanceof Error ? err.message : "\u8C03\u6574\u5206\u7EC4\u987A\u5E8F\u5931\u8D25", "error");
+      }
+    }
+    async moveHostsToGroup(hostIds, targetGroupId) {
+      const toMove = hostsNeedingGroupMove(hostIds, this.hosts, targetGroupId, this.groups).filter((id) => !this.movingHostIds.has(id));
+      if (toMove.length === 0) return;
+      for (const id of toMove) this.movingHostIds.add(id);
+      try {
+        const firstAlias = this.hosts.find((h) => h.id === toMove[0])?.alias ?? "";
+        await webApi.moveHostsGroup(toMove, targetGroupId);
+        if (targetGroupId) {
+          let changed = false;
+          const { byId } = buildGroupTree(this.groups);
+          let curr = targetGroupId;
+          while (curr) {
+            if (this.collapsed.delete(curr)) changed = true;
+            curr = byId.get(curr)?.parentId ?? null;
+          }
+          if (changed) this.saveCollapsedState();
+        }
+        await this.refresh();
+        const targetName = targetGroupId ? this.groups.find((g) => g.id === targetGroupId)?.name ?? "\u76EE\u6807\u5206\u7EC4" : "\u672A\u5206\u7EC4\u4E3B\u673A";
+        if (toMove.length === 1) {
+          this.deps.toast(`\u5DF2\u5C06\u300C${firstAlias}\u300D\u79FB\u81F3\u300C${targetName}\u300D`);
+        } else {
+          this.deps.toast(`\u5DF2\u5C06 ${toMove.length} \u53F0\u4E3B\u673A\u79FB\u81F3\u300C${targetName}\u300D`);
+        }
+      } catch (err) {
+        this.deps.toast(err instanceof Error ? err.message : "\u79FB\u52A8\u5206\u7EC4\u5931\u8D25", "error");
+      } finally {
+        for (const id of toMove) this.movingHostIds.delete(id);
+      }
+    }
+    async createGroupAndMoveHosts(hostIds) {
+      const name = await this.deps.promptText("\u65B0\u5EFA\u5206\u7EC4\u5E76\u79FB\u5165\u6240\u9009\u4E3B\u673A");
+      if (!name) return;
+      try {
+        const created = await webApi.saveGroup(name, void 0, null);
+        await this.refresh();
+        await this.moveHostsToGroup(hostIds, created.id);
+      } catch (err) {
+        this.deps.toast(err instanceof Error ? err.message : "\u521B\u5EFA\u5206\u7EC4\u5931\u8D25", "error");
+      }
+    }
+    async createGroup(parentId = null) {
+      const title = parentId ? "\u8F93\u5165\u65B0\u5B50\u5206\u7EC4\u540D\u79F0" : "\u8F93\u5165\u65B0\u5206\u7EC4\u540D\u79F0";
+      const name = await this.deps.promptText(title);
+      if (!name) return;
+      try {
+        await webApi.saveGroup(name, void 0, parentId);
+        if (parentId) {
+          this.collapsed.delete(parentId);
+          this.saveCollapsedState();
+        }
+        await this.refresh();
+      } catch (err) {
+        this.deps.toast(err instanceof Error ? err.message : "\u6DFB\u52A0\u5206\u7EC4\u5931\u8D25", "error");
+      }
+    }
+    async renameGroup(groupId, currentName) {
+      const name = await this.deps.promptText("\u91CD\u547D\u540D\u5206\u7EC4", currentName);
+      if (!name || name === currentName) return;
+      try {
+        await webApi.saveGroup(name, groupId);
+        await this.refresh();
+      } catch (err) {
+        this.deps.toast(err instanceof Error ? err.message : "\u91CD\u547D\u540D\u5206\u7EC4\u5931\u8D25", "error");
+      }
+    }
+    async deleteGroup(groupId, name, hostCount, childGroupCount) {
+      const parts = [];
+      if (childGroupCount > 0) parts.push(`\u5176\u4E0B ${childGroupCount} \u4E2A\u5B50\u5206\u7EC4\u5C06\u4E0A\u79FB\u4E00\u7EA7`);
+      if (hostCount > 0) parts.push(`${hostCount} \u53F0\u76F4\u5C5E\u4E3B\u673A\u5C06\u79FB\u56DE\u300C\u672A\u5206\u7EC4\u4E3B\u673A\u300D\uFF0C\u51ED\u636E\u4E0D\u53D7\u5F71\u54CD`);
+      const detail = parts.length > 0 ? `${parts.join("\uFF0C")}\u3002` : "\u5220\u9664\u540E\u8BE5\u7A7A\u5206\u7EC4\u5C06\u4ECE\u5DE6\u4FA7\u5217\u8868\u79FB\u9664\u3002";
+      const ok = await this.deps.confirm(`\u5220\u9664\u5206\u7EC4\u300C${name}\u300D\uFF1F`, detail);
+      if (!ok) return;
+      try {
+        await webApi.deleteGroup(groupId);
+        this.collapsed.delete(groupId);
+        this.saveCollapsedState();
+        await this.refresh();
+        this.deps.toast(`\u5DF2\u5220\u9664\u5206\u7EC4\u300C${name}\u300D`);
+      } catch (err) {
+        this.deps.toast(err instanceof Error ? err.message : "\u5220\u9664\u5206\u7EC4\u5931\u8D25", "error");
+      }
+    }
+    async deleteHostsWithConfirm(ids) {
+      const unique = Array.from(new Set(ids)).filter((id) => this.hosts.some((h) => h.id === id));
+      if (unique.length === 0) return;
+      if (unique.length === 1) {
+        const host = this.hosts.find((h) => h.id === unique[0]);
+        const ok2 = await this.deps.confirm(
+          `\u5220\u9664\u4E3B\u673A\u300C${host.alias}\u300D\uFF1F`,
+          "\u8FD9\u53F0\u4E3B\u673A\u7684\u914D\u7F6E\u4F1A\u4ECE\u672C\u673A\u79FB\u9664\uFF0C\u5DF2\u4FDD\u5B58\u7684\u5BC6\u7801\u6216\u79C1\u94A5\u4E5F\u4F1A\u4E00\u8D77\u5220\u6389\u3002"
+        );
+        if (!ok2) return;
+        try {
+          await webApi.deleteHost(host.id);
+          await this.refresh();
+        } catch (err) {
+          this.deps.toast(err instanceof Error ? err.message : "\u5220\u9664\u4E3B\u673A\u5931\u8D25", "error");
+        }
+        return;
+      }
+      const aliases = unique.slice(0, 4).map((id) => this.hosts.find((h) => h.id === id)?.alias ?? id).join("\u3001");
+      const suffix = unique.length > 4 ? ` \u7B49 ${unique.length} \u53F0` : "";
+      const ok = await this.deps.confirm(
+        `\u6279\u91CF\u5220\u9664\u9009\u4E2D\u7684 ${unique.length} \u53F0\u4E3B\u673A\uFF1F`,
+        `\u5373\u5C06\u5220\u9664\uFF1A${aliases}${suffix}\u3002\u8FD9\u4E9B\u4E3B\u673A\u7684\u914D\u7F6E\u548C\u5DF2\u4FDD\u5B58\u51ED\u636E\u5C06\u4E00\u5E76\u79FB\u9664\uFF0C\u4E14\u65E0\u6CD5\u64A4\u9500\u3002`
+      );
+      if (!ok) return;
+      try {
+        const res = await webApi.deleteHosts(unique);
+        await this.refresh();
+        this.deps.toast(`\u5DF2\u5220\u9664 ${res.deleted} \u53F0\u4E3B\u673A`);
+      } catch (err) {
+        this.deps.toast(err instanceof Error ? err.message : "\u6279\u91CF\u5220\u9664\u4E3B\u673A\u5931\u8D25", "error");
+      }
+    }
+    async connectHostsBatch(ids) {
+      const unique = Array.from(new Set(ids)).filter((id) => this.hosts.some((h) => h.id === id));
+      if (unique.length === 0) return;
+      if (unique.length === 1) {
+        this.deps.onOpenHost(unique[0]);
+        return;
+      }
+      const activeIds = this.deps.getActiveHostIds?.() ?? /* @__PURE__ */ new Set();
+      const toConnect = unique.filter((id) => !activeIds.has(id));
+      if (toConnect.length === 0) {
+        this.deps.toast("\u6240\u9009\u4E3B\u673A\u90FD\u5DF2\u5728\u7EBF\uFF0C\u65E0\u9700\u91CD\u590D\u8FDE\u63A5");
+        return;
+      }
+      if (toConnect.length > BATCH_CONNECT_CONFIRM_THRESHOLD) {
+        const ok = await this.deps.confirm(
+          `\u540C\u65F6\u8FDE\u63A5 ${toConnect.length} \u53F0\u4E3B\u673A\uFF1F`,
+          `\u5C06\u540C\u65F6\u6253\u5F00 ${toConnect.length} \u4E2A SSH \u4F1A\u8BDD\u6807\u7B7E${unique.length > toConnect.length ? `\uFF08\u5DF2\u8DF3\u8FC7 ${unique.length - toConnect.length} \u53F0\u5728\u7EBF\u4E3B\u673A\uFF09` : ""}\u3002`
+        );
+        if (!ok) return;
+      }
+      if (this.deps.onOpenHosts) {
+        this.deps.onOpenHosts(toConnect);
+      } else {
+        for (const id of toConnect) this.deps.onOpenHost(id);
+      }
+      if (unique.length > toConnect.length) {
+        this.deps.toast(`\u6B63\u5728\u8FDE\u63A5 ${toConnect.length} \u53F0\u4E3B\u673A\uFF08\u5DF2\u8DF3\u8FC7 ${unique.length - toConnect.length} \u53F0\u5728\u7EBF\uFF09`);
+      } else {
+        this.deps.toast(`\u6B63\u5728\u8FDE\u63A5 ${toConnect.length} \u53F0\u4E3B\u673A`);
+      }
+    }
+    buildMoveToGroupSubmenu(hostIds) {
+      const { flat } = buildGroupTree(this.groups);
+      const effectiveGroups = new Set(
+        hostIds.map((id) => this.hosts.find((h) => h.id === id)).filter((h) => Boolean(h)).map((h) => resolveEffectiveGroupId(h.groupId, this.groups))
+      );
+      const allIn = (gid) => effectiveGroups.size === 1 && effectiveGroups.has(gid);
+      const entries = [
+        {
+          kind: "item",
+          label: "\u672A\u5206\u7EC4\u4E3B\u673A",
+          checked: allIn(null),
+          disabled: allIn(null),
+          onClick: () => void this.moveHostsToGroup(hostIds, null)
+        }
+      ];
+      if (flat.length > 0) entries.push({ kind: "divider" });
+      for (const item of flat) {
+        const same = allIn(item.group.id);
+        entries.push({
+          kind: "item",
+          label: item.label,
+          checked: same,
+          disabled: same,
+          onClick: () => void this.moveHostsToGroup(hostIds, item.group.id)
+        });
+      }
+      entries.push(
+        { kind: "divider" },
+        {
+          kind: "item",
+          label: "+ \u65B0\u5EFA\u5206\u7EC4\u5E76\u79FB\u5165\u2026",
+          onClick: () => void this.createGroupAndMoveHosts(hostIds)
+        }
+      );
+      return entries;
+    }
+    openHostContextMenu(x, y, hostIds) {
+      const activeIds = this.deps.getActiveHostIds?.() ?? /* @__PURE__ */ new Set();
+      if (hostIds.length === 1) {
+        const host = this.hosts.find((h) => h.id === hostIds[0]);
+        if (!host) return;
+        const isOnline = activeIds.has(host.id);
+        const entries2 = [
+          { kind: "header", label: host.alias },
+          { kind: "item", label: isOnline ? "\u5207\u6362\u4F1A\u8BDD" : "\u8FDE\u63A5\u4E3B\u673A", onClick: () => this.deps.onOpenHost(host.id) },
+          ...isOnline ? [{ kind: "item", label: "\u518D\u5F00\u4F1A\u8BDD", onClick: () => this.deps.onOpenAnother(host.id) }] : [],
+          { kind: "item", label: "\u7F16\u8F91\u4E3B\u673A", onClick: () => this.openModal(host) },
+          { kind: "item", label: "\u79FB\u52A8\u5230\u5206\u7EC4", submenu: this.buildMoveToGroupSubmenu([host.id]) },
+          { kind: "divider" },
+          { kind: "item", label: "\u5220\u9664\u4E3B\u673A", danger: true, onClick: () => void this.deleteHostsWithConfirm([host.id]) }
+        ];
+        this.showContextMenu(x, y, entries2);
+        return;
+      }
+      const entries = [
+        { kind: "header", label: `\u5DF2\u9009 ${hostIds.length} \u53F0\u4E3B\u673A` },
+        { kind: "item", label: `\u8FDE\u63A5\u6240\u9009\u4E3B\u673A (${hostIds.length} \u53F0)`, onClick: () => void this.connectHostsBatch(hostIds) },
+        { kind: "item", label: "\u79FB\u52A8\u5230\u5206\u7EC4", submenu: this.buildMoveToGroupSubmenu(hostIds) },
+        { kind: "divider" },
+        { kind: "item", label: `\u6279\u91CF\u5220\u9664 (${hostIds.length} \u53F0)`, danger: true, onClick: () => void this.deleteHostsWithConfirm(hostIds) }
+      ];
+      this.showContextMenu(x, y, entries);
+    }
+    openGroupContextMenu(x, y, meta) {
+      const canNest = meta.id !== null && meta.depth + 1 < MAX_GROUP_DEPTH;
+      const entries = [
+        { kind: "header", label: meta.title },
+        {
+          kind: "item",
+          label: meta.id ? "\u5728\u6B64\u5206\u7EC4\u65B0\u5EFA\u4E3B\u673A" : "\u65B0\u5EFA\u4E3B\u673A",
+          onClick: () => this.openModal(null, meta.id)
+        },
+        ...meta.id ? [{
+          kind: "item",
+          label: canNest ? "\u65B0\u5EFA\u5B50\u5206\u7EC4" : `\u65B0\u5EFA\u5B50\u5206\u7EC4 (\u5DF2\u8FBE ${MAX_GROUP_DEPTH} \u5C42\u4E0A\u9650)`,
+          disabled: !canNest,
+          onClick: () => void this.createGroup(meta.id)
+        }] : [],
+        ...meta.subtreeHostIds.length > 0 ? [{
+          kind: "item",
+          label: `\u8FDE\u63A5\u7EC4\u5185\u4E3B\u673A (${meta.subtreeHostIds.length} \u53F0)`,
+          onClick: () => void this.connectHostsBatch(meta.subtreeHostIds)
+        }] : [],
+        { kind: "divider" },
+        { kind: "item", label: "\u5168\u90E8\u5C55\u5F00", onClick: () => this.expandAllGroups() },
+        { kind: "item", label: "\u5168\u90E8\u6536\u8D77", onClick: () => this.collapseAllGroups() }
+      ];
+      if (meta.id) {
+        const groupId = meta.id;
+        const title = meta.title;
+        entries.push(
+          { kind: "divider" },
+          { kind: "item", label: "\u91CD\u547D\u540D\u5206\u7EC4", onClick: () => void this.renameGroup(groupId, title) },
+          {
+            kind: "item",
+            label: "\u5220\u9664\u5206\u7EC4",
+            danger: true,
+            onClick: () => void this.deleteGroup(groupId, title, meta.directHostCount, meta.childGroupCount)
+          }
+        );
+      }
+      this.showContextMenu(x, y, entries);
+    }
+    openBlankContextMenu(x, y) {
+      const entries = [
+        { kind: "item", label: "\u65B0\u5EFA\u4E3B\u673A", onClick: () => this.openModal(null, null) },
+        { kind: "item", label: "\u65B0\u5EFA\u5206\u7EC4", onClick: () => void this.createGroup(null) },
+        { kind: "divider" },
+        { kind: "item", label: "\u5168\u90E8\u5C55\u5F00", onClick: () => this.expandAllGroups() },
+        { kind: "item", label: "\u5168\u90E8\u6536\u8D77", onClick: () => this.collapseAllGroups() }
+      ];
+      this.showContextMenu(x, y, entries);
+    }
+    showContextMenu(x, y, entries) {
+      const menu = document.getElementById("host-tree-context-menu");
+      if (!menu) return;
+      this.closeContextMenus();
+      this.renderMenuEntries(menu, entries, false);
+      this.positionFloatingMenu(menu, x, y);
+      menu.classList.remove("hidden");
+      this.clampFloatingMenu(menu, x, y);
+    }
+    showSubmenu(anchorEl, entries) {
+      const submenu = document.getElementById("host-tree-submenu");
+      if (!submenu) return;
+      this.submenuTriggerEl?.classList.remove("open");
+      this.submenuTriggerEl = anchorEl;
+      anchorEl.classList.add("open");
+      this.renderMenuEntries(submenu, entries, true);
+      submenu.classList.remove("hidden");
+      const aRect = anchorEl.getBoundingClientRect();
+      const sRect = submenu.getBoundingClientRect();
+      const vw = window.innerWidth;
+      const vh = window.innerHeight;
+      let left = aRect.right + 2;
+      if (left + sRect.width > vw - 8) left = Math.max(8, aRect.left - sRect.width - 2);
+      let top = aRect.top - 4;
+      if (top + sRect.height > vh - 8) top = Math.max(8, vh - sRect.height - 8);
+      submenu.style.left = `${left}px`;
+      submenu.style.top = `${top}px`;
+    }
+    hideSubmenu() {
+      document.getElementById("host-tree-submenu")?.classList.add("hidden");
+      this.submenuTriggerEl?.classList.remove("open");
+      this.submenuTriggerEl = null;
+    }
+    closeContextMenus() {
+      document.getElementById("host-tree-context-menu")?.classList.add("hidden");
+      this.hideSubmenu();
+    }
+    renderMenuEntries(container, entries, isSubmenu) {
+      container.textContent = "";
+      for (const entry of entries) {
+        if (entry.kind === "divider") {
+          const div = document.createElement("div");
+          div.className = "menu-divider";
+          container.appendChild(div);
+          continue;
+        }
+        if (entry.kind === "header") {
+          const hdr = document.createElement("div");
+          hdr.className = "menu-header";
+          hdr.textContent = entry.label ?? "";
+          container.appendChild(hdr);
+          continue;
+        }
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "menu-item";
+        btn.setAttribute("role", "menuitem");
+        if (entry.danger) btn.classList.add("danger");
+        if (entry.disabled) {
+          btn.classList.add("disabled");
+          btn.disabled = true;
+        }
+        if (entry.checked !== void 0) {
+          const check = document.createElement("span");
+          check.className = "menu-check";
+          check.textContent = entry.checked ? "\u2713" : "";
+          btn.appendChild(check);
+        }
+        const label = document.createElement("span");
+        label.className = "menu-label";
+        label.textContent = entry.label ?? "";
+        btn.appendChild(label);
+        if (entry.submenu) {
+          btn.classList.add("has-submenu");
+          const arrow = document.createElement("span");
+          arrow.className = "menu-arrow";
+          arrow.textContent = "\u25B8";
+          btn.appendChild(arrow);
+          const subEntries = entry.submenu;
+          btn.addEventListener("mouseenter", () => this.showSubmenu(btn, subEntries));
+          btn.addEventListener("click", (e) => {
+            e.stopPropagation();
+            this.showSubmenu(btn, subEntries);
+          });
+        } else {
+          if (!isSubmenu) {
+            btn.addEventListener("mouseenter", () => this.hideSubmenu());
+          }
+          btn.addEventListener("click", (e) => {
+            e.stopPropagation();
+            this.closeContextMenus();
+            entry.onClick?.();
+          });
+        }
+        container.appendChild(btn);
+      }
+    }
+    positionFloatingMenu(el, x, y) {
+      el.style.left = `${x}px`;
+      el.style.top = `${y}px`;
+    }
+    clampFloatingMenu(el, x, y) {
+      const rect = el.getBoundingClientRect();
+      const left = Math.max(8, Math.min(x, window.innerWidth - rect.width - 8));
+      const top = Math.max(8, Math.min(y, window.innerHeight - rect.height - 8));
+      el.style.left = `${left}px`;
+      el.style.top = `${top}px`;
+    }
+    setBoxSelectMode(enabled) {
+      this.boxSelectMode = enabled;
+      const btn = document.getElementById("host-box-select-toggle");
+      if (btn) {
+        btn.classList.toggle("active", enabled);
+        btn.setAttribute("aria-pressed", enabled ? "true" : "false");
+        btn.title = enabled ? "\u6846\u9009\u6A21\u5F0F\u5DF2\u5F00\u542F\uFF1A\u5728\u4EFB\u610F\u672A\u9009\u4E2D\u4E3B\u673A\u6216\u7A7A\u767D\u5904\u62D6\u51FA\u9009\u6846\uFF0C\u62D6\u52A8\u5DF2\u9009\u4E2D\u4E3B\u673A\u53EF\u79FB\u52A8\u5206\u7EC4\uFF08Esc \u9000\u51FA\uFF09" : "\u5F00\u542F\u6846\u9009\u6A21\u5F0F\uFF08\u4E5F\u53EF\u6309\u4F4F Alt \u968F\u65F6\u5728\u4EFB\u610F\u4F4D\u7F6E\u6846\u9009\uFF09";
+      }
+      document.getElementById("host-tree")?.classList.toggle("box-select-mode", enabled);
+    }
+    bindMarqueeSelection() {
+      const tree = document.getElementById("host-tree");
+      const marquee = document.getElementById("host-marquee");
+      if (!tree || !marquee) return;
+      tree.addEventListener("click", (e) => {
+        if (!this.suppressNextClick) return;
+        this.suppressNextClick = false;
+        e.preventDefault();
+        e.stopPropagation();
+      }, true);
+      tree.addEventListener("mousedown", (e) => {
+        if (e.button !== 0) return;
+        const target = e.target;
+        if (target?.closest(".host-actions, .group-ops, .group-drop-ungroup, input, a")) return;
+        const forceMarquee = e.altKey;
+        if (!forceMarquee && target?.closest("button")) return;
+        const hitItem = target?.closest(".host-item") ?? null;
+        const hitHeader = target?.closest(".group-hdr") ?? null;
+        if (!forceMarquee) {
+          if (this.boxSelectMode) {
+            if (hitItem?.dataset.hostId && this.selectedHostIds.has(hitItem.dataset.hostId)) return;
+            if (hitHeader) return;
+          } else if (hitItem || hitHeader) {
+            return;
+          }
+        }
+        const initialRect = tree.getBoundingClientRect();
+        if (e.clientX >= initialRect.left + tree.clientWidth || e.clientY >= initialRect.top + tree.clientHeight) return;
+        e.preventDefault();
+        tree.focus({ preventScroll: true });
+        this.cleanupMarquee?.();
+        const startClientX = e.clientX;
+        const startClientY = e.clientY;
+        const startContentX = e.clientX - initialRect.left + tree.scrollLeft;
+        const startContentY = e.clientY - initialRect.top + tree.scrollTop;
+        const additive = e.ctrlKey || e.metaKey || e.shiftKey;
+        const baseSelected = additive ? Array.from(this.selectedHostIds) : [];
+        let moved = false;
+        const onMove = (ev) => {
+          if (!moved && Math.hypot(ev.clientX - startClientX, ev.clientY - startClientY) < MARQUEE_THRESHOLD_PX) {
+            return;
+          }
+          if (!moved) {
+            moved = true;
+            this.isBoxSelecting = true;
+            tree.classList.add("is-box-selecting");
+            marquee.classList.remove("hidden");
+          }
+          const rect = tree.getBoundingClientRect();
+          const edge = 24;
+          if (ev.clientY < rect.top + edge) tree.scrollTop -= Math.ceil((rect.top + edge - ev.clientY) / 2);
+          else if (ev.clientY > rect.bottom - edge) tree.scrollTop += Math.ceil((ev.clientY - (rect.bottom - edge)) / 2);
+          const curX = ev.clientX - rect.left + tree.scrollLeft;
+          const curY = ev.clientY - rect.top + tree.scrollTop;
+          const contentBox = {
+            left: Math.min(startContentX, curX),
+            top: Math.min(startContentY, curY),
+            right: Math.max(startContentX, curX),
+            bottom: Math.max(startContentY, curY)
+          };
+          const visLeft = Math.max(rect.left, contentBox.left - tree.scrollLeft + rect.left);
+          const visTop = Math.max(rect.top, contentBox.top - tree.scrollTop + rect.top);
+          const visRight = Math.min(rect.right, contentBox.right - tree.scrollLeft + rect.left);
+          const visBottom = Math.min(rect.bottom, contentBox.bottom - tree.scrollTop + rect.top);
+          marquee.style.left = `${visLeft}px`;
+          marquee.style.top = `${visTop}px`;
+          marquee.style.width = `${Math.max(0, visRight - visLeft)}px`;
+          marquee.style.height = `${Math.max(0, visBottom - visTop)}px`;
+          const hitIds = [];
+          tree.querySelectorAll(".host-item").forEach((itemEl) => {
+            const itemId = itemEl.dataset.hostId;
+            if (!itemId) return;
+            const r = itemEl.getBoundingClientRect();
+            const itemBox = {
+              left: r.left - rect.left + tree.scrollLeft,
+              top: r.top - rect.top + tree.scrollTop,
+              right: r.right - rect.left + tree.scrollLeft,
+              bottom: r.bottom - rect.top + tree.scrollTop
+            };
+            if (rectsIntersect(contentBox, itemBox)) hitIds.push(itemId);
+          });
+          const nextAnchor = hitIds.length > 0 ? hitIds[hitIds.length - 1] : this.selectionAnchorId;
+          this.applySelection(resolveBoxSelection(baseSelected, hitIds, additive), nextAnchor);
+        };
+        const finish = () => {
+          window.removeEventListener("mousemove", onMove);
+          window.removeEventListener("mouseup", finish);
+          window.removeEventListener("blur", finish);
+          this.cleanupMarquee = null;
+          marquee.classList.add("hidden");
+          tree.classList.remove("is-box-selecting");
+          this.isBoxSelecting = false;
+          if (moved) {
+            this.suppressNextClick = true;
+            window.setTimeout(() => {
+              this.suppressNextClick = false;
+            }, 0);
+          } else if (!additive && !hitItem && !hitHeader) {
+            this.applySelection([], null);
+          }
+        };
+        this.cleanupMarquee = finish;
+        window.addEventListener("mousemove", onMove);
+        window.addEventListener("mouseup", finish);
+        window.addEventListener("blur", finish);
+      });
+    }
+    bindEvents() {
+      this.bindMarqueeSelection();
+      const tree = document.getElementById("host-tree");
+      tree?.addEventListener("contextmenu", (e) => {
+        if (e.target?.closest(".host-item, .group-hdr")) return;
+        e.preventDefault();
+        this.openBlankContextMenu(e.clientX, e.clientY);
+      });
+      tree?.addEventListener("scroll", () => this.closeContextMenus());
+      document.addEventListener("mousedown", (e) => {
+        const target = e.target;
+        if (target?.closest("#host-tree-context-menu, #host-tree-submenu")) return;
+        this.closeContextMenus();
+      });
+      window.addEventListener("resize", () => this.closeContextMenus());
+      window.addEventListener("keydown", (e) => {
+        if (e.key === "Escape") {
+          const menu = document.getElementById("host-tree-context-menu");
+          if (menu && !menu.classList.contains("hidden")) {
+            this.closeContextMenus();
+          }
+        }
+      });
+      document.getElementById("host-box-select-toggle")?.addEventListener("click", () => {
+        this.setBoxSelectMode(!this.boxSelectMode);
+        tree?.focus({ preventScroll: true });
+      });
+      document.getElementById("host-selection-connect")?.addEventListener("click", () => {
+        void this.connectHostsBatch(Array.from(this.selectedHostIds));
+      });
+      document.getElementById("host-selection-delete")?.addEventListener("click", () => {
+        void this.deleteHostsWithConfirm(Array.from(this.selectedHostIds));
+      });
+      document.getElementById("host-selection-clear")?.addEventListener("click", () => {
+        this.applySelection([], null);
+      });
+      tree?.addEventListener("keydown", (e) => {
+        if (e.key === "Escape") {
+          if (this.selectedHostIds.size > 0) {
+            e.preventDefault();
+            this.applySelection([], null);
+          } else if (this.boxSelectMode) {
+            e.preventDefault();
+            this.setBoxSelectMode(false);
+          }
+        } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "a" && this.visibleHostIds.length > 0) {
+          e.preventDefault();
+          this.applySelection(this.visibleHostIds, this.visibleHostIds[this.visibleHostIds.length - 1]);
+        }
+      });
+      document.getElementById("filter")?.addEventListener("input", () => this.render());
+      document.getElementById("add-host")?.addEventListener("click", () => this.openModal(null));
+      sudoInput("clear-sudo").addEventListener("change", () => {
+        sudoInput("sudo-password").disabled = sudoInput("clear-sudo").checked;
+      });
+      document.getElementById("host-dialog")?.addEventListener("close", () => {
+        sudoInput("sudo-password").value = "";
+      });
+      document.getElementById("cancel-host")?.addEventListener("click", () => document.getElementById("host-dialog").close());
+      document.getElementById("add-group")?.addEventListener("click", () => void this.createGroup(null));
+      document.querySelectorAll('input[name="auth"]').forEach((r) => r.addEventListener("change", () => {
+        const isKey = document.querySelector('input[name="auth"]:checked').value === "privateKey";
+        document.getElementById("password-field")?.classList.toggle("hidden", isKey);
+        document.getElementById("key-field")?.classList.toggle("hidden", !isKey);
+      }));
+      const pickFile = document.getElementById("pick-key-file");
+      pickFile?.addEventListener("change", async () => {
+        if (pickFile.files?.[0]) document.getElementById("field-key").value = await pickFile.files[0].text();
+      });
+      document.getElementById("host-form")?.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const auth = document.querySelector('input[name="auth"]:checked').value;
+        try {
+          await webApi.saveHost({
+            id: this.editingHost?.id,
+            alias: document.getElementById("field-alias").value,
+            host: document.getElementById("field-host").value,
+            port: Number(document.getElementById("field-port").value),
+            username: document.getElementById("field-user").value,
+            authType: auth,
+            sudoUsername: sudoInput("sudo-user").value.trim(),
+            sudoPassword: sudoInput("clear-sudo").checked ? "" : sudoInput("sudo-password").value,
+            clearSudoPassword: sudoInput("clear-sudo").checked,
+            autoSudo: sudoInput("auto-sudo").checked,
+            allowCredentialRead: sudoInput("read-credentials").checked,
+            secret: auth === "password" ? document.getElementById("field-password").value : document.getElementById("field-key").value,
+            passphrase: document.getElementById("field-passphrase").value,
+            groupId: document.getElementById("field-group").value || null,
+            jumpHostId: document.getElementById("field-jump").value || null,
+            tags: document.getElementById("field-tags").value.split(",").map((t) => t.trim()).filter(Boolean),
+            notes: document.getElementById("field-notes").value,
+            clearFingerprint: document.getElementById("field-clear-fp").checked
+          });
+          document.getElementById("host-dialog").close();
+          await this.refresh();
+        } catch (err) {
+          document.getElementById("form-error").textContent = err instanceof Error ? err.message : "\u4FDD\u5B58\u5931\u8D25";
+        }
+      });
+    }
+  };
+  function sudoInput(name) {
+    return document.getElementById("field-" + name);
+  }
+  function resolveHostAiBadge(tags) {
+    if (!tags?.length) return null;
+    if (tags.some((t) => t.toLowerCase() === "ai:deny")) {
+      return { label: "AI \u7981\u7528", cls: "deny", title: "\u4E3B\u673A\u5E26\u6709 ai:deny \u6807\u7B7E\uFF0C\u5DF2\u7981\u6B62\u6240\u6709 AI MCP \u5DE5\u5177\u8BBF\u95EE" };
+    }
+    if (tags.some((t) => t.toLowerCase() === "ai:readonly")) {
+      return { label: "AI \u53EA\u8BFB", cls: "readonly", title: "\u4E3B\u673A\u5E26\u6709 ai:readonly \u6807\u7B7E\uFF0C\u4EC5\u5141\u8BB8 AI \u6267\u884C\u53EA\u8BFB\u67E5\u8BE2" };
+    }
+    return null;
   }
 
   // src/renderer/sftp-logic.ts
@@ -10186,11 +11461,8 @@ WARNING: This link could potentially be dangerous`)) {
   var toastTimer = 0;
   function markSelectedHost(hostId) {
     selectedHostId = hostId;
-    document.querySelectorAll(".host-item").forEach((el) => {
-      const selected = hostId !== null && el.id === `host-${hostId}`;
-      el.classList.toggle("selected", selected);
-      el.setAttribute("aria-selected", selected ? "true" : "false");
-    });
+    if (hostId) treeCtrl.setSelection([hostId], hostId);
+    else treeCtrl.setSelection([], null);
   }
   function showToast(msg, kind = "info") {
     window.clearTimeout(toastTimer);
@@ -10307,7 +11579,14 @@ WARNING: This link could potentially be dangerous`)) {
   var treeCtrl = new HostTreeController({
     onOpenHost: (hostId) => void openSshTab(hostId, true, "reuse"),
     onOpenAnother: (hostId) => void openSshTab(hostId, true, "another"),
-    onSelectHost: (hostId) => markSelectedHost(hostId),
+    onOpenHosts: (hostIds) => {
+      hostIds.forEach((id, idx) => {
+        void openSshTab(id, idx === 0, "reuse");
+      });
+    },
+    onSelectionChange: (_hostIds, primaryId) => {
+      selectedHostId = primaryId;
+    },
     onCancelConnect: (hostId) => cancelConnect(hostId),
     toast: showToast,
     promptText,

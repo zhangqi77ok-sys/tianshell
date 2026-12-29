@@ -267,8 +267,12 @@ fn router(state: AppState) -> Router {
         .route("/sse", get(mcp_http::get_sse))
         .route("/message", post(mcp_http::post_message))
         .route("/api/hosts", get(list_hosts).post(save_host))
+        .route("/api/hosts/group", put(set_hosts_group))
+        .route("/api/hosts/batch-delete", post(batch_delete_hosts))
         .route("/api/hosts/:id", delete(delete_host))
+        .route("/api/hosts/:id/group", put(set_host_group))
         .route("/api/groups", post(save_group))
+        .route("/api/groups/order", put(reorder_groups))
         .route("/api/groups/:id", delete(delete_group))
         .route("/api/history", get(list_history))
         .route("/api/snippets", get(list_snippets).post(save_snippet))
@@ -544,6 +548,131 @@ async fn delete_host(_auth: Authed, State(state): State<AppState>, IdPath(id): I
             json_ok(json!(true))
         }
         Ok(false) => json_err(StatusCode::BAD_REQUEST, "找不到这台主机"),
+        Err(err) => json_err(StatusCode::BAD_REQUEST, err.to_string()),
+    }
+}
+
+fn parse_group_id_field(body: &Value) -> Result<Option<String>, &'static str> {
+    match body.get("groupId") {
+        Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() { Ok(None) } else { Ok(Some(trimmed.to_string())) }
+        }
+        _ => Err("请提供有效的 groupId（分组 ID 或 null）"),
+    }
+}
+
+async fn set_host_group(
+    _auth: Authed,
+    State(state): State<AppState>,
+    IdPath(id): IdPath<String>,
+    Json(body): Json<Value>,
+) -> Response {
+    let group_id = match parse_group_id_field(&body) {
+        Ok(v) => v,
+        Err(msg) => return json_err(StatusCode::BAD_REQUEST, msg),
+    };
+    match lock(&state.hosts).set_host_group(&id, group_id.as_deref()) {
+        Ok(host) => {
+            notify_catalog(&state, "hosts");
+            json_ok(json!(host))
+        }
+        Err(err) => json_err(StatusCode::BAD_REQUEST, err.to_string()),
+    }
+}
+
+async fn set_hosts_group(
+    _auth: Authed,
+    State(state): State<AppState>,
+    Json(body): Json<Value>,
+) -> Response {
+    let group_id = match parse_group_id_field(&body) {
+        Ok(v) => v,
+        Err(msg) => return json_err(StatusCode::BAD_REQUEST, msg),
+    };
+    let ids: Vec<String> = match body.get("ids").and_then(|v| v.as_array()) {
+        Some(arr) => {
+            let mut parsed = Vec::with_capacity(arr.len());
+            for item in arr {
+                let Some(id) = item.as_str() else {
+                    return json_err(StatusCode::BAD_REQUEST, "ids 必须为字符串数组");
+                };
+                parsed.push(id.to_string());
+            }
+            parsed
+        }
+        None => return json_err(StatusCode::BAD_REQUEST, "请提供有效的 ids 数组"),
+    };
+    match lock(&state.hosts).set_hosts_group(&ids, group_id.as_deref()) {
+        Ok(hosts) => {
+            notify_catalog(&state, "hosts");
+            json_ok(json!(hosts))
+        }
+        Err(err) => json_err(StatusCode::BAD_REQUEST, err.to_string()),
+    }
+}
+
+async fn batch_delete_hosts(
+    _auth: Authed,
+    State(state): State<AppState>,
+    Json(body): Json<Value>,
+) -> Response {
+    let ids: Vec<String> = match body.get("ids").and_then(|v| v.as_array()) {
+        Some(arr) => {
+            let mut parsed = Vec::with_capacity(arr.len());
+            for item in arr {
+                let Some(id) = item.as_str() else {
+                    return json_err(StatusCode::BAD_REQUEST, "ids 必须为字符串数组");
+                };
+                parsed.push(id.to_string());
+            }
+            parsed
+        }
+        None => return json_err(StatusCode::BAD_REQUEST, "请提供有效的 ids 数组"),
+    };
+    match lock(&state.hosts).delete_hosts(&ids) {
+        Ok(deleted) => {
+            notify_catalog(&state, "hosts");
+            json_ok(json!({ "deleted": deleted }))
+        }
+        Err(err) => json_err(StatusCode::BAD_REQUEST, err.to_string()),
+    }
+}
+
+async fn reorder_groups(
+    _auth: Authed,
+    State(state): State<AppState>,
+    Json(body): Json<Value>,
+) -> Response {
+    let ids: Vec<String> = match body.get("ids").and_then(|v| v.as_array()) {
+        Some(arr) => {
+            let mut parsed = Vec::with_capacity(arr.len());
+            for item in arr {
+                let Some(id) = item.as_str() else {
+                    return json_err(StatusCode::BAD_REQUEST, "ids 必须为字符串数组");
+                };
+                parsed.push(id.to_string());
+            }
+            parsed
+        }
+        None => return json_err(StatusCode::BAD_REQUEST, "请提供有效的 ids 数组"),
+    };
+    let moved_id = body.get("movedId").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty());
+    let new_parent = match body.get("parentId") {
+        None => None,
+        Some(Value::Null) => Some(None),
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() { Some(None) } else { Some(Some(trimmed)) }
+        }
+        Some(_) => return json_err(StatusCode::BAD_REQUEST, "parentId 格式无效"),
+    };
+    match lock(&state.hosts).reorder_groups(&ids, moved_id, new_parent) {
+        Ok(groups) => {
+            notify_catalog(&state, "hosts");
+            json_ok(json!(groups))
+        }
         Err(err) => json_err(StatusCode::BAD_REQUEST, err.to_string()),
     }
 }

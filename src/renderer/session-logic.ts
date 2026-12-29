@@ -358,3 +358,315 @@ export function filterQuickOps<T extends { name: string; category: string; comma
     );
   });
 }
+
+/** 规范化主机所属分组：空值或已不存在的分组 ID 统一视作未分组（null）。 */
+export function resolveEffectiveGroupId(
+  groupId: string | null | undefined,
+  groups: ReadonlyArray<{ id: string }>,
+): string | null {
+  if (!groupId) return null;
+  return groups.some((g) => g.id === groupId) ? groupId : null;
+}
+
+/** 判断主机是否可移动到目标分组（目标有效且与当前实际分组不同）。 */
+export function canMoveHostToGroup(
+  currentGroupId: string | null | undefined,
+  targetGroupId: string | null,
+  groups: ReadonlyArray<{ id: string }>,
+): boolean {
+  if (targetGroupId !== null && !groups.some((g) => g.id === targetGroupId)) return false;
+  return resolveEffectiveGroupId(currentGroupId, groups) !== targetGroupId;
+}
+
+/** 筛出候选主机中实际需要移动到目标分组的主机 ID（去重并保持顺序）。 */
+export function hostsNeedingGroupMove(
+  hostIds: ReadonlyArray<string>,
+  hosts: ReadonlyArray<{ id: string; groupId?: string | null }>,
+  targetGroupId: string | null,
+  groups: ReadonlyArray<{ id: string }>,
+): string[] {
+  if (targetGroupId !== null && !groups.some((g) => g.id === targetGroupId)) return [];
+  const byId = new Map(hosts.map((h) => [h.id, h]));
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const id of hostIds) {
+    if (seen.has(id)) continue;
+    const host = byId.get(id);
+    if (!host) continue;
+    if (resolveEffectiveGroupId(host.groupId, groups) !== targetGroupId) {
+      seen.add(id);
+      out.push(id);
+    }
+  }
+  return out;
+}
+
+export interface HostSelectionState {
+  selected: string[];
+  anchorId: string | null;
+}
+
+/** 按桌面列表惯例计算单击 / Ctrl(Cmd) 加减选 / Shift 连续范围选择。 */
+export function computeHostSelection(params: {
+  visibleIds: readonly string[];
+  currentSelected: readonly string[];
+  anchorId: string | null;
+  clickedId: string;
+  ctrlKey: boolean;
+  shiftKey: boolean;
+}): HostSelectionState {
+  const { visibleIds, currentSelected, anchorId, clickedId, ctrlKey, shiftKey } = params;
+  const visibleSet = new Set(visibleIds);
+  const current = currentSelected.filter((id, idx) => visibleSet.has(id) && currentSelected.indexOf(id) === idx);
+  if (shiftKey && anchorId && visibleSet.has(anchorId) && visibleSet.has(clickedId)) {
+    const start = visibleIds.indexOf(anchorId);
+    const end = visibleIds.indexOf(clickedId);
+    const range = visibleIds.slice(Math.min(start, end), Math.max(start, end) + 1);
+    if (ctrlKey) {
+      const merged = new Set(current);
+      for (const id of range) merged.add(id);
+      return { selected: Array.from(merged), anchorId };
+    }
+    return { selected: range, anchorId };
+  }
+  if (ctrlKey) {
+    const set = new Set(current);
+    if (set.has(clickedId)) set.delete(clickedId);
+    else if (visibleSet.has(clickedId)) set.add(clickedId);
+    return { selected: Array.from(set), anchorId: clickedId };
+  }
+  return { selected: visibleSet.has(clickedId) ? [clickedId] : [], anchorId: clickedId };
+}
+
+export interface BoxRect {
+  left: number;
+  top: number;
+  right: number;
+  bottom: number;
+}
+
+/** 判断两个矩形是否相交（用于框选命中检测）。 */
+export function rectsIntersect(a: BoxRect, b: BoxRect): boolean {
+  return a.left <= b.right && a.right >= b.left && a.top <= b.bottom && a.bottom >= b.top;
+}
+
+/** 计算框选结果；按住 Ctrl/Shift 起框时与已有选区合并。 */
+export function resolveBoxSelection(
+  baseSelected: readonly string[],
+  hitIds: readonly string[],
+  additive: boolean,
+): string[] {
+  const out = new Set<string>(additive ? baseSelected : []);
+  for (const id of hitIds) out.add(id);
+  return Array.from(out);
+}
+
+export const MAX_GROUP_DEPTH = 3;
+
+export interface GroupLike {
+  id: string;
+  name: string;
+  parentId?: string | null;
+  order: number;
+}
+
+export interface GroupTreeNode<T extends GroupLike = GroupLike> {
+  group: T;
+  parentId: string | null;
+  depth: number;
+  children: GroupTreeNode<T>[];
+}
+
+export interface GroupTreeResult<T extends GroupLike = GroupLike> {
+  roots: GroupTreeNode<T>[];
+  flat: Array<{ group: T; parentId: string | null; depth: number; label: string }>;
+  byId: Map<string, GroupTreeNode<T>>;
+}
+
+/** 规范化分组父引用：悬空 ID、自引用或环路上的节点归为顶级分组（null）。 */
+export function normalizeGroupParents<T extends GroupLike>(groups: ReadonlyArray<T>): Map<string, string | null> {
+  const valid = new Set(groups.map((g) => g.id));
+  const rawParent = new Map<string, string | null>();
+  for (const g of groups) {
+    const pid = g.parentId && g.parentId.trim() ? g.parentId.trim() : null;
+    rawParent.set(g.id, pid && valid.has(pid) && pid !== g.id ? pid : null);
+  }
+  const normalized = new Map<string, string | null>();
+  for (const g of groups) {
+    let curr = rawParent.get(g.id) ?? null;
+    const seen = new Set<string>([g.id]);
+    let hasCycle = false;
+    while (curr) {
+      if (seen.has(curr)) {
+        hasCycle = true;
+        break;
+      }
+      seen.add(curr);
+      curr = rawParent.get(curr) ?? null;
+    }
+    normalized.set(g.id, hasCycle ? null : (rawParent.get(g.id) ?? null));
+  }
+  return normalized;
+}
+
+function sortGroupsByOrder<T extends GroupLike>(list: T[]): T[] {
+  return list.sort((a, b) => a.order - b.order || a.name.localeCompare(b.name, 'zh-CN'));
+}
+
+/** 构建分组树、缩进扁平列表及快速索引。 */
+export function buildGroupTree<T extends GroupLike>(groups: ReadonlyArray<T>): GroupTreeResult<T> {
+  const parentMap = normalizeGroupParents(groups);
+  const childrenByParent = new Map<string | null, T[]>();
+  for (const g of groups) {
+    const pid = parentMap.get(g.id) ?? null;
+    const bucket = childrenByParent.get(pid);
+    if (bucket) bucket.push(g);
+    else childrenByParent.set(pid, [g]);
+  }
+  const byId = new Map<string, GroupTreeNode<T>>();
+  const flat: Array<{ group: T; parentId: string | null; depth: number; label: string }> = [];
+
+  const build = (pid: string | null, depth: number): GroupTreeNode<T>[] => {
+    const list = sortGroupsByOrder(childrenByParent.get(pid) ?? []);
+    return list.map((group) => {
+      const prefix = depth > 0 ? `${'\u3000'.repeat(depth)}└ ` : '';
+      flat.push({ group, parentId: pid, depth, label: `${prefix}${group.name}` });
+      const node: GroupTreeNode<T> = {
+        group,
+        parentId: pid,
+        depth,
+        children: [],
+      };
+      byId.set(group.id, node);
+      node.children = build(group.id, depth + 1);
+      return node;
+    });
+  };
+
+  return { roots: build(null, 0), flat, byId };
+}
+
+/** 获取指定分组及其全部后代分组的 ID。 */
+export function getGroupSubtreeIds<T extends GroupLike>(groupId: string, groups: ReadonlyArray<T>): string[] {
+  const { byId } = buildGroupTree(groups);
+  const node = byId.get(groupId);
+  if (!node) return [];
+  const out: string[] = [];
+  const walk = (n: GroupTreeNode<T>) => {
+    out.push(n.group.id);
+    for (const child of n.children) walk(child);
+  };
+  walk(node);
+  return out;
+}
+
+function nodeSubtreeHeight(node: GroupTreeNode): number {
+  if (node.children.length === 0) return 0;
+  return 1 + Math.max(...node.children.map(nodeSubtreeHeight));
+}
+
+/** 判断分组是否可以移动到目标父分组下（防环且不超过 MAX_GROUP_DEPTH 层）。 */
+export function canMoveGroupToParent<T extends GroupLike>(
+  movedId: string,
+  targetParentId: string | null,
+  groups: ReadonlyArray<T>,
+  maxDepth = MAX_GROUP_DEPTH,
+): boolean {
+  const { byId } = buildGroupTree(groups);
+  const movedNode = byId.get(movedId);
+  if (!movedNode) return false;
+  if (targetParentId === null) return true;
+  if (targetParentId === movedId) return false;
+  const parentNode = byId.get(targetParentId);
+  if (!parentNode) return false;
+  const descendants = new Set(getGroupSubtreeIds(movedId, groups));
+  if (descendants.has(targetParentId)) return false;
+  return parentNode.depth + 1 + nodeSubtreeHeight(movedNode) < maxDepth;
+}
+
+export type GroupDropPosition = 'before' | 'after' | 'into';
+
+/** 计算分组拖拽投放后的同级顺序和目标父分组；无效或无变化时返回 null。 */
+export function computeGroupReorder<T extends GroupLike>(
+  groups: ReadonlyArray<T>,
+  movedId: string,
+  targetId: string | null,
+  position: GroupDropPosition,
+  maxDepth = MAX_GROUP_DEPTH,
+): { ids: string[]; parentId: string | null } | null {
+  const { roots, byId } = buildGroupTree(groups);
+  const movedNode = byId.get(movedId);
+  if (!movedNode) return null;
+
+  if (targetId === null) {
+    if (movedNode.parentId === null) return null;
+    const ids = roots.map((n) => n.group.id).filter((id) => id !== movedId);
+    ids.push(movedId);
+    return { ids, parentId: null };
+  }
+
+  if (movedId === targetId) return null;
+  const targetNode = byId.get(targetId);
+  if (!targetNode) return null;
+
+  if (position === 'into') {
+    if (!canMoveGroupToParent(movedId, targetId, groups, maxDepth)) return null;
+    if (movedNode.parentId === targetId) return null;
+    const ids = targetNode.children.map((n) => n.group.id).filter((id) => id !== movedId);
+    ids.push(movedId);
+    return { ids, parentId: targetId };
+  }
+
+  const nextParentId = targetNode.parentId;
+  if (!canMoveGroupToParent(movedId, nextParentId, groups, maxDepth)) return null;
+  const siblingNodes = nextParentId ? (byId.get(nextParentId)?.children ?? []) : roots;
+  const currentSiblings = siblingNodes.map((n) => n.group.id);
+  const withoutMoved = currentSiblings.filter((id) => id !== movedId);
+  const idx = withoutMoved.indexOf(targetId);
+  if (idx < 0) return null;
+  const insertAt = position === 'before' ? idx : idx + 1;
+  withoutMoved.splice(insertAt, 0, movedId);
+
+  if (
+    movedNode.parentId === nextParentId
+    && withoutMoved.length === currentSiblings.length
+    && withoutMoved.every((id, i) => id === currentSiblings[i])
+  ) {
+    return null;
+  }
+  return { ids: withoutMoved, parentId: nextParentId };
+}
+
+/** 搜索时汇总需要临时展开的分组（命中分组及所有祖先分组）。 */
+export function computeGroupSearchAutoExpand<T extends GroupLike>(
+  groups: ReadonlyArray<T>,
+  directMatchingGroupIds: ReadonlyArray<string>,
+): Set<string> {
+  const parentMap = normalizeGroupParents(groups);
+  const expanded = new Set<string>();
+  for (const gid of directMatchingGroupIds) {
+    let curr: string | null = gid;
+    const seen = new Set<string>();
+    while (curr && !seen.has(curr)) {
+      seen.add(curr);
+      expanded.add(curr);
+      curr = parentMap.get(curr) ?? null;
+    }
+  }
+  return expanded;
+}
+
+/** 清理本地持久化的分组折叠列表，保留 __none__ 与当前仍存在的分组 ID。 */
+export function sanitizeCollapsedKeys(raw: unknown, validGroupIds: ReadonlySet<string>): string[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== 'string') continue;
+    if (item !== '__none__' && !validGroupIds.has(item)) continue;
+    if (seen.has(item)) continue;
+    seen.add(item);
+    out.push(item);
+  }
+  return out;
+}

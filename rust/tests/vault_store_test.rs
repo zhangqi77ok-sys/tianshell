@@ -195,6 +195,145 @@ fn test_group_rename_keeps_id_and_rejects_duplicates() {
     assert_eq!(store.list_groups().len(), 1);
 }
 
+#[test]
+fn test_move_host_between_groups_and_ungroup() {
+    let dir = tempdir().unwrap();
+    let file = dir.path().join("hosts.json");
+    let key = load_or_create_master_key(&dir.path().join("vault.key")).unwrap();
+    let mut store = HostStore::load(&file, key).unwrap();
+    let dev = store.save_group("研发", None).unwrap();
+    let ops = store.save_group("运维", None).unwrap();
+    let host = store
+        .save_draft(&json!({
+            "alias": "app-1",
+            "host": "10.0.0.9",
+            "username": "root",
+            "authType": "password",
+            "secret": "pw",
+            "allowCredentialRead": true
+        }))
+        .unwrap();
+    assert_eq!(host.group_id, None);
+
+    let moved = store.set_host_group(&host.id, Some(&dev.id)).unwrap();
+    assert_eq!(moved.group_id.as_deref(), Some(dev.id.as_str()));
+    assert!(moved.allow_credential_read);
+
+    let same = store.set_host_group(&host.id, Some(&dev.id)).unwrap();
+    assert_eq!(same.group_id, moved.group_id);
+    assert_eq!(same.updated_at, moved.updated_at);
+
+    let moved_ops = store.set_host_group(&host.id, Some(&ops.id)).unwrap();
+    assert_eq!(moved_ops.group_id.as_deref(), Some(ops.id.as_str()));
+    let reloaded = HostStore::load(&file, key).unwrap();
+    assert_eq!(reloaded.list_public()[0].group_id.as_deref(), Some(ops.id.as_str()));
+
+    assert!(store.set_host_group(&host.id, Some("missing-group")).is_err());
+    assert!(store.set_host_group("missing-host", Some(&dev.id)).is_err());
+
+    let ungrouped = store.set_host_group(&host.id, None).unwrap();
+    assert_eq!(ungrouped.group_id, None);
+    let reloaded = HostStore::load(&file, key).unwrap();
+    assert_eq!(reloaded.list_public()[0].group_id, None);
+
+    let host2 = store
+        .save_draft(&json!({
+            "alias": "app-2",
+            "host": "10.0.0.10",
+            "username": "root",
+            "authType": "password",
+            "secret": "pw2"
+        }))
+        .unwrap();
+    let batch = store
+        .set_hosts_group(&[host.id.clone(), host2.id.clone(), host.id.clone()], Some(&dev.id))
+        .unwrap();
+    assert_eq!(batch.len(), 2);
+    assert!(batch.iter().all(|h| h.group_id.as_deref() == Some(dev.id.as_str())));
+    assert!(store.set_hosts_group(&[host.id.clone(), "missing".into()], Some(&ops.id)).is_err());
+    let reloaded = HostStore::load(&file, key).unwrap();
+    assert!(reloaded.list_public().iter().all(|h| h.group_id.as_deref() == Some(dev.id.as_str())));
+}
+
+#[test]
+fn test_group_nesting_depth_cycle_reorder_delete_and_batch_delete_hosts() {
+    let dir = tempdir().unwrap();
+    let file = dir.path().join("hosts.json");
+    let key = load_or_create_master_key(&dir.path().join("vault.key")).unwrap();
+    let mut store = HostStore::load(&file, key).unwrap();
+
+    // 3 层嵌套合法，第 4 层拒绝
+    let g1 = store.save_group("生产", None).unwrap();
+    let g2 = store.save_group("华东", Some(g1.id.clone())).unwrap();
+    let g3 = store.save_group("上海", Some(g2.id.clone())).unwrap();
+    assert!(store.save_group("浦东", Some(g3.id.clone())).is_err());
+    let g4 = store.save_group("测试", None).unwrap();
+
+    // 防环与深度限制
+    assert!(store.reorder_groups(&[], Some(&g1.id), Some(Some(&g2.id))).is_err());
+    assert!(store.reorder_groups(&[], Some(&g1.id), Some(Some(&g4.id))).is_err()); // g1 子树高 2，移到 g4 下会达到 4 层
+
+    // 同级排序（测试排到生产前）
+    let sorted = store
+        .reorder_groups(&[g4.id.clone(), g1.id.clone()], None, None)
+        .unwrap();
+    let roots: Vec<_> = sorted.iter().filter(|g| g.parent_id.is_none()).map(|g| g.name.as_str()).collect();
+    assert_eq!(roots, vec!["测试", "生产"]);
+
+    // 移动叶子子分组到另一顶级分组下
+    store.reorder_groups(&[g3.id.clone()], Some(&g3.id), Some(Some(&g4.id))).unwrap();
+    assert_eq!(
+        store.list_groups().iter().find(|g| g.id == g3.id).unwrap().parent_id.as_deref(),
+        Some(g4.id.as_str())
+    );
+
+    // 删除父分组时，直接子分组上移一级，直接主机归回未分组
+    let h1 = store
+        .save_draft(&json!({"alias":"a","host":"10.0.0.1","username":"root","authType":"password","secret":"pw","groupId":g1.id}))
+        .unwrap();
+    let h2 = store
+        .save_draft(&json!({"alias":"b","host":"10.0.0.2","username":"root","authType":"password","secret":"pw","jumpHostId":h1.id,"groupId":g2.id}))
+        .unwrap();
+    store.delete_group(&g1.id).unwrap();
+    assert_eq!(store.list_groups().iter().find(|g| g.id == g2.id).unwrap().parent_id, None);
+    assert_eq!(store.list_public().iter().find(|h| h.id == h1.id).unwrap().group_id, None);
+    assert_eq!(store.list_public().iter().find(|h| h.id == h2.id).unwrap().group_id.as_deref(), Some(g2.id.as_str()));
+
+    // 批量删除主机并清理跳板机引用
+    let removed = store.delete_hosts(&[h1.id.clone(), h1.id.clone()]).unwrap();
+    assert_eq!(removed, 1);
+    assert_eq!(store.list_public().len(), 1);
+    assert_eq!(store.list_public()[0].jump_host_id, None);
+}
+
+#[test]
+fn test_group_name_unique_within_same_parent() {
+    let dir = tempdir().unwrap();
+    let key = load_or_create_master_key(&dir.path().join("vault.key")).unwrap();
+    let mut store = HostStore::load(dir.path().join("hosts.json"), key).unwrap();
+
+    let prod = store.save_group("生产", None).unwrap();
+    let test_g = store.save_group("测试", None).unwrap();
+    let prod_east = store.save_group("华东", Some(prod.id.clone())).unwrap();
+    // 不同父分组下允许同名
+    let test_east = store.save_group("华东", Some(test_g.id.clone())).unwrap();
+    assert_ne!(prod_east.id, test_east.id);
+    // 同一父分组下拒绝重名（忽略大小写）
+    assert!(store.save_group("华东", Some(prod.id.clone())).is_err());
+    let prod_south = store.save_group("华南", Some(prod.id.clone())).unwrap();
+    assert!(store.save_group_draft(&json!({ "id": prod_south.id, "name": "华东" })).is_err());
+    // 跨父分组移动导致同级重名时拒绝
+    assert!(store.reorder_groups(&[], Some(&test_east.id), Some(Some(&prod.id))).is_err());
+    // 删除父分组导致子分组上移与上级重名时拒绝且不破坏原结构
+    let _root_east = store.save_group("华东", None).unwrap();
+    assert!(store.delete_group(&prod.id).is_err());
+    assert!(store.list_groups().iter().any(|g| g.id == prod.id));
+    assert_eq!(
+        store.list_groups().iter().find(|g| g.id == prod_east.id).unwrap().parent_id.as_deref(),
+        Some(prod.id.as_str())
+    );
+}
+
 /// 覆盖旧主机默认值、加密保存、保留及显式清除。
 #[test]
 fn sudo_store_roundtrip() {

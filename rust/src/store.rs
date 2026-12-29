@@ -28,6 +28,8 @@ pub enum StoreError {
     Io(#[from] std::io::Error),
 }
 
+const MAX_GROUP_DEPTH: usize = 3;
+
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct HostsFilePayload {
     #[serde(default)]
@@ -123,58 +125,243 @@ impl HostStore {
         let name = require_text(draft.get("name"), "分组名称", 48)?;
         let id = text_field(draft, "id");
         let parent_present = draft.get("parentId").is_some();
-        let parent_id = if parent_present && !draft["parentId"].is_null() {
-            draft["parentId"].as_str().map(|s| s.to_string())
-        } else if parent_present {
-            None
+        let parent_id = if parent_present {
+            draft["parentId"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
         } else {
             None
         };
         let order = draft.get("order").and_then(|v| v.as_i64()).map(|n| n as i32);
-        if self.group_name_taken(&name, id.as_deref()) {
-            return Err(StoreError::Invalid(format!("已经有叫「{name}」的分组了")));
+        let target_parent = if parent_present {
+            parent_id.as_deref()
+        } else {
+            id.as_deref()
+                .and_then(|gid| self.groups.iter().find(|g| g.id == gid))
+                .and_then(|g| g.parent_id.as_deref())
+        };
+        if parent_present || id.is_none() {
+            self.validate_group_parent(id.as_deref(), parent_id.as_deref())?;
+        }
+        if self.group_name_taken(&name, target_parent, id.as_deref()) {
+            return Err(StoreError::Invalid(format!("同级已经有叫「{name}」的分组了")));
         }
         if let Some(id) = id.clone() {
-            if let Some(existing) = self.groups.iter_mut().find(|g| g.id == id) {
-                existing.name = name;
+            if let Some(pos) = self.groups.iter().position(|g| g.id == id) {
+                let prev = self.groups[pos].clone();
+                self.groups[pos].name = name;
                 if parent_present {
-                    existing.parent_id = parent_id;
+                    self.groups[pos].parent_id = parent_id;
                 }
                 if let Some(order) = order {
-                    existing.order = order;
+                    self.groups[pos].order = order;
                 }
-                let group = existing.clone();
-                self.persist()?;
+                let group = self.groups[pos].clone();
+                if let Err(err) = self.persist() {
+                    self.groups[pos] = prev;
+                    return Err(err);
+                }
                 return Ok(group);
             }
         }
+        let next_order = order.unwrap_or_else(|| {
+            self.groups
+                .iter()
+                .filter(|g| g.parent_id == parent_id)
+                .map(|g| g.order)
+                .max()
+                .map(|m| m + 1)
+                .unwrap_or(0)
+        });
         let group = HostGroup {
             id: id.unwrap_or_else(|| Uuid::new_v4().to_string()),
             name,
             parent_id,
-            order: order.unwrap_or(self.groups.len() as i32),
+            order: next_order,
         };
         self.groups.push(group.clone());
-        self.persist()?;
+        if let Err(err) = self.persist() {
+            self.groups.pop();
+            return Err(err);
+        }
         Ok(group)
     }
 
-    fn group_name_taken(&self, name: &str, except_id: Option<&str>) -> bool {
-        self.groups.iter().any(|group| group.name.eq_ignore_ascii_case(name) && Some(group.id.as_str()) != except_id)
+    fn group_depth(&self, id: &str) -> usize {
+        let mut depth = 0usize;
+        let mut curr = self.groups.iter().find(|g| g.id == id).and_then(|g| g.parent_id.as_deref());
+        let mut seen = std::collections::HashSet::new();
+        seen.insert(id);
+        while let Some(pid) = curr {
+            if !seen.insert(pid) {
+                break;
+            }
+            let Some(parent) = self.groups.iter().find(|g| g.id == pid) else {
+                break;
+            };
+            depth += 1;
+            curr = parent.parent_id.as_deref();
+        }
+        depth
+    }
+
+    fn group_subtree_height(&self, id: &str) -> usize {
+        fn visit(groups: &[HostGroup], id: &str, seen: &mut std::collections::HashSet<String>) -> usize {
+            let mut max_child = 0usize;
+            for g in groups {
+                if g.parent_id.as_deref() == Some(id) && seen.insert(g.id.clone()) {
+                    let h = 1 + visit(groups, &g.id, seen);
+                    if h > max_child {
+                        max_child = h;
+                    }
+                }
+            }
+            max_child
+        }
+        let mut seen = std::collections::HashSet::new();
+        seen.insert(id.to_string());
+        visit(&self.groups, id, &mut seen)
+    }
+
+    fn is_group_descendant(&self, candidate_id: &str, ancestor_id: &str) -> bool {
+        let mut curr = self
+            .groups
+            .iter()
+            .find(|g| g.id == candidate_id)
+            .and_then(|g| g.parent_id.as_deref());
+        let mut seen = std::collections::HashSet::new();
+        seen.insert(candidate_id);
+        while let Some(pid) = curr {
+            if pid == ancestor_id {
+                return true;
+            }
+            if !seen.insert(pid) {
+                break;
+            }
+            curr = self.groups.iter().find(|g| g.id == pid).and_then(|g| g.parent_id.as_deref());
+        }
+        false
+    }
+
+    fn validate_group_parent(&self, group_id: Option<&str>, parent_id: Option<&str>) -> Result<(), StoreError> {
+        let Some(pid) = parent_id else {
+            return Ok(());
+        };
+        if !self.groups.iter().any(|g| g.id == pid) {
+            return Err(StoreError::Invalid("找不到目标父分组".into()));
+        }
+        let parent_depth = self.group_depth(pid);
+        if let Some(gid) = group_id {
+            if pid == gid {
+                return Err(StoreError::Invalid("不能将分组设为自己的子分组".into()));
+            }
+            if self.is_group_descendant(pid, gid) {
+                return Err(StoreError::Invalid("不能将分组移动到自己的子分组下".into()));
+            }
+            let subtree_h = self.group_subtree_height(gid);
+            if parent_depth + 1 + subtree_h >= MAX_GROUP_DEPTH {
+                return Err(StoreError::Invalid(format!("分组最多支持 {MAX_GROUP_DEPTH} 层嵌套")));
+            }
+        } else if parent_depth + 1 >= MAX_GROUP_DEPTH {
+            return Err(StoreError::Invalid(format!("分组最多支持 {MAX_GROUP_DEPTH} 层嵌套")));
+        }
+        Ok(())
+    }
+
+    /// 调整分组排序，可选同步变更某个分组的父分组（单次原子落盘，失败整体回滚）。
+    pub fn reorder_groups(
+        &mut self,
+        ordered_ids: &[String],
+        moved_id: Option<&str>,
+        new_parent: Option<Option<&str>>,
+    ) -> Result<Vec<HostGroup>, StoreError> {
+        let prev_groups = self.groups.clone();
+        if let (Some(mid), Some(parent_opt)) = (moved_id, new_parent) {
+            let trimmed_mid = mid.trim();
+            let Some(moved_group) = self.groups.iter().find(|g| g.id == trimmed_mid) else {
+                return Err(StoreError::Invalid("找不到要移动的分组".into()));
+            };
+            let moved_name = moved_group.name.clone();
+            let moved_prev_parent = moved_group.parent_id.clone();
+            let normalized_parent = parent_opt.map(str::trim).filter(|s| !s.is_empty());
+            self.validate_group_parent(Some(trimmed_mid), normalized_parent)?;
+            if moved_prev_parent.as_deref() != normalized_parent
+                && self.group_name_taken(&moved_name, normalized_parent, Some(trimmed_mid))
+            {
+                return Err(StoreError::Invalid(format!(
+                    "目标位置已经有叫「{moved_name}」的同级分组了"
+                )));
+            }
+            if let Some(group) = self.groups.iter_mut().find(|g| g.id == trimmed_mid) {
+                group.parent_id = normalized_parent.map(str::to_string);
+            }
+        }
+        let mut applied = 0i32;
+        let mut seen = std::collections::HashSet::new();
+        for raw in ordered_ids {
+            let gid = raw.trim();
+            if gid.is_empty() || !seen.insert(gid.to_string()) {
+                continue;
+            }
+            if let Some(group) = self.groups.iter_mut().find(|g| g.id == gid) {
+                group.order = applied;
+                applied += 1;
+            }
+        }
+        if applied == 0 && moved_id.is_none() {
+            self.groups = prev_groups;
+            return Err(StoreError::Invalid("请提供有效的分组排序列表".into()));
+        }
+        if let Err(err) = self.persist() {
+            self.groups = prev_groups;
+            return Err(err);
+        }
+        Ok(self.list_groups_sorted())
+    }
+
+    fn group_name_taken(&self, name: &str, parent_id: Option<&str>, except_id: Option<&str>) -> bool {
+        self.groups.iter().any(|group| {
+            group.parent_id.as_deref() == parent_id
+                && group.name.eq_ignore_ascii_case(name)
+                && Some(group.id.as_str()) != except_id
+        })
     }
 
     pub fn delete_group(&mut self, id: &str) -> Result<(), StoreError> {
-        let before = self.groups.len();
-        self.groups.retain(|g| g.id != id);
-        if self.groups.len() == before {
+        let Some(pos) = self.groups.iter().position(|g| g.id == id) else {
             return Err(StoreError::Invalid("找不到这个分组".into()));
+        };
+        let promoted_parent = self.groups[pos].parent_id.clone();
+        // 删除父分组前检查子分组上移一级后是否与上级已有分组重名
+        for child in self.groups.iter().filter(|g| g.parent_id.as_deref() == Some(id)) {
+            if self.group_name_taken(&child.name, promoted_parent.as_deref(), Some(&child.id)) {
+                return Err(StoreError::Invalid(format!(
+                    "无法删除分组：子分组「{}」上移后与上级已有同名分组冲突，请先重命名",
+                    child.name
+                )));
+            }
+        }
+        let prev_groups = self.groups.clone();
+        let prev_hosts = self.hosts.clone();
+        self.groups.remove(pos);
+        // 删除父分组时，直接子分组上移一级，不丢失或孤立子分组
+        for g in &mut self.groups {
+            if g.parent_id.as_deref() == Some(id) {
+                g.parent_id = promoted_parent.clone();
+            }
         }
         for host in &mut self.hosts {
             if host.group_id.as_deref() == Some(id) {
                 host.group_id = None;
             }
         }
-        self.persist()?;
+        if let Err(err) = self.persist() {
+            self.groups = prev_groups;
+            self.hosts = prev_hosts;
+            return Err(err);
+        }
         Ok(())
     }
 
@@ -378,6 +565,64 @@ impl HostStore {
         Ok(public)
     }
 
+    /// 仅变更主机所属分组（None 表示移回未分组），不修改连接地址、凭据或授权标记。
+    pub fn set_host_group(&mut self, id: &str, group_id: Option<&str>) -> Result<PublicHost, StoreError> {
+        let ids = vec![id.to_string()];
+        let mut updated = self.set_hosts_group(&ids, group_id)?;
+        updated
+            .pop()
+            .ok_or_else(|| StoreError::HostNotFound(id.trim().to_string()))
+    }
+
+    /// 批量变更主机所属分组（单次原子落盘，失败时全部回滚）。
+    pub fn set_hosts_group(&mut self, ids: &[String], group_id: Option<&str>) -> Result<Vec<PublicHost>, StoreError> {
+        let target = group_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        if let Some(gid) = target.as_deref() {
+            if !self.groups.iter().any(|g| g.id == gid) {
+                return Err(StoreError::Invalid("找不到目标分组".into()));
+            }
+        }
+        let mut positions = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for raw in ids {
+            let host_id = raw.trim();
+            if host_id.is_empty() || !seen.insert(host_id.to_string()) {
+                continue;
+            }
+            let pos = self
+                .hosts
+                .iter()
+                .position(|h| h.id == host_id)
+                .ok_or_else(|| StoreError::HostNotFound(host_id.to_string()))?;
+            positions.push(pos);
+        }
+        if positions.is_empty() {
+            return Err(StoreError::Invalid("请指定要移动的主机".into()));
+        }
+        let now = iso_now();
+        let mut rollback: Vec<(usize, Option<String>, String)> = Vec::new();
+        for &pos in &positions {
+            if self.hosts[pos].group_id != target {
+                rollback.push((pos, self.hosts[pos].group_id.clone(), self.hosts[pos].updated_at.clone()));
+                self.hosts[pos].group_id = target.clone();
+                self.hosts[pos].updated_at = now.clone();
+            }
+        }
+        if !rollback.is_empty() {
+            if let Err(err) = self.persist() {
+                for (pos, prev_group, prev_updated) in rollback {
+                    self.hosts[pos].group_id = prev_group;
+                    self.hosts[pos].updated_at = prev_updated;
+                }
+                return Err(err);
+            }
+        }
+        Ok(positions.into_iter().map(|pos| self.hosts[pos].to_public()).collect())
+    }
+
     pub fn delete(&mut self, id: &str) -> Result<bool, StoreError> {
         let before = self.hosts.len();
         self.hosts.retain(|h| h.id != id);
@@ -391,6 +636,36 @@ impl HostStore {
         }
         self.persist()?;
         Ok(true)
+    }
+
+    /// 批量删除主机并清理跳板机引用（单次原子落盘，失败整体回滚）。
+    pub fn delete_hosts(&mut self, ids: &[String]) -> Result<usize, StoreError> {
+        let id_set: std::collections::HashSet<&str> = ids
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if id_set.is_empty() {
+            return Err(StoreError::Invalid("请指定要删除的主机".into()));
+        }
+        let prev_hosts = self.hosts.clone();
+        self.hosts.retain(|h| !id_set.contains(h.id.as_str()));
+        let removed = prev_hosts.len() - self.hosts.len();
+        if removed == 0 {
+            return Ok(0);
+        }
+        for host in &mut self.hosts {
+            if let Some(jump_id) = host.jump_host_id.as_deref() {
+                if id_set.contains(jump_id) {
+                    host.jump_host_id = None;
+                }
+            }
+        }
+        if let Err(err) = self.persist() {
+            self.hosts = prev_hosts;
+            return Err(err);
+        }
+        Ok(removed)
     }
 
     pub fn remember_fingerprint(&mut self, id: &str, fingerprint: &str) -> Result<bool, StoreError> {
