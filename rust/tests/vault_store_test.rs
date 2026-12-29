@@ -90,7 +90,13 @@ fn test_host_store_crud_and_cycle() {
     cyclic_h1.jump_host_id = Some(h2.id.clone());
     assert!(store.save(cyclic_h1).is_err());
 
+    assert!(store.remember_fingerprint(&h1.id, "first").unwrap());
+    assert!(store.remember_fingerprint(&h1.id, "other").is_err());
+    assert!(store.remember_fingerprint("missing", "other").is_err());
+
     // 删除测试
+    assert!(store.delete(&h1.id).is_err());
+    assert_eq!(store.list().len(), 2);
     assert!(store.delete(&h2.id).unwrap());
     assert_eq!(store.list().len(), 1);
 }
@@ -285,4 +291,19 @@ fn empty_history_and_bom_settings_remain_readable() {
     let settings = dir.path().join("settings.json");
     std::fs::write(&settings, "\u{feff}{\"theme\":\"light\",\"mcpPolicy\":\"paused\"}").unwrap();
     assert_eq!(SettingsStore::load(settings).unwrap().get().mcp_policy, "paused");
+}
+
+
+#[test]
+fn invalid_settings_never_grant_full_access() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("settings.json");
+    let mut settings = SettingsStore::load(&path).unwrap();
+    settings.apply_patch(&json!({"mcpPolicy":"paused"})).unwrap();
+    assert!(settings.apply_patch(&json!({"mcpPolicy":"invalid"})).is_err());
+    assert_eq!(settings.get().mcp_policy, "paused");
+    for value in [json!({"mcpPolicy":"invalid"}), json!({"fontFamily":"Bad;Font"})] {
+        std::fs::write(&path, value.to_string()).unwrap();
+        assert!(SettingsStore::load(&path).is_err());
+    }
 }

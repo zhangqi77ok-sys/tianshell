@@ -53,6 +53,22 @@ impl Snapshot {
         }
     }
 
+    /// 复查变化检测和重载之间的文件删除。
+    pub(crate) fn require_present(&self) -> io::Result<()> {
+        self.raw.as_ref().map(|_| ()).ok_or_else(|| io::Error::other(
+            "重载时配置已不存在，请恢复文件并重新打开工作台。"))
+    }
+
+    /// 权限读取方只在磁盘内容变化时重载，文件被移走不能回到默认授权。
+    pub(crate) fn changed_path(&self) -> io::Result<Option<PathBuf>> {
+        let current = read(&self.path)?;
+        if current == self.raw { return Ok(None); }
+        if current.is_none() {
+            return Err(io::Error::other("配置文件已被移走，请恢复文件并重新打开工作台。"));
+        }
+        Ok(Some(self.path.clone()))
+    }
+
     /// 只对从未落盘的文件使用默认值。
     pub(crate) fn previous<T: DeserializeOwned + Default>(&self) -> io::Result<T> {
         match &self.raw {

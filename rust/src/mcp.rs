@@ -402,6 +402,7 @@ impl McpHandler {
         if uri != "tianshell://overview" {
             return Err((-32602, format!("未知的资源 URI: {uri}，当前支持 tianshell://overview")));
         }
+        self.enforce_mcp_policy("workbench_overview", &json!({})).map_err(|err| (-32603, err))?;
         let mut overview = self.build_workbench_overview_json();
         let token = self.token.trim();
         let extra: Vec<&str> = if token.len() >= 8 { vec![token] } else { Vec::new() };
@@ -594,7 +595,7 @@ impl McpHandler {
         let mut hosts = lock(&self.hosts);
         for (id, fingerprint) in learned {
             if !fingerprint.is_empty() {
-                let _ = hosts.remember_fingerprint(&id, &fingerprint);
+                hosts.remember_fingerprint(&id, &fingerprint).map_err(|err| err.to_string())?;
             }
         }
         Ok(session)
@@ -899,12 +900,35 @@ impl McpHandler {
             return Vec::new();
         };
         let hosts = lock(&self.hosts);
-        crate::ssh::find_host_record(&hosts, &query)
-            .map(|h| h.tags.clone())
-            .unwrap_or_default()
+        let Ok(target) = crate::ssh::find_host_record(&hosts, &query) else { return Vec::new() };
+        let mut tags = target.tags.clone();
+        // 路由经由被禁止的跳板机也会访问该主机。无效链交由连接逻辑报告。
+        let mut hop = target.jump_host_id.as_deref();
+        for _ in 0..hosts.list().len() {
+            let Some(id) = hop else { break };
+            let Some(parent) = hosts.list().iter().find(|h| h.id == id) else { break };
+            if parent.tags.iter().any(|tag| tag.eq_ignore_ascii_case("ai:deny")) {
+                tags.push("ai:deny".into());
+                break;
+            }
+            hop = parent.jump_host_id.as_deref();
+        }
+        tags
     }
 
     pub(crate) fn enforce_mcp_policy(&self, name: &str, args: &Value) -> Result<(), String> {
+        // 即便是排队的批量任务也在执行前检查最新策略。锁不能跨库持有。
+        if let Some(settings) = &self.settings {
+            lock(settings).refresh().map_err(|err| format!("无法核实工作台策略，请检查设置文件。{err}"))?;
+        }
+        lock(&self.hosts).refresh().map_err(|err| format!("无法核实主机授权，请检查主机文件。{err}"))?;
+        if matches!(name, "open_terminal" | "start_command" | "run_command") {
+            if let Some(query) = args["host"].as_str().filter(|s| crate::terminal::is_local_host(Some(s))) {
+                if lock(&self.hosts).list().iter().any(|h| h.alias.eq_ignore_ascii_case(query.trim())) {
+                    return Err("主机别名与本机名称冲突。远端请指定主机 ID，本机请使用已打开的终端 ID 或仅指定 kind=local。".into());
+                }
+            }
+        }
         let (policy, block_dangerous) = self.mcp_policy_snapshot();
         if policy == "paused"
             && !matches!(
@@ -1211,6 +1235,69 @@ mod tests {
     use super::*;
     use crate::store::HostStore;
     use crate::vault::load_or_create_master_key;
+
+    #[test]
+    fn policy_is_reloaded_before_using_saved_permissions() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = load_or_create_master_key(&dir.path().join("vault.key")).unwrap();
+        let database = dir.path().join("hosts.json");
+        let settings = dir.path().join("settings.json");
+        let mut other = HostStore::load(&database, key).unwrap();
+        let mut handler = McpHandler::from_hosts(Arc::new(Mutex::new(HostStore::load(&database, key).unwrap())));
+        handler.settings = Some(Arc::new(Mutex::new(SettingsStore::load(&settings).unwrap())));
+        let gateway = other.save_draft(&json!({"alias":"gate","host":"localhost","username":"u",
+            "authType":"password","secret":"test","tags":["ai:deny"]})).unwrap();
+        other.save_draft(&json!({"alias":"target","host":"localhost","username":"u",
+            "authType":"password","secret":"test","jumpHostId":gateway.id})).unwrap();
+        for host in ["gate", "target"] {
+            let denied = handler.enforce_mcp_policy("sftp_list", &json!({"host":host}));
+            assert!(denied.unwrap_err().contains("ai:deny"));
+        }
+        SettingsStore::load(&settings).unwrap().apply_patch(&json!({"mcpPolicy":"paused"})).unwrap();
+        assert!(handler.enforce_mcp_policy("run_command", &json!({"host":"local"})).is_err());
+        std::fs::write(settings, "{").unwrap();
+        assert!(handler.enforce_mcp_policy("list_hosts", &json!({})).is_err());
+    }
+
+    #[test]
+    fn local_alias_requires_an_explicit_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = load_or_create_master_key(&dir.path().join("vault.key")).unwrap();
+        let mut store = HostStore::load(dir.path().join("hosts.json"), key).unwrap();
+        let saved = store.save_draft(&json!({"alias":"local","host":"example.invalid","username":"u",
+            "authType":"password","secret":"test"})).unwrap();
+        let handler = McpHandler::from_hosts(Arc::new(Mutex::new(store)));
+        assert!(handler.enforce_mcp_policy("run_command", &json!({"host":"local"})).is_err());
+        assert!(handler.enforce_mcp_policy("run_command", &json!({"host":saved.id})).is_ok());
+    }
+
+    #[test]
+    fn grouped_host_is_committed_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = load_or_create_master_key(&dir.path().join("vault.key")).unwrap();
+        let path = dir.path().join("hosts.json");
+        let store = HostStore::load(&path, key).unwrap();
+        let handler = McpHandler::from_hosts(Arc::new(Mutex::new(store)));
+        handler.tool_add_host(json!({"alias":"abc","host":"localhost","username":"user",
+            "password":"test","group":"first","test_connection":false})).unwrap();
+        let reloaded = HostStore::load(&path, key).unwrap();
+        assert_eq!(reloaded.list()[0].group_id.as_ref(), Some(&reloaded.list_groups()[0].id));
+        assert!(!path.with_added_extension("bak").exists(), "不能先写一份只有空组的中间文件");
+    }
+
+    #[test]
+    fn invalid_add_host_does_not_create_a_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = load_or_create_master_key(&dir.path().join("vault.key")).unwrap();
+        let path = dir.path().join("hosts.json");
+        let store = HostStore::load(&path, key).unwrap();
+        let handler = McpHandler::from_hosts(Arc::new(Mutex::new(store)));
+        let invalid = json!({"alias":"abc","host":"localhost","username":"u".repeat(160),
+            "password":"test","group":"unused","test_connection":false});
+        assert!(handler.tool_add_host(invalid).is_err());
+        assert!(lock(&handler.hosts).list_groups().is_empty());
+        assert!(HostStore::load(&path, key).unwrap().list_groups().is_empty());
+    }
 
     #[test]
     fn tool_contract_rejects_invalid_input_before_dispatch() {

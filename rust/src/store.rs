@@ -58,6 +58,16 @@ impl HostStore {
         })
     }
 
+    /// 独立客户端必须在使用授权和主机标签前确认持久化版本。
+    pub(crate) fn refresh(&mut self) -> Result<(), StoreError> {
+        if let Some(path) = self.file.changed_path()? {
+            let current = Self::load(path, self.key)?;
+            current.file.require_present()?;
+            *self = current;
+        }
+        Ok(())
+    }
+
     pub fn list(&self) -> &[HostRecord] {
         &self.hosts
     }
@@ -210,6 +220,41 @@ impl HostStore {
 
     /// 验证主机草稿并加密保存凭据。
     pub fn save_draft(&mut self, draft: &Value) -> Result<PublicHost, StoreError> {
+        let record = self.prepare_draft(draft)?;
+        Ok(self.save(record)?.to_public())
+    }
+
+    /// 预检指纹来自后端握手，不接受客户端直接写入。主机与新分组只提交一次。
+    pub(crate) fn save_import(&mut self, draft: &Value, group: Option<&str>, fingerprint: Option<String>)
+        -> Result<PublicHost, StoreError> {
+        let mut record = self.prepare_draft(draft)?;
+        record.fingerprint = fingerprint.filter(|fp| !fp.is_empty());
+        let previous_len = self.groups.len();
+        if let Some(name) = group {
+            record.group_id = Some(self.stage_group(name)?);
+        }
+        let result = self.save(record);
+        if result.is_err() {
+            self.groups.truncate(previous_len);
+        }
+        result.map(|h| h.to_public())
+    }
+
+    /// 在当前主机事务内解析已有分组或暂存新的顶层分组。
+    fn stage_group(&mut self, name: &str) -> Result<String, StoreError> {
+        if let Some(found) = self.groups.iter().find(|g| g.id == name || g.name.eq_ignore_ascii_case(name)) {
+            return Ok(found.id.clone());
+        }
+        let name = require_text(Some(&json!(name)), "分组名称", 48)?;
+        let id = Uuid::new_v4().to_string();
+        let order = i32::try_from(self.groups.len()).map_err(|_| StoreError::Invalid(
+            "分组数量超出范围，请整理已有分组。".into()))?;
+        self.groups.push(HostGroup { id: id.clone(), name, parent_id: None, order });
+        Ok(id)
+    }
+
+    /// 先校验并生成记录，避免后续失败时残留部分写入。
+    fn prepare_draft(&self, draft: &Value) -> Result<HostRecord, StoreError> {
         let id_opt = text_field(draft, "id");
         let existing = if let Some(id) = &id_opt {
             Some(
@@ -312,7 +357,7 @@ impl HostStore {
         if self.hosts.iter().any(|h| h.id != record.id && h.alias.eq_ignore_ascii_case(&record.alias)) {
             return Err(StoreError::DuplicateAlias(record.alias));
         }
-        Ok(self.save(record)?.to_public())
+        Ok(record)
     }
 
     pub fn set_notes(&mut self, query: &str, notes: Option<String>) -> Result<PublicHost, StoreError> {
@@ -341,15 +386,13 @@ impl HostStore {
     }
 
     pub fn delete(&mut self, id: &str) -> Result<bool, StoreError> {
+        if self.hosts.iter().any(|h| h.jump_host_id.as_deref() == Some(id)) {
+            return Err(StoreError::Invalid("还有主机使用这台跳板机，请先调整它们的跳板设置后再删除。".into()));
+        }
         let before = self.hosts.len();
         self.hosts.retain(|h| h.id != id);
         if self.hosts.len() == before {
             return Ok(false);
-        }
-        for host in &mut self.hosts {
-            if host.jump_host_id.as_deref() == Some(id) {
-                host.jump_host_id = None;
-            }
         }
         self.persist()?;
         Ok(true)
@@ -357,24 +400,19 @@ impl HostStore {
 
     pub fn remember_fingerprint(&mut self, id: &str, fingerprint: &str) -> Result<bool, StoreError> {
         if fingerprint.is_empty() {
-            return Ok(false);
+            return Err(StoreError::Invalid("服务器未提供有效指纹，请检查连接。".into()));
         }
-        let should_write = {
-            let Some(host) = self.hosts.iter_mut().find(|h| h.id == id) else {
-                return Ok(false);
-            };
-            match &host.fingerprint {
-                Some(existing) if !existing.is_empty() => return Ok(existing == fingerprint),
-                _ => {
-                    host.fingerprint = Some(fingerprint.to_string());
-                    host.updated_at = iso_now();
-                    true
-                }
+        let host = self.hosts.iter_mut().find(|h| h.id == id)
+            .ok_or_else(|| StoreError::HostNotFound(id.to_string()))?;
+        if let Some(existing) = host.fingerprint.as_deref().filter(|v| !v.is_empty()) {
+            if existing != fingerprint {
+                return Err(StoreError::Invalid("连接指纹与已保存记录不一致，已停止连接。请核对服务器身份。".into()));
             }
-        };
-        if should_write {
-            self.persist()?;
+            return Ok(true);
         }
+        host.fingerprint = Some(fingerprint.to_string());
+        host.updated_at = iso_now();
+        self.persist()?;
         Ok(true)
     }
 
@@ -394,7 +432,9 @@ impl HostStore {
                 return Err(StoreError::CycleDetected(target_id.to_string()));
             }
             guard += 1;
-            curr = self.hosts.iter().find(|h| h.id == cid).and_then(|h| h.jump_host_id.as_deref());
+            let jump = self.hosts.iter().find(|h| h.id == cid)
+                .ok_or_else(|| StoreError::Invalid("跳板机已不存在，请重新选择后保存。".into()))?;
+            curr = jump.jump_host_id.as_deref();
         }
         Ok(())
     }
@@ -497,8 +537,18 @@ impl SettingsStore {
     pub fn load(path: impl Into<PathBuf>) -> Result<Self, StoreError> {
         let p: PathBuf = path.into();
         let (file, settings) = Snapshot::load(p, false)?;
-        let settings = normalize_settings(settings);
+        let settings = normalize_settings(settings)?;
         Ok(Self { file, settings })
+    }
+
+    /// 外部更新策略时重新解析，损坏或删除时禁止继续沿用旧值。
+    pub(crate) fn refresh(&mut self) -> Result<(), StoreError> {
+        if let Some(path) = self.file.changed_path()? {
+            let current = Self::load(path)?;
+            current.file.require_present()?;
+            *self = current;
+        }
+        Ok(())
     }
 
     pub fn get(&self) -> &AppSettings {
@@ -506,7 +556,7 @@ impl SettingsStore {
     }
 
     pub fn update(&mut self, settings: AppSettings) -> Result<AppSettings, StoreError> {
-        let next = normalize_settings(settings);
+        let next = normalize_settings(settings)?;
         self.file.commit(&next)?;
         self.settings = next;
         Ok(self.settings.clone())
@@ -643,7 +693,7 @@ impl TunnelStore {
     }
 }
 
-fn normalize_settings(mut settings: AppSettings) -> AppSettings {
+fn normalize_settings(mut settings: AppSettings) -> Result<AppSettings, StoreError> {
     if settings.theme != "light" {
         settings.theme = "dark".into();
     }
@@ -651,20 +701,19 @@ fn normalize_settings(mut settings: AppSettings) -> AppSettings {
         settings.font_size = 14;
     }
     let font_family = settings.font_family.trim().to_string();
-    settings.font_family = if has_invalid_font_chars(&font_family) || font_family.chars().count() > 200 {
-        String::new()
-    } else {
-        font_family
-    };
+    if has_invalid_font_chars(&font_family) || font_family.chars().count() > 200 {
+        return Err(StoreError::Invalid("字体名称无效，请检查设置中的字体名称或清空该字段。".into()));
+    }
+    settings.font_family = font_family;
     if !(1000..=10_000).contains(&settings.monitor_interval_ms) {
         settings.monitor_interval_ms = 2500;
     }
     if !matches!(settings.mcp_policy.as_str(), "full" | "readonly" | "paused") {
-        settings.mcp_policy = "full".into();
+        return Err(StoreError::Invalid("无法识别 MCP 权限策略，请选择 full、readonly 或 paused。".into()));
     }
     settings.download_dir = settings.download_dir.trim().to_string();
     settings.ignored_update_version = crate::util::normalize_version(&settings.ignored_update_version);
-    settings
+    Ok(settings)
 }
 
 fn has_invalid_font_chars(value: &str) -> bool {

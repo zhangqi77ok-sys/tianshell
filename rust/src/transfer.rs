@@ -136,7 +136,7 @@ impl TransferPool {
         if !learned.is_empty() {
             let mut guard = lock(hosts);
             for (id, fp) in learned {
-                let _ = guard.remember_fingerprint(&id, &fp);
+                guard.remember_fingerprint(&id, &fp).map_err(|err| err.to_string())?;
             }
         }
         Ok(session)

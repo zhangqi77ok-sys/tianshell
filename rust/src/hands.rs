@@ -592,7 +592,6 @@ impl McpHandler {
             if has_readonly_match(&hosts, &host, port) {
                 inherit_readonly = true;
             }
-            let group_id = resolve_or_create_group(&mut hosts, group_query.as_deref())?;
             let tags = merge_host_tags(raw_tags, inherit_readonly);
             let mut draft = json!({
                 "alias": alias,
@@ -606,20 +605,13 @@ impl McpHandler {
             if let Some(phrase) = passphrase {
                 draft["passphrase"] = json!(phrase);
             }
-            if let Some(gid) = group_id {
-                draft["groupId"] = json!(gid);
-            }
             if let Some(jid) = jump_id {
                 draft["jumpHostId"] = json!(jid);
             }
             if let Some(note) = notes {
                 draft["notes"] = json!(note);
             }
-            let public = hosts.save_draft(&draft).map_err(|err| err.to_string())?;
-            if let Some(fp) = learned_fp.filter(|s| !s.is_empty()) {
-                let _ = hosts.remember_fingerprint(&public.id, &fp);
-            }
-            public
+            hosts.save_import(&draft, group_query.as_deref(), learned_fp).map_err(|err| err.to_string())?
         };
 
         if let Some(hub) = &self.terminals {
@@ -780,7 +772,7 @@ impl McpHandler {
                 if !learned.is_empty() {
                     let mut guard = crate::util::lock(&dial_hosts);
                     for (id, fp) in learned {
-                        let _ = guard.remember_fingerprint(&id, &fp);
+                        guard.remember_fingerprint(&id, &fp).map_err(|err| err.to_string())?;
                     }
                 }
                 Ok(extra)
@@ -1193,7 +1185,7 @@ impl McpHandler {
             let mut hosts = lock(&self.hosts);
             for (id, fingerprint) in &learned {
                 if !fingerprint.is_empty() {
-                    let _ = hosts.remember_fingerprint(id, fingerprint);
+                    hosts.remember_fingerprint(id, fingerprint).map_err(|err| err.to_string())?;
                 }
             }
         }
@@ -1884,23 +1876,6 @@ fn resolve_safe_jump_host(
         Vec::new()
     };
     Ok((Some(jump.id.clone()), chain))
-}
-
-fn resolve_or_create_group(hosts: &mut crate::store::HostStore, query: Option<&str>) -> Result<Option<String>, String> {
-    let Some(name) = query.map(str::trim).filter(|s| !s.is_empty()) else {
-        return Ok(None);
-    };
-    if let Some(found) = hosts
-        .list_groups_sorted()
-        .into_iter()
-        .find(|g| g.id == name || g.name.eq_ignore_ascii_case(name))
-    {
-        return Ok(Some(found.id));
-    }
-    let created = hosts
-        .save_group_draft(&json!({ "name": name }))
-        .map_err(|err| err.to_string())?;
-    Ok(Some(created.id))
 }
 
 fn merge_host_tags(raw: Vec<String>, inherit_readonly: bool) -> Vec<String> {

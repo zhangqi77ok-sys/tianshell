@@ -385,8 +385,11 @@ impl SessionHub {
         let (side_session, learned_side) = side_result.map_err(|err| {
             format!("监控和 SFTP 连接失败: {err}。这一步和终端分开登录；失败时不会打开只有一半功能的标签。")
         })?;
-        remember_fingerprints(hosts, &learned);
-        remember_fingerprints(hosts, &learned_side);
+        // 首次连接也要确保终端和文件通道看到的是相同的主机身份。
+        if learned != learned_side {
+            return Err("终端与文件通道收到的主机指纹不同，请核对服务器身份后再连接。".into());
+        }
+        remember_fingerprints(hosts, &learned)?;
 
         let cols = clamp_cols(cols, 80);
         let rows = clamp_rows(rows, 24);
@@ -398,7 +401,7 @@ impl SessionHub {
             let rec = guard.list().iter().find(|h| h.id == leaf.id || h.id == host_id).cloned();
             if let Some(r) = rec {
                 if r.tags.iter().any(|t| t.eq_ignore_ascii_case("fish"))
-                    || r.notes.as_deref().map(|n| n.contains("shell=fish") || n.contains("fish")).unwrap_or(false)
+                    || r.notes.as_deref().is_some_and(fish_note)
                 {
                     ShellKind::Fish
                 } else {
@@ -919,6 +922,20 @@ pub(crate) fn clamp_rows(value: u32, fallback: u32) -> u32 {
     if value < 5 { fb } else { value.min(256) }
 }
 
+/// 只认明确的 shell 提示。
+fn fish_note(note: &str) -> bool {
+    note.trim().eq_ignore_ascii_case("fish")
+        || note.split_whitespace().any(|word| word.eq_ignore_ascii_case("shell=fish"))
+}
+
+#[test]
+fn shell_notes_only_use_explicit_markers() {
+    assert!(!fish_note("fishery application"));
+    assert!(fish_note("fish"));
+    assert!(fish_note("host shell=fish"));
+    assert!(!fish_note("shell=fishery"));
+}
+
 fn command_nonce() -> String {
     Uuid::new_v4().simple().to_string().chars().take(8).collect()
 }
@@ -1009,13 +1026,14 @@ fn apply_terminal_output(raw: &str, hub: &SessionHub) {
     }
 }
 
-fn remember_fingerprints(hosts: &Arc<Mutex<HostStore>>, learned: &[(String, String)]) {
+fn remember_fingerprints(hosts: &Arc<Mutex<HostStore>>, learned: &[(String, String)]) -> Result<(), String> {
     let mut guard = lock(hosts);
     for (id, fingerprint) in learned {
         if !fingerprint.is_empty() {
-            let _ = guard.remember_fingerprint(id, fingerprint);
+            guard.remember_fingerprint(id, fingerprint).map_err(|err| err.to_string())?;
         }
     }
+    Ok(())
 }
 
 fn open_shell(session: &Session, cols: u32, rows: u32) -> Result<ssh2::Channel, String> {
