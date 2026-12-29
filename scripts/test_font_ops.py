@@ -71,6 +71,64 @@ class FontAndOps(unittest.TestCase):
         ], cwd=ROOT).decode("utf-8")
         self.page.add_script_tag(content=source)
 
+    def test_host_selection_tracks_visible_rows(self):
+        """筛选和折叠后，批量操作只包含可见主机。"""
+        groups = [self.api.post("/api/groups", data={"name": name}).json()["data"]["id"]
+                  for name in ["left", "right"]]
+        for i, alias in enumerate(["alpha", "beta", "gamma"]):
+            self.api.post("/api/hosts", data=dict(
+                alias=alias, host=f"host-{i}.invalid", username="tester",
+                authType="password", secret="fixture", groupId=groups[int(i == 2)]))
+        page = self.page
+        page.goto(self.url)
+        rows = page.locator("#host-tree .host-item")
+        expect(rows).to_have_count(3)
+        rows.first.locator(".host-alias").click()
+        page.keyboard.press("Control+a")
+        expect(page.locator("#host-selection-count")).to_have_text("已选 3 台")
+        page.fill("#filter", "alpha")
+        expect(rows).to_have_count(1)
+        expect(page.locator("#host-selection-bar")).to_be_hidden(timeout=1200)
+        page.fill("#filter", "")
+        expect(page.locator(".host-item.selected")).to_have_count(1)
+        rows.nth(1).locator(".host-alias").click(modifiers=["Control"])
+        expect(page.locator("#host-selection-count")).to_have_text("已选 2 台")
+        rows.first.locator(".host-alias").click(button="right")
+        menu = page.locator("#host-tree-context-menu")
+        expect(menu).to_be_visible()
+        page.keyboard.press("Escape")
+        expect(menu).to_be_hidden()
+        rows.first.locator(".host-alias").click()
+        rows.nth(1).locator(".host-alias").click(modifiers=["Shift"])
+        expect(page.locator("#host-selection-count")).to_have_text("已选 2 台")
+        page.locator(f'[data-group-id="{groups[0]}"] .group-toggle').first.click()
+        expect(rows).to_have_count(1)
+        expect(page.locator("#host-selection-bar")).to_be_hidden()
+
+        self.check_tree_drag(groups, rows)
+
+    def check_tree_drag(self, groups, rows):
+        """框选后批量移动，再拖动整个分组，刷新确认服务端层级。"""
+        page = self.page
+        left, right = [page.locator(f'section[data-group-id="{gid}"]') for gid in groups]
+        left.locator(".group-toggle").first.click()
+        expect(rows).to_have_count(3)
+        page.click("#host-box-select-toggle")
+        a, b = [rows.nth(i).bounding_box() for i in (0, 1)]
+        page.mouse.move(a["x"] + 10, a["y"] + 10)
+        page.mouse.down()
+        page.mouse.move(b["x"] + 45, b["y"] + 25, steps=8)
+        page.mouse.up()
+        expect(page.locator(".host-item.selected")).to_have_count(2)
+        page.click("#host-box-select-toggle")
+        rows.first.locator(".host-alias").drag_to(right.locator(".group-title-text"))
+        expect(right.locator(".host-item")).to_have_count(3)
+        right.locator(".group-title-text").drag_to(left.locator(".group-title-text"))
+        nested = left.locator(f'section[data-group-id="{groups[1]}"]')
+        expect(nested.locator(".host-item")).to_have_count(3)
+        page.reload()
+        expect(nested.locator(".host-item")).to_have_count(3)
+
     def test_filter_coalesces_burst(self):
         """模拟连续键入，最后一次输入只触发一轮过滤。"""
         self.load_file_panel()

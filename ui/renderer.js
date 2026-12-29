@@ -6999,12 +6999,6 @@ WARNING: This link could potentially be dangerous`)) {
       this.activeGroupDrop = null;
       this.visibleHostIds = [];
       const validHostIds = new Set(this.hosts.map((h) => h.id));
-      for (const id of Array.from(this.selectedHostIds)) {
-        if (!validHostIds.has(id)) this.selectedHostIds.delete(id);
-      }
-      if (this.selectionAnchorId && !validHostIds.has(this.selectionAnchorId)) {
-        this.selectionAnchorId = null;
-      }
       const canDragHost = this.groups.length > 0;
       this.draggingHostIds = canDragHost ? this.draggingHostIds.filter((id) => validHostIds.has(id)) : [];
       const { roots, byId } = buildGroupTree(this.groups);
@@ -7019,7 +7013,7 @@ WARNING: This link could potentially be dangerous`)) {
         note.className = "tree-empty";
         note.textContent = "\u8FD8\u6CA1\u6709\u4E3B\u673A\u3002\u7528\u300C+ \u4E3B\u673A\u300D\u6DFB\u52A0\uFF0C\u5217\u8868\u4F1A\u8DDF\u7740\u53D8\u3002";
         tree.appendChild(note);
-        this.syncSelectionDom();
+        this.applySelection([], null);
         return;
       }
       const activeIds = this.deps.getActiveHostIds?.() ?? /* @__PURE__ */ new Set();
@@ -7138,7 +7132,14 @@ WARNING: This link could potentially be dangerous`)) {
         note.textContent = `\u6CA1\u6709\u5339\u914D\u300C${q}\u300D\u7684\u4E3B\u673A\u3002`;
         tree.appendChild(note);
       }
-      this.syncSelectionDom();
+      const visible = new Set(this.visibleHostIds);
+      const selected = Array.from(this.selectedHostIds).filter((id) => visible.has(id));
+      const anchor = this.selectionAnchorId && visible.has(this.selectionAnchorId) ? this.selectionAnchorId : null;
+      if (selected.length !== this.selectedHostIds.size || anchor !== this.selectionAnchorId) {
+        this.applySelection(selected, anchor);
+      } else {
+        this.syncSelectionDom();
+      }
     }
     buildGroupHeader(meta) {
       const key = meta.id ?? UNGROUP_KEY;

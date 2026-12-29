@@ -189,13 +189,6 @@ export class HostTreeController {
     this.visibleHostIds = [];
 
     const validHostIds = new Set(this.hosts.map((h) => h.id));
-    for (const id of Array.from(this.selectedHostIds)) {
-      if (!validHostIds.has(id)) this.selectedHostIds.delete(id);
-    }
-    if (this.selectionAnchorId && !validHostIds.has(this.selectionAnchorId)) {
-      this.selectionAnchorId = null;
-    }
-
     const canDragHost = this.groups.length > 0;
     this.draggingHostIds = canDragHost ? this.draggingHostIds.filter((id) => validHostIds.has(id)) : [];
     const { roots, byId } = buildGroupTree(this.groups);
@@ -211,7 +204,7 @@ export class HostTreeController {
       note.className = 'tree-empty';
       note.textContent = '还没有主机。用「+ 主机」添加，列表会跟着变。';
       tree.appendChild(note);
-      this.syncSelectionDom();
+      this.applySelection([], null);
       return;
     }
 
@@ -344,7 +337,15 @@ export class HostTreeController {
       note.textContent = `没有匹配「${q}」的主机。`;
       tree.appendChild(note);
     }
-    this.syncSelectionDom();
+    // 筛选、折叠或刷新后，批量连接与删除不可包含已经看不到的主机。
+    const visible = new Set(this.visibleHostIds);
+    const selected = Array.from(this.selectedHostIds).filter((id) => visible.has(id));
+    const anchor = this.selectionAnchorId && visible.has(this.selectionAnchorId) ? this.selectionAnchorId : null;
+    if (selected.length !== this.selectedHostIds.size || anchor !== this.selectionAnchorId) {
+      this.applySelection(selected, anchor);
+    } else {
+      this.syncSelectionDom();
+    }
   }
 
   private buildGroupHeader(meta: {
