@@ -172,6 +172,7 @@ pub(crate) fn pool_key_for_chain(chain: &[SshTarget]) -> String {
 }
 
 mod sudo;
+mod contract;
 
 pub fn tool_names() -> &'static [&'static str] {
     &[
@@ -358,13 +359,16 @@ impl McpHandler {
             "initialize" => Ok(self.handle_initialize(req.params.as_ref())),
             "tools/list" => Ok(self.handle_tools_list()),
             "tools/call" => {
-                let params = req.params.unwrap_or_else(|| json!({}));
+                let mut params = req.params.unwrap_or_else(|| json!({}));
                 let grant = params["name"] == "read_host_credentials";
-                // 只有授权工具成功返回的固定字段可含明文，错误与其他工具仍统一脱敏。
-                Ok(match self.handle_tools_call(params) {
-                    Ok(value) if grant => value,
-                    Ok(value) => self.scrub_tool(value),
-                    Err(message) => tool_text(self.scrub(&message), true),
+                Ok(match contract::validate(self.catalog(), &mut params) {
+                    Err(message) => contract::response(tool_text(self.scrub(&message), true), true),
+                    Ok(()) => match self.handle_tools_call(params) {
+                        // 明文授权仍仅由原有专用接口处理，不在结构化结果中复制凭据。
+                        Ok(value) if grant => value,
+                        Ok(value) => contract::response(self.scrub_tool(value), false),
+                        Err(message) => contract::response(tool_text(self.scrub(&message), true), false),
+                    }
                 })
             }
             "ping" | "logging/setLevel" | "notifications/initialized" => Ok(json!({})),
@@ -459,7 +463,13 @@ impl McpHandler {
     }
 
     fn handle_tools_list(&self) -> Value {
-        json!({
+        self.catalog().clone()
+    }
+
+    /// 目录不含工作台数据，避免每次参数验证重复生成全部工具描述。
+    fn catalog(&self) -> &'static Value {
+        static CATALOG: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
+        CATALOG.get_or_init(|| json!({
             "tools": [
                 tool_def("workbench_overview", "【推荐首调】一次性返回工作台全景状态：当前 mcpPolicy、已打开终端（含 cwd/忙碌态）、公开主机列表（含分组/标签/备注，零凭据）、项目绑定与活跃隧道，1 跳掌握现场。One-shot overview of policy, open tabs, saved hosts, bindings, and active tunnels.", json!({"type": "object", "properties": {}}), json!([])),
                 tool_def("list_hosts", "列出本机保存的 SSH 主机（含分组与跳板机关联，不含密码私钥）。List saved SSH hosts without secrets.", json!({"type": "object", "properties": {}}), json!([])),
@@ -467,7 +477,7 @@ impl McpHandler {
                     "type":"object", "properties":{"host":{"type":"string","description":"已授权的主机 ID 或唯一别名"}},
                     "required":["host"],"additionalProperties":false
                 }), json!(["host"])),
-                tool_def("sudo_run", "用主机保存的凭据自动提权执行单条非交互命令。独立通道，不改变当前终端，验证可传 true，禁止在参数中输入密码。", json!({
+                tool_def("sudo_run", "用主机保存的凭据自动提权执行单条非交互命令。独立通道，不改变当前终端，禁止在参数中输入密码。", json!({
                     "type":"object","properties":{
                         "host":{"type":"string","description":"目标主机 ID 或别名"},
                         "command":{"type":"string","description":"不带 sudo 前缀的非交互 shell 命令，如 id -u"}
@@ -856,7 +866,7 @@ impl McpHandler {
                     "required": ["host"]
                 }), json!(["host"]))
             ]
-        })
+        }))
     }
 
     fn handle_tools_call(&self, params: Value) -> Result<Value, String> {
@@ -1265,7 +1275,13 @@ impl McpHandler {
             .and_then(|v| v.as_str())
             .map(|s| !s.trim().is_empty())
             .unwrap_or(false);
-        if !has_host {
+        if has_host {
+            let hosts = lock(&self.hosts);
+            let host = crate::ssh::find_host_record(&hosts, obj["host"].as_str().unwrap_or_default())?;
+            if host.id != binding.host_id {
+                return Err("指定主机与项目绑定不一致，请检查目标主机。".into());
+            }
+        } else {
             obj.insert("host".into(), json!(binding.host_id));
         }
         apply_binding_paths(tool_name, obj, &binding)?;
@@ -1306,7 +1322,7 @@ impl McpHandler {
             .unwrap_or_default()
     }
 
-    fn enforce_mcp_policy(&self, name: &str, args: &Value) -> Result<(), String> {
+    pub(crate) fn enforce_mcp_policy(&self, name: &str, args: &Value) -> Result<(), String> {
         let (policy, block_dangerous) = self.mcp_policy_snapshot();
         if policy == "paused"
             && !matches!(
@@ -1362,11 +1378,15 @@ fn find_binding_match(
     query: &str,
 ) -> Result<crate::bindings::ProjectBinding, String> {
     let norm_query = normalize_binding_path(query);
-    if let Some(found) = bindings.iter().find(|b| {
-        b.id == query
-            || b.name.eq_ignore_ascii_case(query)
-            || normalize_binding_path(&b.local_path) == norm_query
-    }) {
+    if let Some(exact) = bindings.iter().find(|b| b.id == query) {
+        return Ok(exact.clone());
+    }
+    let mut matches = bindings.iter().filter(|b| b.name.eq_ignore_ascii_case(query)
+        || normalize_binding_path(&b.local_path) == norm_query);
+    if let Some(found) = matches.next() {
+        if matches.next().is_some() {
+            return Err("找到多个项目绑定，请改用唯一绑定 ID。".into());
+        }
         return Ok(found.clone());
     }
     let names: Vec<&str> = bindings.iter().map(|b| b.name.as_str()).collect();
@@ -1379,7 +1399,7 @@ fn find_binding_match(
 fn normalize_binding_path(raw: &str) -> String {
     let unified = raw.trim().replace('\\', "/");
     let trimmed = unified.trim_end_matches('/');
-    trimmed.to_ascii_lowercase()
+    if cfg!(windows) { trimmed.to_ascii_lowercase() } else { trimmed.to_string() }
 }
 
 fn join_binding_remote(base: &str, rel: &str) -> Result<String, String> {
@@ -1551,7 +1571,7 @@ fn tool_annotations(name: &str) -> Value {
     let idempotent = read_only
         || matches!(
             name,
-            "sftp_mkdir" | "sftp_chmod" | "set_host_note" | "save_snippet" | "save_binding"
+            "sftp_mkdir" | "sftp_chmod" | "set_host_note"
         );
     json!({
         "readOnlyHint": read_only,
@@ -1565,7 +1585,7 @@ fn tool_def(name: &str, description: &str, schema: Value, _required: Value) -> V
     json!({
         "name": name,
         "description": description,
-        "inputSchema": schema,
+        "inputSchema": contract::schema(name, schema),
         "annotations": tool_annotations(name)
     })
 }
@@ -1615,6 +1635,32 @@ mod tests {
     use super::*;
     use crate::store::HostStore;
     use crate::vault::load_or_create_master_key;
+
+    #[test]
+    fn tool_contract_rejects_invalid_input_before_dispatch() {
+        let handler = test_handler();
+        for args in [json!({"timeout_sec":5}), json!({"wait":"false"}), json!({"timeout_seconds":0})] {
+            let request = json!({"id":1,"method":"tools/call","jsonrpc":"2.0",
+                "params":{"name":"run_command","arguments":args}});
+            let result = handler.handle_request(serde_json::from_value(request).unwrap()).unwrap();
+            assert_eq!(result["result"]["structuredContent"]["error"]["code"], "INVALID_ARGUMENT");
+        }
+    }
+
+    #[test]
+    fn advertised_tools_match_documentation_and_effects() {
+        let listed = test_handler().handle_tools_list();
+        let tools = listed["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), tool_names().len());
+        for name in tool_names() {
+            let spec = tools.iter().find(|t| t["name"] == *name).unwrap();
+            assert_eq!(spec["inputSchema"]["additionalProperties"], false, "{name}");
+            assert!(include_str!("../../docs/mcp.md").contains(&format!("`{name}`")), "{name}");
+            if matches!(*name, "save_binding" | "save_snippet") {
+                assert_eq!(spec["annotations"]["idempotentHint"], false);
+            }
+        }
+    }
 
     fn test_handler() -> McpHandler {
         let dir = tempfile::tempdir().unwrap();
@@ -1789,6 +1835,14 @@ mod tests {
             .unwrap();
         let handler = McpHandler::from_hosts(Arc::new(Mutex::new(store)));
 
+        let denied_id = lock(&handler.hosts).list()[0].id.clone();
+        handler.history.record(crate::history::HistoryDraft {
+            host_id: Some(denied_id), alias: Some("prod-db".into()), command: "echo hidden".into(),
+            session_id: None, session_kind: "ssh".into(), cwd: None, exit_code: None,
+            ok: None, source: "test".into(),
+        });
+        let history = handler.tool_search_history(json!({})).unwrap();
+        assert!(!history["content"][0]["text"].as_str().unwrap().contains("echo hidden"));
         let deny_err = handler
             .handle_tools_call(json!({"name": "sftp_read", "arguments": {"host": "prod-db", "path": "/etc/hosts"}}))
             .unwrap_err();

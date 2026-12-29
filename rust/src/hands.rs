@@ -215,7 +215,15 @@ impl McpHandler {
         let query = text_arg(&args, "query").or_else(|| text_arg(&args, "q"));
         let host = text_arg(&args, "host");
         let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(50) as usize;
-        let rows = self.history.search(query.as_deref(), host.as_deref(), limit);
+        let mut rows = self.history.search(query.as_deref(), host.as_deref(), limit);
+        // 全局搜索也要根据每条记录的真实主机判断访问权限。
+        let hosts = lock(&self.hosts);
+        rows.retain(|row| match row.host_id.as_ref() {
+            Some(id) => hosts.list().iter().any(|h| h.id == *id
+                && !h.tags.iter().any(|tag| tag.eq_ignore_ascii_case("ai:deny"))),
+            None => row.session_kind == "local",
+        });
+        drop(hosts);
         Ok(tool_text(json_text(&json!({"entries": rows})), false))
     }
 
@@ -263,6 +271,7 @@ impl McpHandler {
         if let Some(map) = args.as_object_mut() {
             map.insert("command".into(), json!(command));
         }
+        self.enforce_mcp_policy("run_command", &args)?;
         let mut value = self.tool_run_command(args)?;
         if let Some(text) = value.pointer("/content/0/text").and_then(|v| v.as_str()) {
             if let Ok(mut body) = serde_json::from_str::<Value>(text) {
@@ -363,6 +372,7 @@ impl McpHandler {
             let rules = lock(rules);
             find_rule(rules.list(), &args)?.clone()
         };
+        self.enforce_mcp_policy("start_tunnel", &json!({"host":rule.host_id}))?;
         let chain = {
             let hosts = lock(&self.hosts);
             resolve_targets(&hosts, &rule.host_id)?
@@ -381,6 +391,7 @@ impl McpHandler {
             let rules = lock(rules);
             find_rule(rules.list(), &args)?.clone()
         };
+        self.enforce_mcp_policy("stop_tunnel", &json!({"host":rule.host_id}))?;
         tunnels.stop(&rule.id);
         Ok(tool_text(json_text(&json!({"id": rule.id, "active": false})), false))
     }
@@ -985,6 +996,9 @@ impl McpHandler {
     }
 
     fn exec_batch_one(&self, rec: &HostRecord, composed: &str, timeout_secs: u64) -> Value {
+        if let Err(err) = self.enforce_mcp_policy("batch_run", &json!({"host":rec.id, "command":composed})) {
+            return json!({"hostId":rec.id,"alias":rec.alias,"status":"blocked","error":err});
+        }
         if rec.tags.iter().any(|t| t.eq_ignore_ascii_case("ai:deny")) {
             return json!({
                 "hostId": rec.id, "alias": rec.alias, "host": rec.host,

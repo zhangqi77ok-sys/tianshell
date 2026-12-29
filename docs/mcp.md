@@ -256,7 +256,7 @@ TianShell 是会话和记忆，不是一个用完就丢掉的 SSH 客户端。�
 
 ### 文件
 
-`sftp_list`、`sftp_mkdir`、`sftp_read`、`sftp_write`、`sftp_download`、`sftp_upload` 都另开一条 SSH。它们不进入交互终端那条 libssh2 线程。工作台标签里的目录刷新、传输和监控走该标签的第二条连接，同样不进终端线程。MCP 的文件工具这次仍各自登录，不改成复用标签上的连接。
+短文件操作可以复用已打开标签的 SSH 侧通道，其他操作会借用连接池或建立独立连接。文件读写不占用终端输入线程。大文件优先使用 `sftp_transfer`，避免把整个文件编码到对话里。
 
 | 工具 | 参数 | 限制 |
 | --- | --- | --- |
@@ -264,10 +264,10 @@ TianShell 是会话和记忆，不是一个用完就丢掉的 SSH 客户端。�
 | `sftp_mkdir` | `host`，`path` | 拒绝空路径和 `/` |
 | `sftp_read` | `host`，`path`，可选 `max_bytes` | 只读普通文件。管道、设备和套接字会拒绝。UTF-8，默认 131072，最大 262144。含 NUL、不是 UTF-8，或是私钥内容时会拒绝，不会返回替换字符 |
 | `sftp_write` | `host`，`path`，`content` | 覆盖 UTF-8，上限 512KB |
-| `sftp_download` | `host`，`path`，可选 `max_bytes` | 只读普通文件。返回 base64，最大 256KB。拒绝私钥 |
-| `sftp_upload` | `host`，`path`，`content_base64` | 解码后上限 512KB。拒绝私钥。响应里不回显内容 |
+| `sftp_download` | `host`，`path`，可选 `max_bytes` | 只读普通文件。返回 base64，建议显式传入正数 `max_bytes`。拒绝私钥 |
+| `sftp_upload` | `host`，`path`，`content_base64` | 内容使用 base64 编码。拒绝私钥。响应里不回显内容 |
 
-`system_metrics` 也是另开一条连接做一次采样（CPU、内存、Swap、磁盘、网卡、Top 进程），CPU 和网卡速率仍用两次采样夹大约 200ms。界面标签上的监控走该标签的第二条 SSH：每次只跑一遍探针，用上一拍的差值算 CPU 和网卡速率，不在终端线程上等待。
+`system_metrics` 使用 SSH 侧通道、复用连接或新连接采样（CPU、内存、Swap、磁盘、网卡、Top 进程），CPU 和网卡速率仍用两次采样夹大约 200ms。界面标签上的监控走该标签的第二条 SSH：每次只跑一遍探针，用上一拍的差值算 CPU 和网卡速率，不在终端线程上等待。
 
 ### 清单，不含机密
 
@@ -321,3 +321,20 @@ Typical loop: `list_hosts` → `list_terminal_sessions` or `open_terminal` → `
 `start_command`, `poll_command`, and `cancel_command` run on an open tab so a long job does not block the client. An interactive tab keeps the shell on its own SSH session. The workbench SFTP pane and the metrics probe use a second silent login, so a listing, a transfer, or a probe does not block typing. MCP file tools (`sftp_list`, `sftp_read`, `sftp_write`, `sftp_download`, `sftp_upload`, `sftp_mkdir`) still open their own SSH login. Private keys, passwords, passphrases, and the MCP token are omitted from tool results and from `command-history.json`.
 
 Interactive history stores the line TianShell submitted. On Windows ConPTY, line editing that happens only inside the console host is not reconstructed. Host notes (`set_host_note`) and project bindings (`list_bindings`) are shared memory for ports, service names, and which local directory belongs on which remote path. Creating a host that needs a password or private key stays in the workbench UI.
+
+
+## 工具调用与结果确认
+
+已有客户端可以继续读取 `content`。普通工具还提供 `structuredContent`，其中 `ok` 表示工具调用状态，远程命令是否成功仍需检查退出码。参数错误返回 `INVALID_ARGUMENT`。结果未确认时请先查询任务或检查目标状态，避免重复写入。取消请求发出后仍应检查任务是否结束。
+
+| 工具 | 使用场景 |
+| --- | --- |
+| `probe_host` | 获取主机环境画像，必要时通过 refresh 刷新 |
+| `sudo_run` | 用已保存且已授权的凭据执行非交互提权命令，无需先读取密码 |
+| `read_host_credentials` | 仅在用户明确要求且桌面端已授权时读取单台主机凭据，返回保持原格式 |
+| `open_ephemeral_tunnel` | 为指定主机和远端端口建立临时隧道 |
+| `close_ephemeral_tunnel` | 使用隧道 ID 关闭临时隧道 |
+| `sftp_stat` | 获取单个远端路径的属性 |
+| `sftp_rename` | 使用 old_path 和 new_path 移动或重命名 |
+| `sftp_chmod` | 使用八进制字符串 mode 指定文件权限 |
+| `sftp_delete` | 删除已确认的路径，递归操作需明确指定 recursive |
