@@ -806,7 +806,9 @@ async fn sftp_read(_auth: Authed, State(state): State<AppState>, IdPath(id): IdP
 
 async fn sftp_write(_auth: Authed, State(state): State<AppState>, IdPath(id): IdPath<String>, Json(body): Json<Value>) -> Response {
     let path = body.get("path").and_then(|v| v.as_str()).unwrap_or("").to_string();
-    let content = body.get("content").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let Some(content) = body.get("content").and_then(Value::as_str).map(str::to_owned) else {
+        return json_err(StatusCode::BAD_REQUEST, "请提供文本字段 content，清空文件时请明确传入空字符串。");
+    };
     match block(move || {
         with_ssh(&state, &id, move |session| {
             sftp::write_text(session, &path, &content).map_err(|err| err.to_string())
@@ -832,7 +834,10 @@ async fn sftp_rename(_auth: Authed, State(state): State<AppState>, IdPath(id): I
 
 async fn sftp_chmod(_auth: Authed, State(state): State<AppState>, IdPath(id): IdPath<String>, Json(body): Json<Value>) -> Response {
     let path = body.get("path").and_then(|v| v.as_str()).unwrap_or("").to_string();
-    let mode = body.get("mode").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+    let Some(mode) = body.get("mode").and_then(Value::as_u64).filter(|m| *m <= 0o7777) else {
+        return json_err(StatusCode::BAD_REQUEST, "请提供有效的文件权限 mode。");
+    };
+    let mode = mode as u32;
     simple_sftp(state, id, move |session| chmod(session, &path, mode).map_err(|err| err.to_string())).await
 }
 
@@ -1481,20 +1486,22 @@ async fn sftp_upload_init(
     if remote.is_empty() {
         return json_err(StatusCode::BAD_REQUEST, "缺少 path 参数");
     }
-    let total = body.total.unwrap_or(0);
+    let Some(total) = body.total.filter(|n| *n > 0) else {
+        return json_err(StatusCode::BAD_REQUEST, "请提供有效的分片上传总长度 total。");
+    };
     let host_id = match resolve_ssh_host_id(&state, &id) {
         Ok(hid) => hid,
         Err(err) => return json_err(StatusCode::BAD_REQUEST, err),
     };
-    // 优先尝试按 resumeId 或同路径同大小的未完成会话做断点续传
+    // 只允许明确持有上传 ID 的原任务续传，同名同大小不代表相同内容。
     let existing = body
         .resume_id
         .as_deref()
         .and_then(|rid| state.chunk_uploads.get(rid))
         .filter(|s| s.session_id == id && s.remote_path == remote && s.total == total)
-        .or_else(|| state.chunk_uploads.find_resumable(&id, &remote, total));
+        .filter(|s| !s.cancel.load(Ordering::Relaxed));
     if let Some(session) = existing {
-        session.cancel.store(false, Ordering::Relaxed);
+
         session.touch();
         lock(&state.transfers).insert(session.upload_id.clone(), session.cancel.clone());
         return json_ok(json!({
@@ -1544,6 +1551,7 @@ async fn sftp_upload_init(
         chunk_size: UPLOAD_CHUNK_BYTES,
         cancel: cancel.clone(),
         transferred: Arc::new(AtomicU64::new(0)),
+        pending_offsets: std::sync::Mutex::new(std::collections::BTreeSet::new()),
         completed_offsets: std::sync::Mutex::new(std::collections::BTreeSet::new()),
         last_activity: std::sync::Mutex::new(Instant::now()),
         speed: std::sync::Mutex::new(SpeedMeter::new(Instant::now())),
@@ -1591,8 +1599,9 @@ async fn sftp_upload_chunk(
     let cs = chunk_session.clone();
     let result = block(move || {
         let (sess, key, _) = acquire_healthy_transfer_conn(&state_task, &cs.host_id)?;
+        let expected = cs.reserve(offset)?;
         let mut chunk_sent = 0u64;
-        let write_res = write_staged_chunk(&sess, &cs.staging_path, offset, &mut reader, false, |delta| {
+        let write_res = write_staged_chunk(&sess, &cs.staging_path, offset, &mut (&mut reader).take(expected), false, |delta| {
             if cs.cancel.load(Ordering::Relaxed) {
                 return false;
             }
@@ -1620,10 +1629,17 @@ async fn sftp_upload_chunk(
             true
         })
         .map_err(|err| err.to_string());
+        let write_res = write_res.and_then(|written| {
+            let mut extra = [0u8; 1];
+            if written != expected || reader.read(&mut extra).map_err(|e| e.to_string())? != 0 {
+                return Err("分片实际长度与预期不一致，请重试该分片。".to_string());
+            }
+            Ok(written)
+        });
+        cs.finish_chunk(offset, write_res.is_ok());
         match write_res {
             Ok(written) => {
                 state_task.transfer_pool.checkin(key, sess);
-                cs.mark_chunk_done(offset);
                 Ok(written)
             }
             Err(err) => {
@@ -1655,12 +1671,10 @@ async fn sftp_upload_complete(
     State(state): State<AppState>,
     IdPath((id, upload_id)): IdPath<(String, String)>,
 ) -> Response {
-    let Some(cs) = state.chunk_uploads.remove(&upload_id) else {
-        return json_err(StatusCode::NOT_FOUND, "分片上传会话不存在或已过期");
+    let cs = match state.chunk_uploads.take(&upload_id, &id, true) {
+        Ok(cs) => cs,
+        Err(err) => return json_err(StatusCode::BAD_REQUEST, err),
     };
-    if cs.session_id != id {
-        return json_err(StatusCode::BAD_REQUEST, "上传会话与当前 SSH 会话不匹配");
-    }
     lock(&state.transfers).remove(&upload_id);
     if cs.cancel.load(Ordering::Relaxed) {
         return json_err(StatusCode::BAD_REQUEST, "上传已取消");
@@ -1669,6 +1683,11 @@ async fn sftp_upload_complete(
     let cs_task = cs.clone();
     let result = block(move || {
         let (sess, key, _) = acquire_healthy_transfer_conn(&state_task, &cs_task.host_id)?;
+        let size = sess.sftp().and_then(|s| s.stat(Path::new(&cs_task.staging_path))).map_err(|e| e.to_string())?.size;
+        if size != Some(cs_task.total) {
+            abort_staged_upload(&sess, &cs_task.staging_path);
+            return Err("暂存文件大小不符，未替换目标文件，请重新上传。".to_string());
+        }
         finalize_staged_upload(&sess, &cs_task.staging_path, &cs_task.target_path, cs_task.target_mode)
             .map_err(|err| err.to_string())?;
         state_task.transfer_pool.checkin(key, sess);
@@ -1694,12 +1713,10 @@ async fn sftp_upload_abort(
     State(state): State<AppState>,
     IdPath((id, upload_id)): IdPath<(String, String)>,
 ) -> Response {
-    let Some(cs) = state.chunk_uploads.remove(&upload_id) else {
-        return json_ok(json!(true));
+    let cs = match state.chunk_uploads.take(&upload_id, &id, false) {
+        Ok(cs) => cs,
+        Err(err) => return json_err(StatusCode::BAD_REQUEST, err),
     };
-    if cs.session_id != id {
-        return json_err(StatusCode::BAD_REQUEST, "上传会话与当前 SSH 会话不匹配");
-    }
     cs.cancel.store(true, Ordering::Relaxed);
     lock(&state.transfers).remove(&upload_id);
     let sent = cs.transferred.load(Ordering::Relaxed);

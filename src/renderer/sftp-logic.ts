@@ -10,6 +10,7 @@ export interface NamedSize {
 }
 
 export interface UploadItem {
+  sourceIndex: number;
   name: string;
   path: string;
   relativePath: string;
@@ -73,7 +74,7 @@ export function planUploads(dir: string, existingNames: readonly string[], files
   const send: UploadItem[] = [];
   const skipped: UploadSkip[] = [];
   const overwrite: string[] = [];
-  for (const file of files) {
+  for (const [sourceIndex, file] of files.entries()) {
     const relRaw = (file.relativePath ?? '').trim();
     const isSubPath = relRaw.includes('/') || relRaw.includes('\\');
     const label = relRaw || file.name.trim() || '未命名';
@@ -93,6 +94,7 @@ export function planUploads(dir: string, existingNames: readonly string[], files
       overwrite.push(topName);
     }
     send.push({
+      sourceIndex,
       name: file.name,
       relativePath: isSubPath ? relRaw.replace(/\\/g, '/').replace(/^\/+/, '') : file.name,
       path,

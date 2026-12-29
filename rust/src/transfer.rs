@@ -422,7 +422,7 @@ pub fn stream_sftp_download_single(
         let want = (left as usize).min(buf.len());
         let started = Instant::now();
         let n = match file.read(&mut buf[..want]) {
-            Ok(0) => break,
+            Ok(0) => return StreamDownloadResult::Failed(sent, "远端文件提前结束，请核对文件大小后重试。".into()),
             Ok(n) => n,
             Err(err) => return StreamDownloadResult::Failed(sent, err.to_string()),
         };
@@ -986,6 +986,7 @@ pub struct ChunkUploadSession {
     pub chunk_size: u64,
     pub cancel: Arc<AtomicBool>,
     pub transferred: Arc<AtomicU64>,
+    pub pending_offsets: Mutex<BTreeSet<u64>>,
     pub completed_offsets: Mutex<BTreeSet<u64>>,
     pub last_activity: Mutex<Instant>,
     pub speed: Mutex<SpeedMeter>,
@@ -997,9 +998,33 @@ impl ChunkUploadSession {
         *lock(&self.last_activity) = Instant::now();
     }
 
-    pub fn mark_chunk_done(&self, offset: u64) {
-        lock(&self.completed_offsets).insert(offset);
+    /// 分片只允许固定边界，最后一片按剩余字节数计算。
+    pub fn reserve(&self, offset: u64) -> Result<u64, &'static str> {
+        if offset >= self.total || !offset.is_multiple_of(self.chunk_size) {
+            return Err("分片位置无效，请重新选择文件。");
+        }
+        let mut pending = lock(&self.pending_offsets);
+        if lock(&self.completed_offsets).contains(&offset) || !pending.insert(offset) {
+            return Err("分片已提交或仍在写入，请刷新进度。");
+        }
         self.touch();
+        Ok(self.chunk_size.min(self.total - offset))
+    }
+
+    /// 只有实际写满的分片才能计入覆盖范围。
+    pub fn finish_chunk(&self, offset: u64, success: bool) {
+        let mut pending = lock(&self.pending_offsets);
+        if pending.remove(&offset) && success {
+            lock(&self.completed_offsets).insert(offset);
+        }
+        self.touch();
+    }
+
+    /// 偏移已在 reserve 验证且去重，因此计数和字节数都应吻合。
+    fn complete(&self) -> bool {
+        let pending = lock(&self.pending_offsets);
+        pending.is_empty() && self.transferred.load(Ordering::Relaxed) == self.total
+            && lock(&self.completed_offsets).len() as u64 == self.total.div_ceil(self.chunk_size)
     }
 
     pub fn completed_list(&self) -> Vec<u64> {
@@ -1034,28 +1059,17 @@ impl ChunkUploadRegistry {
         guard.get(upload_id).cloned()
     }
 
-    /// 查找同一会话、同目标路径且总大小一致的未完成分片上传，供前端重试时断点续传。
-    pub fn find_resumable(
-        &self,
-        session_id: &str,
-        remote_path: &str,
-        total: u64,
-    ) -> Option<Arc<ChunkUploadSession>> {
+    /// 核对所属会话和覆盖范围后才移除，防止错误请求破坏仍在进行的上传。
+    pub fn take(&self, id: &str, owner: &str, complete: bool) -> Result<Arc<ChunkUploadSession>, &'static str> {
         let mut guard = lock(&self.inner);
-        Self::purge_locked(&mut guard);
-        guard
-            .values()
-            .find(|s| {
-                s.session_id == session_id
-                    && s.remote_path == remote_path
-                    && s.total == total
-                    && !s.cancel.load(Ordering::Relaxed)
-            })
-            .cloned()
-    }
-
-    pub fn remove(&self, upload_id: &str) -> Option<Arc<ChunkUploadSession>> {
-        lock(&self.inner).remove(upload_id)
+        let session = guard.get(id).ok_or("上传任务不存在，请刷新传输列表。")?;
+        if session.session_id != owner {
+            return Err("上传会话不匹配，请切回原终端。");
+        }
+        if complete && !session.complete() {
+            return Err("文件分片尚未完整写入，请继续上传缺失的分片。");
+        }
+        guard.remove(id).ok_or("上传任务已结束，请刷新传输列表。")
     }
 
     fn purge_locked(map: &mut HashMap<String, Arc<ChunkUploadSession>>) {
@@ -1188,4 +1202,28 @@ mod tests {
         recorded.insert(std::fs::canonicalize(&outside_file).unwrap());
         assert!(is_allowed_local_open_path(&outside_file, dl_dir.path(), &recorded));
     }
+}
+
+#[test]
+fn chunks_require_exact_coverage_and_owner() {
+    let session = Arc::new(ChunkUploadSession {
+        upload_id: "u".into(), session_id: "s".into(), host_id: "h".into(),
+        remote_path: "a".into(), staging_path: "b".into(), target_path: "a".into(),
+        target_mode: None, filename: "a".into(), total: 7, chunk_size: 4,
+        cancel: Default::default(), transferred: Default::default(), pending_offsets: Default::default(),
+        completed_offsets: Default::default(), last_activity: Mutex::new(Instant::now()),
+        last_emit: Mutex::new(Instant::now()), speed: Mutex::new(SpeedMeter::new(Instant::now())),
+    });
+    let uploads = ChunkUploadRegistry::new();
+    uploads.insert(session.clone()).unwrap();
+    assert!(session.reserve(3).is_err());
+    assert_eq!(session.reserve(4), Ok(3));
+    assert!(session.reserve(4).is_err());
+    session.finish_chunk(4, true);
+    session.transferred.store(7, Ordering::Relaxed);
+    assert!(uploads.take("u", "s", true).is_err());
+    assert_eq!(session.reserve(0), Ok(4));
+    session.finish_chunk(0, true);
+    assert!(uploads.take("u", "other", true).is_err());
+    assert!(uploads.take("u", "s", true).is_ok());
 }

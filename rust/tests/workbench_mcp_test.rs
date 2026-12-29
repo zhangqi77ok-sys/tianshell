@@ -649,3 +649,17 @@ fn parse_response(raw: &[u8]) -> (u16, Vec<(String, String)>, String) {
         .collect();
     (status, headers, body)
 }
+
+#[test]
+fn incomplete_writes_are_rejected_before_opening_an_ssh_channel() {
+    let dir = tempdir().unwrap();
+    let server = start_workbench(ServerOptions {
+        data_dir: Some(dir.path().to_path_buf()), port: Some(0), open_browser: false,
+    }).unwrap();
+    for (method, action, field) in [("PUT", "text", "content"), ("POST", "chmod", "mode"), ("POST", "upload/init", "total")] {
+        let path = format!("/api/sessions/missing/sftp/{action}");
+        let (status, _, body) = http(server.port, method, &path, Some(&server.token), Some(r#"{"path":"test"}"#));
+        assert_eq!(status, 400);
+        assert!(body.contains(field), "{body}");
+    }
+}

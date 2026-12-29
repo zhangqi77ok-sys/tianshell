@@ -7058,7 +7058,7 @@ WARNING: This link could potentially be dangerous`)) {
     const send = [];
     const skipped = [];
     const overwrite = [];
-    for (const file of files) {
+    for (const [sourceIndex, file] of files.entries()) {
       const relRaw = (file.relativePath ?? "").trim();
       const isSubPath = relRaw.includes("/") || relRaw.includes("\\");
       const label = relRaw || file.name.trim() || "\u672A\u547D\u540D";
@@ -7078,6 +7078,7 @@ WARNING: This link could potentially be dangerous`)) {
         overwrite.push(topName);
       }
       send.push({
+        sourceIndex,
         name: file.name,
         relativePath: isSubPath ? relRaw.replace(/\\/g, "/").replace(/^\/+/, "") : file.name,
         path,
@@ -7341,6 +7342,7 @@ WARNING: This link could potentially be dangerous`)) {
     showHidden = false;
     lastSig = "";
     loadTicket = 0;
+    editorTicket = 0;
     transfers = /* @__PURE__ */ new Map();
     editingPath = null;
     editingSession = null;
@@ -7460,6 +7462,12 @@ WARNING: This link could potentially be dangerous`)) {
         hostBadge.className = `badge-host-link ${hostState.status === "active" ? "active" : hostState.status === "closed" ? "closed" : ""}`;
       }
       const switched = sid !== this.boundSession;
+      if (switched) {
+        this.loadTicket++;
+        this.editorTicket++;
+        this.currentEntries = [];
+        this.tableEl.classList.remove("loading");
+      }
       this.boundSession = sid;
       const active = Boolean(sid);
       for (const id of [
@@ -7575,8 +7583,10 @@ WARNING: This link could potentially be dangerous`)) {
       const requested = dirPath || "/";
       const cacheKey = this.getCacheKey(sid, requested);
       const now = Date.now();
+      const ticket = ++this.loadTicket;
       const cached = !force ? this.dirCache.get(cacheKey) : void 0;
       if (cached && now - cached.timestamp < _SftpController.CACHE_TTL_MS) {
+        this.tableEl.classList.remove("loading");
         this.currentDir = requested;
         this.sessionDirMap.set(sid, this.currentDir);
         this.pathInput.value = this.currentDir;
@@ -7594,7 +7604,6 @@ WARNING: This link could potentially be dangerous`)) {
         }
         return "shown";
       }
-      const ticket = ++this.loadTicket;
       this.tableEl.classList.add("loading");
       try {
         const needsResolve = requested === "~" || requested.startsWith("~/");
@@ -7886,8 +7895,10 @@ WARNING: This link could potentially be dangerous`)) {
         this.deps.toast("\u6CA1\u6709\u4ECD\u8FDE\u63A5\u7684 SSH \u4F1A\u8BDD\uFF0C\u8BFB\u4E0D\u4E86\u8FD9\u4E2A\u6587\u4EF6", "error");
         return;
       }
+      const ticket = ++this.editorTicket;
       try {
         const res = await webApi.sftpReadText(sid, remotePath);
+        if (ticket !== this.editorTicket || this.deps.getActiveSshId() !== sid) return;
         this.editingPath = remotePath;
         this.editingSession = sid;
         this.editorTruncated = res.truncated;
@@ -7905,7 +7916,7 @@ WARNING: This link could potentially be dangerous`)) {
         this.editorDlg.showModal();
         requestAnimationFrame(() => this.editorContent.focus());
       } catch (err) {
-        this.deps.toast(err instanceof Error ? err.message : "\u8BFB\u53D6\u6587\u4EF6\u5931\u8D25", "error");
+        if (ticket === this.editorTicket) this.deps.toast(err instanceof Error ? err.message : "\u8BFB\u53D6\u6587\u4EF6\u5931\u8D25", "error");
       }
     }
     updateEditorGutter() {
@@ -7958,13 +7969,16 @@ WARNING: This link could potentially be dangerous`)) {
       const path = this.editingPath;
       this.editorSaving = true;
       try {
-        await webApi.sftpWriteText(sid, path, this.editorContent.value);
-        this.editorOriginalContent = this.editorContent.value;
+        const submitted = this.editorContent.value;
+        const ticket = this.editorTicket;
+        await webApi.sftpWriteText(sid, path, submitted);
+        if (ticket !== this.editorTicket || sid !== this.editingSession || path !== this.editingPath) return false;
+        this.editorOriginalContent = submitted;
         this.checkEditorDirty();
         this.deps.toast(`\u5DF2\u5199\u56DE\u8FDC\u7AEF\u6587\u4EF6: ${path.split("/").pop()}`);
         this.invalidateCache(this.currentDir);
         void this.load(this.currentDir, "notify", true);
-        return true;
+        return !this.isEditorDirty;
       } catch (err) {
         this.deps.toast(err instanceof Error ? `\u4FDD\u5B58\u5931\u8D25: ${err.message}` : "\u4FDD\u5B58\u5931\u8D25", "error");
         return false;
@@ -7981,7 +7995,7 @@ WARNING: This link could potentially be dangerous`)) {
       this.editorDlg.close();
     }
     async handleCloseEditor() {
-      if (this.editorClosePending) return;
+      if (this.editorClosePending || this.editorSaving) return;
       if (this.isEditorDirty) {
         this.editorClosePending = true;
         let discard = false;
@@ -8152,12 +8166,6 @@ WARNING: This link could potentially be dangerous`)) {
       }
       if (!send.length) return;
       this.setTransferPanelOpen(true);
-      const byRel = new Map(
-        entries.map(({ file, relativePath }) => [
-          relativePath ? relativePath.replace(/\\/g, "/").replace(/^\/+/, "") : file.name,
-          file
-        ])
-      );
       const batchGen = this.batchCancelGen;
       let failed = 0;
       let cancelled = 0;
@@ -8169,8 +8177,7 @@ WARNING: This link could potentially be dangerous`)) {
         while (cursor < send.length) {
           if (this.batchCancelGen !== batchGen) break;
           const item = send[cursor++];
-          const file = byRel.get(item.relativePath);
-          if (!file) continue;
+          const { file } = entries[item.sourceIndex];
           const res = await this.executeOneUpload(sid, item.path, file, item.ensureParent, void 0, batchGen);
           if (res === "done") uploaded += 1;
           else if (res === "cancelled") cancelled += 1;
@@ -8181,6 +8188,7 @@ WARNING: This link could potentially be dangerous`)) {
         }
       });
       await Promise.all(workers);
+      cancelled += send.length - cursor;
       if (failed === 0 && cancelled === 0) {
         this.deps.toast(`\u5DF2\u4E0A\u4F20 ${uploaded} \u4E2A\u6587\u4EF6`);
         return;

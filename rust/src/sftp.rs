@@ -391,7 +391,7 @@ pub fn read_text_range(
     };
 
     if start_offset > 0 {
-        let _ = file.seek(std::io::SeekFrom::Start(start_offset));
+        file.seek(std::io::SeekFrom::Start(start_offset))?;
     }
 
     // 预分配内存，减少逐块读取扩容次数；单次读取块扩至 32KB 降低往返延迟
@@ -512,7 +512,7 @@ pub fn chmod(sess: &Session, file_path: &str, mode: u32) -> Result<(), SftpError
 }
 
 pub fn remove_path(sess: &Session, file_path: &str) -> Result<(), SftpError> {
-    if file_path.is_empty() || file_path == "/" {
+    if file_path.trim_end_matches('/').rsplit('/').next().is_none_or(|s| matches!(s, "" | "." | "..")) {
         return Err(SftpError::Rejected("安全拦截：禁止删除根目录 /".into()));
     }
     let sftp = sess.sftp()?;
@@ -1153,6 +1153,12 @@ pub(crate) fn write_local_atomic<R: Read>(
 }
 
 fn commit_local_file(staging: &Path, dest: &Path, overwrite: bool) -> Result<(), SftpError> {
+    if !overwrite {
+        // 同目录硬链接只能新建，不能覆盖竞态中已出现的目标或符号链接。
+        std::fs::hard_link(staging, dest)?;
+        std::fs::remove_file(staging)?;
+        return Ok(());
+    }
     match std::fs::rename(staging, dest) {
         Ok(()) => Ok(()),
         Err(_) if overwrite && dest.is_file() => {
@@ -1161,7 +1167,13 @@ fn commit_local_file(staging: &Path, dest: &Path, overwrite: bool) -> Result<(),
             let name = dest.file_name().and_then(|n| n.to_str()).unwrap_or("file");
             let backup = parent.join(format!(".{name}.tianshell-bak-{}", uuid::Uuid::new_v4().simple()));
             std::fs::rename(dest, &backup)?;
-            match std::fs::rename(staging, dest) {
+            if !overwrite {
+        // 同目录硬链接只能新建，不能覆盖竞态中已出现的目标或符号链接。
+        std::fs::hard_link(staging, dest)?;
+        std::fs::remove_file(staging)?;
+        return Ok(());
+    }
+    match std::fs::rename(staging, dest) {
                 Ok(()) => {
                     let _ = std::fs::remove_file(&backup);
                     Ok(())
@@ -1564,10 +1576,13 @@ fn run_parallel_upload_worker(
             src.seek(SeekFrom::Start(seg.offset))?;
             remote_file.seek(SeekFrom::Start(seg.offset))?;
             let mut slice = (&mut src).take(seg.len);
-            copy_stream_pipelined(&mut slice, &mut remote_file, &mut |delta| {
+            let written = copy_stream_pipelined(&mut slice, &mut remote_file, &mut |delta| {
                 coord.bytes.fetch_add(delta, Ordering::Relaxed);
                 !coord.failed.load(Ordering::Relaxed)
             })?;
+            if written != seg.len {
+                return Err(SftpError::Rejected("上传期间源文件长度发生变化，请检查后再试。".into()));
+            }
         }
         Ok(())
     })();
@@ -2131,7 +2146,7 @@ pub fn parse_octal_mode(raw: &str) -> Result<u32, SftpError> {
 
 /// 带非空目录保护的 SFTP 删除：未传 `recursive=true` 时拒绝删除非空目录，且始终不跟随目录符号链接。
 pub fn remove_path_guarded(sess: &Session, file_path: &str, recursive: bool) -> Result<(), SftpError> {
-    if file_path.is_empty() || file_path == "/" {
+    if file_path.trim_end_matches('/').rsplit('/').next().is_none_or(|s| matches!(s, "" | "." | "..")) {
         return Err(SftpError::Rejected("安全拦截：禁止删除根目录 /".into()));
     }
     let sftp = sess.sftp()?;
@@ -3225,5 +3240,24 @@ mod tests {
             "/no/such/dir/a.txt",
         );
         assert!(missing.to_string().contains("/no/such/dir/a.txt"));
+    }
+}
+
+#[test]
+fn no_replace_commit_preserves_conflicting_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let staged = dir.path().join("staged");
+    let existing = dir.path().join("existing");
+    std::fs::write(&staged, "new").unwrap();
+    std::fs::write(&existing, "old").unwrap();
+    assert!(commit_local_file(&staged, &existing, false).is_err());
+    assert_eq!(std::fs::read(&existing).unwrap(), b"old");
+}
+
+#[test]
+fn directory_anchors_are_rejected_before_connecting() {
+    let session = Session::new().unwrap();
+    for path in ["//", ".", "/..", "sub/..", "./"] {
+        assert!(matches!(remove_path(&session, path), Err(SftpError::Rejected(_))));
     }
 }

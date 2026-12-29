@@ -84,6 +84,7 @@ export class SftpController {
   private showHidden = false;
   private lastSig = '';
   private loadTicket = 0;
+  private editorTicket = 0;
   private readonly transfers = new Map<string, TransferTask>();
   private editingPath: string | null = null;
   private editingSession: string | null = null;
@@ -215,6 +216,12 @@ export class SftpController {
     }
 
     const switched = sid !== this.boundSession;
+    if (switched) {
+      this.loadTicket++;
+      this.editorTicket++;
+      this.currentEntries = [];
+      this.tableEl.classList.remove('loading');
+    }
     this.boundSession = sid;
     const active = Boolean(sid);
     for (const id of [
@@ -329,9 +336,11 @@ export class SftpController {
     const requested = dirPath || '/';
     const cacheKey = this.getCacheKey(sid, requested);
     const now = Date.now();
+    const ticket = ++this.loadTicket;
     const cached = !force ? this.dirCache.get(cacheKey) : undefined;
 
     if (cached && (now - cached.timestamp < SftpController.CACHE_TTL_MS)) {
+      this.tableEl.classList.remove('loading');
       this.currentDir = requested;
       this.sessionDirMap.set(sid, this.currentDir);
       this.pathInput.value = this.currentDir;
@@ -350,7 +359,6 @@ export class SftpController {
       return 'shown';
     }
 
-    const ticket = ++this.loadTicket;
     this.tableEl.classList.add('loading');
     try {
       const needsResolve = requested === '~' || requested.startsWith('~/');
@@ -676,8 +684,10 @@ export class SftpController {
       this.deps.toast('没有仍连接的 SSH 会话，读不了这个文件', 'error');
       return;
     }
+    const ticket = ++this.editorTicket;
     try {
       const res = await webApi.sftpReadText(sid, remotePath);
+      if (ticket !== this.editorTicket || this.deps.getActiveSshId() !== sid) return;
       this.editingPath = remotePath;
       this.editingSession = sid;
       this.editorTruncated = res.truncated;
@@ -695,7 +705,7 @@ export class SftpController {
       this.editorDlg.showModal();
       requestAnimationFrame(() => this.editorContent.focus());
     } catch (err) {
-      this.deps.toast(err instanceof Error ? err.message : '读取文件失败', 'error');
+      if (ticket === this.editorTicket) this.deps.toast(err instanceof Error ? err.message : '读取文件失败', 'error');
     }
   }
 
@@ -753,13 +763,16 @@ export class SftpController {
     const path = this.editingPath;
     this.editorSaving = true;
     try {
-      await webApi.sftpWriteText(sid, path, this.editorContent.value);
-      this.editorOriginalContent = this.editorContent.value;
+      const submitted = this.editorContent.value;
+      const ticket = this.editorTicket;
+      await webApi.sftpWriteText(sid, path, submitted);
+      if (ticket !== this.editorTicket || sid !== this.editingSession || path !== this.editingPath) return false;
+      this.editorOriginalContent = submitted;
       this.checkEditorDirty();
       this.deps.toast(`已写回远端文件: ${path.split('/').pop()}`);
       this.invalidateCache(this.currentDir);
       void this.load(this.currentDir, 'notify', true);
-      return true;
+      return !this.isEditorDirty;
     } catch (err) {
       this.deps.toast(err instanceof Error ? `保存失败: ${err.message}` : '保存失败', 'error');
       return false;
@@ -778,7 +791,7 @@ export class SftpController {
   }
 
   private async handleCloseEditor(): Promise<void> {
-    if (this.editorClosePending) return;
+    if (this.editorClosePending || this.editorSaving) return;
     if (this.isEditorDirty) {
       this.editorClosePending = true;
       let discard = false;
@@ -966,12 +979,6 @@ export class SftpController {
     }
     if (!send.length) return;
     this.setTransferPanelOpen(true);
-    const byRel = new Map(
-      entries.map(({ file, relativePath }) => [
-        relativePath ? relativePath.replace(/\\/g, '/').replace(/^\/+/, '') : file.name,
-        file,
-      ]),
-    );
     const batchGen = this.batchCancelGen;
     let failed = 0;
     let cancelled = 0;
@@ -984,8 +991,7 @@ export class SftpController {
       while (cursor < send.length) {
         if (this.batchCancelGen !== batchGen) break;
         const item = send[cursor++];
-        const file = byRel.get(item.relativePath);
-        if (!file) continue;
+        const { file } = entries[item.sourceIndex];
         const res = await this.executeOneUpload(sid, item.path, file, item.ensureParent, undefined, batchGen);
         if (res === 'done') uploaded += 1;
         else if (res === 'cancelled') cancelled += 1;
@@ -996,6 +1002,7 @@ export class SftpController {
       }
     });
     await Promise.all(workers);
+    cancelled += send.length - cursor;
     if (failed === 0 && cancelled === 0) {
       this.deps.toast(`已上传 ${uploaded} 个文件`);
       return;

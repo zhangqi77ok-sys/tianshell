@@ -61,6 +61,17 @@ class FontAndOps(unittest.TestCase):
         self.page.click("#open-settings")
         self.page.wait_for_selector("#settings-dialog")
 
+    def test_file_view_without_session(self):
+        """没有 SSH 会话时，切换视图不能恢复过期的文件操作。"""
+        page = self.page
+        page.goto(self.url)
+        for _ in range(2):
+            page.click("#nav-btn-sftp")
+            expect(page.locator("#view-sftp")).to_be_visible()
+            expect(page.locator("#sftp-filter")).to_be_disabled()
+            expect(page.locator("#sftp-body tr[data-path]")).to_have_count(0)
+            page.click('[aria-controls="view-terminal"]')
+
     def test_cancel_font(self):
         """取消字体修改后，另存字号不得写入废弃草稿。"""
         page = self.page

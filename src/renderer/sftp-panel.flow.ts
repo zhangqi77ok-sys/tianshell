@@ -200,6 +200,7 @@ export async function runSymlinkOpenFlow(): Promise<void> {
   ];
   const originalList = webApi.sftpList;
   const originalRead = webApi.sftpReadText;
+  const originalWrite = webApi.sftpWriteText;
   webApi.sftpList = async (_sid, path) => {
     lists.push(path);
     await new Promise((resolve) => setTimeout(resolve, 20));
@@ -272,6 +273,18 @@ export async function runSymlinkOpenFlow(): Promise<void> {
     await waitFor('普通文件该直接打开', () => editor.value === '内容:/plain.txt');
     assert.equal(lists.length, listsBeforeFile);
     assert.equal(editor.value, '内容:/plain.txt');
+    let finish!: (ok: boolean) => void;
+    webApi.sftpWriteText = async () => new Promise<boolean>((resolve) => { finish = resolve; });
+    editor.value = 'submitted';
+    byId.get('editor-form')!.dispatch('submit');
+    editor.value = 'new input';
+    editor.dispatch('input');
+    finish(true);
+    await waitFor('等待写入结果', () => toasts.length > 0);
+    assert.equal(dialog.shown, true);
+    assert.equal(editor.value, 'new input');
+    assert.ok(byId.get('editor-dirty-badge')!.className.includes('dirty-badge dirty'));
+    toasts.length = 0;
 
     const logs = namesIn(body).find((node) => node.textContent.includes('logs'));
     assert.ok(logs);
@@ -301,5 +314,6 @@ export async function runSymlinkOpenFlow(): Promise<void> {
   } finally {
     webApi.sftpList = originalList;
     webApi.sftpReadText = originalRead;
+    webApi.sftpWriteText = originalWrite;
   }
 }

@@ -71,6 +71,7 @@ test('上传计划放行任意大小文件，拒绝坏名字和重名，并指�
     { name: 'new.txt', size: 3 },
   ]);
   assert.deepEqual(plan.send.map((item) => item.path), ['/data/new.txt', '/data/old.txt', '/data/big.iso']);
+  assert.deepEqual(plan.send.map((item) => item.sourceIndex), [0, 1, 2]);
   assert.deepEqual(plan.overwrite, ['old.txt']);
   assert.equal(plan.skipped.length, 2);
   assert.match(plan.skipped[0].reason, /非法字符|\.\./);
