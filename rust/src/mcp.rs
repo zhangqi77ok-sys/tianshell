@@ -190,6 +190,10 @@ fn tool_catalog() -> &'static Value {
             let schema = tool["inputSchema"].take();
             tool["inputSchema"] = contract::schema(&name, schema);
             tool["annotations"] = tool_annotations(&name);
+            // 专用凭据工具只保留原有返回，不能在第二个字段中复制明文。
+            if name != "read_host_credentials" {
+                tool["outputSchema"] = contract::output_schema();
+            }
         }
         json!({ "tools": tools })
     })
@@ -428,7 +432,7 @@ impl McpHandler {
                 "resources": {"subscribe": false, "listChanged": false}
             },
             "serverInfo": {"name": "tianshell", "version": VERSION},
-            "instructions": "TianShell 是 SSH/SFTP 交互工作台与记忆中枢。按场景直达首选工具：\n1. 摸底现场：首次操作优先调用 workbench_overview（或读取资源 tianshell://overview），1 次拿到权限策略、已开终端、主机列表、项目绑定与活跃隧道。\n2. 定位与新增主机：host 参数支持别名、id、唯一 IP、host:port 或 user@host；若用户提供了新服务器连接信息且不在列表，直接调用 add_host 加密入库（私钥优先传 private_key_path）。\n3. 执行与看屏：优先复用已打开终端（用户实时可见）；短命令用 run_command，长命令用 start_command + poll_command(cursor) + cancel_command；不想干扰用户交互终端时传 isolate=true。\n4. 文件与只读探索：搜日志用 remote_grep，找文件用 remote_find，修改配置优先用 sftp_patch（保留其它行与密钥，勿盲覆写），任意大文件/整目录直传用 sftp_transfer。\n5. 批量与绑定：多机巡检用 batch_run；已有项目绑定直接传 binding 自动补齐 host 与 cwd。\n6. 安全边界：严格遵守 mcpPolicy（full/readonly/paused）及主机标签 ai:deny / ai:readonly；需要 sudo 时直接调用 sudo_run(host,command)，传不含 sudo 的命令，无需先 sudo -v。只有用户明确要求获取密码时才使用 read_host_credentials，切勿把密码写入命令、日志或普通回复。"
+            "instructions": "TianShell 是 SSH/SFTP 交互工作台与记忆中枢。按场景直达首选工具：\n1. 摸底现场：首次操作优先调用 workbench_overview（或读取资源 tianshell://overview），检查 attached 字段。为 false 时请先连接桌面工作台再操作交互终端，工具目录仍列出全部工具。\n2. 定位与新增主机：host 参数支持别名、id、唯一 IP、host:port 或 user@host；若用户提供了新服务器连接信息且不在列表，直接调用 add_host 加密入库（私钥优先传 private_key_path）。\n3. 执行与看屏：优先复用已打开终端（用户实时可见）；短命令用 run_command，长命令用 start_command + poll_command(cursor) + cancel_command；不想干扰用户交互终端时传 isolate=true。\n4. 文件与只读探索：搜日志用 remote_grep，找文件用 remote_find，修改配置优先用 sftp_patch（保留其它行与密钥，勿盲覆写），任意大文件/整目录直传用 sftp_transfer。\n5. 批量与绑定：多机巡检用 batch_run；已有项目绑定直接传 binding 自动补齐 host 与 cwd。\n6. 安全边界：严格遵守 mcpPolicy（full/readonly/paused）及主机标签 ai:deny / ai:readonly；需要 sudo 时直接调用 sudo_run(host,command)，传不含 sudo 的命令，无需先 sudo -v。只有用户明确要求获取密码时才使用 read_host_credentials，切勿把密码写入命令、日志或普通回复。"
         })
     }
 
@@ -1227,6 +1231,15 @@ mod tests {
         for name in tool_names() {
             let spec = tools.iter().find(|t| t["name"] == *name).unwrap();
             assert_eq!(spec["inputSchema"]["additionalProperties"], false, "{name}");
+            if *name == "read_host_credentials" {
+                assert!(spec.get("outputSchema").is_none());
+            } else {
+                assert_eq!(spec["outputSchema"]["type"], "object", "{name}");
+                assert_eq!(spec["outputSchema"]["required"][0], "ok");
+            }
+            if *name == "write_terminal" {
+                assert!(spec["description"].as_str().unwrap().contains("先发送 data"));
+            }
             assert!(include_str!("../../docs/mcp.md").contains(&format!("`{name}`")), "{name}");
             if matches!(*name, "save_binding" | "save_snippet") {
                 assert_eq!(spec["annotations"]["idempotentHint"], false);
@@ -1659,6 +1672,8 @@ mod tests {
         let mut handler = McpHandler::from_hosts(Arc::new(Mutex::new(store)));
         handler.bindings = Some(bindings);
 
+        assert_eq!(handler.build_workbench_overview_json()["bindings"][0]["hostId"], saved_host.id);
+
         // run_command 自动补齐 host 与 cwd
         let resolved_run = handler
             .apply_binding_context("run_command", json!({"binding": "api", "command": "ls"}))
@@ -1872,6 +1887,7 @@ mod tests {
             .unwrap();
         let instr = init["result"]["instructions"].as_str().unwrap();
         assert!(instr.contains("workbench_overview"));
+        assert!(instr.contains("attached"));
         assert!(instr.contains("add_host"));
         assert!(instr.contains("sftp_patch"));
         assert!(init["result"]["capabilities"]["resources"].is_object());

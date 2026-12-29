@@ -2075,10 +2075,9 @@ pub fn filter_list_entries(path: &str, mut entries: Vec<SftpEntry>, query: &List
     }
     let total = entries.len();
     let offset = query.offset.min(total);
-    let page: Vec<SftpEntry> = match query.limit {
-        Some(limit) => entries.into_iter().skip(offset).take(limit.clamp(1, MAX_LIST_PAGE_LIMIT)).collect(),
-        None => entries.into_iter().skip(offset).collect(),
-    };
+    // 省略 limit 同样受单页最大条目数约束，调用方用 hasMore 和 offset 继续读取。
+    let limit = query.limit.unwrap_or(MAX_LIST_PAGE_LIMIT).clamp(1, MAX_LIST_PAGE_LIMIT);
+    let page: Vec<SftpEntry> = entries.into_iter().skip(offset).take(limit).collect();
     let returned = page.len();
     ListPage {
         path: path.to_string(),
@@ -3124,6 +3123,17 @@ mod tests {
         let past_eof = slice_text_lines(doc, Some(99), Some(120), None, false, true);
         assert_eq!(past_eof.content, "");
         assert_eq!(past_eof.start_line, 0);
+    }
+
+    #[test]
+    fn default_list_page_bounds_large_directories() {
+        let entries = (0..MAX_LIST_PAGE_LIMIT + 1).map(|i| SftpEntry {
+            name: i.to_string(), kind: "file".into(), path: i.to_string(), size: 1,
+            mtime_ms: 0, mode: 0, permissions: String::new(),
+        }).collect();
+        let page = filter_list_entries("/", entries, &ListQuery::default());
+        assert!(page.has_more);
+        assert_eq!(page.entries.len(), MAX_LIST_PAGE_LIMIT);
     }
 
     #[test]

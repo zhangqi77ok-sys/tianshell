@@ -101,6 +101,28 @@ pub(super) fn validate(catalog: &Value, params: &mut Value) -> Result<(), String
     Ok(())
 }
 
+/// 旧版文本继续保留，结构化响应按成功与失败互斥声明。
+pub(super) fn output_schema() -> Value {
+    json!({
+        "type":"object", "required":["ok"],
+        "properties":{
+            "ok":{"type":"boolean"}, "data":{},
+            "error":{"type":"object",
+                "required":["code","category","retryable","sideEffect","message"],
+                "properties":{
+                    "code":{"type":"string"}, "category":{"type":"string"},
+                    "retryable":{"type":"boolean"}, "sideEffect":{"type":"string"},
+                    "message":{"type":"string"}
+                }
+            }
+        },
+        "oneOf":[
+            {"properties":{"ok":{"const":true}}, "required":["data"]},
+            {"properties":{"ok":{"const":false}}, "required":["error"]}
+        ]
+    })
+}
+
 /// 仅从已脱敏的文本构建结构化结果，旧客户端仍可读取原 content。
 pub(super) fn response(mut result: Value, invalid: bool) -> Value {
     let text = result["content"][0]["text"].as_str().unwrap_or("");

@@ -228,7 +228,7 @@ TianShell 是会话和记忆，不是一个用完就丢掉的 SSH 客户端。�
 | `open_terminal` | `host` 或 `kind: "local"`。已有唯一匹配标签就返回它。`new_session: true` 才再开一个 |
 | `close_terminal` | `session_id` |
 | `read_terminal` | `session_id` 或 `host`，可选 `max_chars`（默认 12000）。返回 `text`、`cwd`、`lastExit` |
-| `write_terminal` | `data` 是按键。`submit: true` 时补上回车，用户看得到 |
+| `write_terminal` | data 和 keys 同时提供时先发送 data，再发送 keys。submit 为 true 且末尾没有换行时补回车。 |
 | `interrupt_terminal` | 发送 Ctrl+C |
 
 多个标签匹配同一个主机时，工具会列出 `session_id` 并停下来，不会偷偷再登录一次。
@@ -260,7 +260,7 @@ TianShell 是会话和记忆，不是一个用完就丢掉的 SSH 客户端。�
 
 | 工具 | 参数 | 限制 |
 | --- | --- | --- |
-| `sftp_list` | `host`，可选 `path`（默认 `/`） | 列目录。符号链接的 `permissions` 仍是链接本身；`mode` 是它指向的文件或目录的权限位。断链时 `mode` 仍是链接上的 `0777` |
+| `sftp_list` | host 和可选的 path | 每页最多 1000 条，省略 limit 也适用。hasMore 为 true 时，将 offset 加上本页 returned 后继续查询。链接的 mode 和 permissions 均指链接本身，切勿将链接权限直接写给目标。 |
 | `sftp_mkdir` | `host`，`path` | 拒绝空路径和 `/` |
 | `sftp_read` | `host`，`path`，可选 `max_bytes` | 只读普通文件。管道、设备和套接字会拒绝。UTF-8，默认 131072，最大 262144。含 NUL、不是 UTF-8，或是私钥内容时会拒绝，不会返回替换字符 |
 | `sftp_write` | `host`，`path`，`content` | 覆盖 UTF-8，上限 512KB |
@@ -278,7 +278,7 @@ TianShell 是会话和记忆，不是一个用完就丢掉的 SSH 客户端。�
 | `list_groups` | 分组 |
 | `list_snippets` / `save_snippet` / `run_snippet` | 快捷命令。返回值里秘密样式的参数会变成 `[redacted]`。`save_snippet` 拒绝私钥、密码和令牌。`run_snippet` 用保存的原文执行，但结果里的命令文本是抹过的 |
 | `list_tunnels` / `start_tunnel` / `stop_tunnel` | 已保存的端口转发。启停只在附着到工作台时可用，并且使用转发自己的连接，不占用交互终端 |
-| `get_settings` | 主题、字号、采样间隔。没有令牌 |
+| `get_settings` | 读取主题、字体、监控间隔、下载目录和 MCP 策略等设置。未加载设置时返回空对象。 |
 | `set_host_note` | 写给人和编码工具看的备注：端口、服务名、注意事项。`notes: null` 清空。拒绝私钥、密码和令牌 |
 | `list_bindings` / `save_binding` / `delete_binding` | 本地项目路径 ↔ 主机 + 远端目录。这是记忆，不是自动同步 |
 
@@ -318,7 +318,7 @@ stdio binary: `tianshell-mcp --attach` proxies to the running workbench. Without
 
 Typical loop: `list_hosts` → `list_terminal_sessions` or `open_terminal` → `read_terminal` → `run_command` (or `write_terminal`) → `sftp_read` → `search_history`. `run_command` types into a matching open tab unless `new_session` is true or no tab matches. On a tab, stdout and stderr are merged and `exitCode` comes from a POSIX `$?` trailer (PowerShell `$LASTEXITCODE` for the local Windows console). `fish` and `csh` do not parse that trailer.
 
-`start_command`, `poll_command`, and `cancel_command` run on an open tab so a long job does not block the client. An interactive tab keeps the shell on its own SSH session. The workbench SFTP pane and the metrics probe use a second silent login, so a listing, a transfer, or a probe does not block typing. MCP file tools (`sftp_list`, `sftp_read`, `sftp_write`, `sftp_download`, `sftp_upload`, `sftp_mkdir`) still open their own SSH login. Private keys, passwords, passphrases, and the MCP token are omitted from tool results and from `command-history.json`.
+`start_command`, `poll_command`, and `cancel_command` run on an open tab so a long job does not block the client. An interactive tab keeps the shell on its own SSH session. The workbench SFTP pane and the metrics probe use a second silent login, so a listing, a transfer, or a probe does not block typing. MCP file tools (`sftp_list`, `sftp_read`, `sftp_write`, `sftp_download`, `sftp_upload`, `sftp_mkdir`) still open their own SSH login. The dedicated credential tool can return authorized passwords. Keep credentials out of terminal input and history.
 
 Interactive history stores the line TianShell submitted. On Windows ConPTY, line editing that happens only inside the console host is not reconstructed. Host notes (`set_host_note`) and project bindings (`list_bindings`) are shared memory for ports, service names, and which local directory belongs on which remote path. Creating a host that needs a password or private key stays in the workbench UI.
 

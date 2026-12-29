@@ -424,6 +424,7 @@ impl McpHandler {
                     .map(|v| {
                         json!({
                             "sessionId": v.session_id,
+                            "hostId": v.host_id,
                             "kind": v.kind,
                             "alias": v.alias,
                             "host": v.host,
@@ -481,6 +482,7 @@ impl McpHandler {
                             "name": item.name,
                             "localPath": item.local_path,
                             "hostAlias": item.alias,
+                            "hostId": item.host_id,
                             "remotePath": item.remote_path,
                             "note": item.note.as_deref().map(|n| self.scrub(n)),
                         })
