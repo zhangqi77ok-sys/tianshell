@@ -260,6 +260,147 @@ fn host_and_session_changes_arrive_on_the_workbench_socket() {
     drop(server);
 }
 
+#[test]
+fn move_host_group_endpoint_updates_group_and_validates_payload() {
+    let dir = tempdir().unwrap();
+    let server = start_workbench(ServerOptions {
+        data_dir: Some(dir.path().to_path_buf()),
+        port: Some(0),
+        open_browser: false,
+    })
+    .expect("workbench");
+
+    let (status, _, group_body) = http(
+        server.port,
+        "POST",
+        "/api/groups",
+        Some(&server.token),
+        Some(r#"{"name":"生产"}"#),
+    );
+    assert_eq!(status, 200, "{group_body}");
+    let group_id = serde_json::from_str::<Value>(&group_body).unwrap()["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let auth_headers = format!(
+        "x-tianshell-token: {}\r\nAuthorization: Bearer {}\r\n",
+        server.token, server.desktop_grant
+    );
+    let (status, _, host_body) = exchange(
+        server.port,
+        "POST",
+        "/api/hosts",
+        &auth_headers,
+        Some(r#"{"alias":"prod-1","host":"10.0.0.1","username":"root","authType":"password","secret":"pw","allowCredentialRead":true}"#),
+    );
+    assert_eq!(status, 200, "{host_body}");
+    let host_id = serde_json::from_str::<Value>(&host_body).unwrap()["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let (status, _, body) = http(server.port, "PUT", &format!("/api/hosts/{host_id}/group"), Some(&server.token), Some(r#"{}"#));
+    assert_eq!(status, 400, "{body}");
+    let (status, _, body) = http(
+        server.port,
+        "PUT",
+        &format!("/api/hosts/{host_id}/group"),
+        Some(&server.token),
+        Some(r#"{"groupId":"missing"}"#),
+    );
+    assert_eq!(status, 400, "{body}");
+
+    let (status, _, body) = http(
+        server.port,
+        "PUT",
+        &format!("/api/hosts/{host_id}/group"),
+        Some(&server.token),
+        Some(&format!(r#"{{"groupId":"{group_id}"}}"#)),
+    );
+    assert_eq!(status, 200, "{body}");
+    let data = &serde_json::from_str::<Value>(&body).unwrap()["data"];
+    assert_eq!(data["groupId"], group_id);
+    assert_eq!(data["allowCredentialRead"], true);
+
+    let (status, _, body) = http(
+        server.port,
+        "PUT",
+        &format!("/api/hosts/{host_id}/group"),
+        Some(&server.token),
+        Some(r#"{"groupId":null}"#),
+    );
+    assert_eq!(status, 200, "{body}");
+    assert!(serde_json::from_str::<Value>(&body).unwrap()["data"]["groupId"].is_null());
+
+    let (status, _, host2_body) = http(
+        server.port,
+        "POST",
+        "/api/hosts",
+        Some(&server.token),
+        Some(r#"{"alias":"prod-2","host":"10.0.0.2","username":"root","authType":"password","secret":"pw2"}"#),
+    );
+    assert_eq!(status, 200, "{host2_body}");
+    let host2_id = serde_json::from_str::<Value>(&host2_body).unwrap()["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let (status, _, body) = http(
+        server.port,
+        "PUT",
+        "/api/hosts/group",
+        Some(&server.token),
+        Some(r#"{"ids":[],"groupId":null}"#),
+    );
+    assert_eq!(status, 400, "{body}");
+
+    let (status, _, body) = http(
+        server.port,
+        "PUT",
+        "/api/hosts/group",
+        Some(&server.token),
+        Some(&format!(r#"{{"ids":["{host_id}","{host2_id}"],"groupId":"{group_id}"}}"#)),
+    );
+    assert_eq!(status, 200, "{body}");
+    let moved_arr = serde_json::from_str::<Value>(&body).unwrap()["data"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(moved_arr.len(), 2);
+    assert!(moved_arr.iter().all(|h| h["groupId"] == group_id));
+
+    // 分组排序与子分组移动接口
+    let (status, _, g2_body) = http(server.port, "POST", "/api/groups", Some(&server.token), Some(r#"{"name":"预发"}"#));
+    assert_eq!(status, 200, "{g2_body}");
+    let g2_id = serde_json::from_str::<Value>(&g2_body).unwrap()["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (status, _, body) = http(
+        server.port,
+        "PUT",
+        "/api/groups/order",
+        Some(&server.token),
+        Some(&format!(r#"{{"ids":["{g2_id}","{group_id}"],"movedId":"{g2_id}","parentId":null}}"#)),
+    );
+    assert_eq!(status, 200, "{body}");
+    let groups_arr = serde_json::from_str::<Value>(&body).unwrap()["data"].as_array().unwrap().clone();
+    assert_eq!(groups_arr[0]["id"], g2_id);
+
+    // 批量删除主机接口
+    let (status, _, body) = http(
+        server.port,
+        "POST",
+        "/api/hosts/batch-delete",
+        Some(&server.token),
+        Some(&format!(r#"{{"ids":["{host_id}","{host2_id}"]}}"#)),
+    );
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["data"]["deleted"], 2);
+    drop(server);
+}
+
 fn read_http_head(stream: &mut TcpStream, pending: &mut Vec<u8>) -> String {
     let mut buf = [0u8; 2048];
     let deadline = Instant::now() + Duration::from_secs(3);

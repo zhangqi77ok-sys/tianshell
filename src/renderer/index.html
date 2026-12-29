@@ -173,7 +173,10 @@
         <aside class="sidebar" id="sidebar">
           <div class="sidebar-header">
             <span>主机与连接</span>
-            <button id="sidebar-toggle-btn" class="btn-toggle-side" type="button" title="收起/展开左侧栏" aria-label="收起左侧栏">◀</button>
+            <div class="sidebar-header-ops">
+              <button id="host-box-select-toggle" class="btn-box-select" type="button" aria-pressed="false" title="开启框选模式（也可按住 Alt 随时在任意位置框选）">框选</button>
+              <button id="sidebar-toggle-btn" class="btn-toggle-side" type="button" title="收起/展开左侧栏" aria-label="收起左侧栏">◀</button>
+            </div>
           </div>
           <div class="side-search-box">
             <input id="filter" type="search" placeholder="搜索主机或标签..." autocomplete="off" />
@@ -183,7 +186,20 @@
             <button id="add-group" type="button" title="添加主机分组">+ 分组</button>
             <button id="open-tunnels" type="button" title="端口转发与隧道">隧道</button>
           </div>
-          <div id="host-tree" class="host-tree"></div>
+          <div class="host-tree-wrap">
+            <div id="host-tree" class="host-tree" tabindex="-1" aria-multiselectable="true"></div>
+            <div id="host-selection-bar" class="host-selection-bar hidden" aria-live="polite">
+              <span id="host-selection-count" class="host-selection-count" title="可直接拖拽到目标分组批量移动，按 Esc 取消"></span>
+              <div class="host-selection-ops">
+                <button id="host-selection-connect" type="button" class="btn-ghost-sm" title="连接所选未在线主机">连接</button>
+                <button id="host-selection-delete" type="button" class="btn-ghost-sm danger-text" title="批量删除所选主机">删除</button>
+                <button id="host-selection-clear" type="button" class="btn-ghost-sm">清空</button>
+              </div>
+            </div>
+          </div>
+          <div id="host-marquee" class="host-marquee hidden" aria-hidden="true"></div>
+          <div id="host-tree-context-menu" class="terminal-context-menu host-context-menu hidden" role="menu"></div>
+          <div id="host-tree-submenu" class="terminal-context-menu host-context-menu hidden" role="menu"></div>
           <div class="mcp-strip">
             <button id="open-mcp" type="button" title="把 TianCode、Cursor、Claude Code、Codex 接到这个工作台">连接 MCP</button>
             <span id="mcp-status" class="mcp-status">正在读取本机 MCP 地址…</span>

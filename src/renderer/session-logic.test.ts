@@ -19,11 +19,23 @@ import {
   nextFindIndex,
   pasteNeedsConfirm,
   applyFontChoice,
+  buildGroupTree,
+  canMoveGroupToParent,
+  canMoveHostToGroup,
   collectSnippetCategories,
+  computeGroupReorder,
+  computeGroupSearchAutoExpand,
+  computeHostSelection,
   filterFontOptions,
   filterQuickOps,
+  getGroupSubtreeIds,
+  hostsNeedingGroupMove,
   mergeSnippetCategories,
+  rectsIntersect,
+  resolveBoxSelection,
+  resolveEffectiveGroupId,
   resolveTermFont,
+  sanitizeCollapsedKeys,
   DEFAULT_TERM_FONT,
   settlePaste,
   planSessionOpen,
@@ -350,4 +362,73 @@ test('终端解码保留所有字节，包括多字节 UTF-8 的分包边界', a
   const { decodeTerminalBytes } = await import('./terminal-output.ts');
   const bytes = Uint8Array.from({ length: 8192 }, (_, i) => i % 256);
   assert.deepEqual(decodeTerminalBytes(Buffer.from(bytes).toString('base64')), bytes);
+});
+
+test('主机分组拖拽移动校验：同组与失效目标禁止，悬空分组按未分组处理', () => {
+  const groups = [{ id: 'g1' }, { id: 'g2' }];
+  assert.equal(resolveEffectiveGroupId('g1', groups), 'g1');
+  assert.equal(resolveEffectiveGroupId('deleted', groups), null);
+  assert.equal(resolveEffectiveGroupId(null, groups), null);
+  assert.equal(canMoveHostToGroup(null, 'g1', groups), true);
+  assert.equal(canMoveHostToGroup('g1', 'g1', groups), false);
+  assert.equal(canMoveHostToGroup('g1', 'g2', groups), true);
+  assert.equal(canMoveHostToGroup('g1', null, groups), true);
+  assert.equal(canMoveHostToGroup('deleted', null, groups), false);
+  assert.equal(canMoveHostToGroup('deleted', 'g1', groups), true);
+  assert.equal(canMoveHostToGroup('g1', 'missing', groups), false);
+  assert.equal(canMoveHostToGroup(null, null, []), false);
+});
+
+test('主机列表多选：Ctrl 加减选、Shift 范围选、Ctrl+Shift 追加范围、框选相交与批量待移过滤', () => {
+  const visible = ['h1', 'h2', 'h3', 'h4'];
+  const s1 = computeHostSelection({ visibleIds: visible, currentSelected: [], anchorId: null, clickedId: 'h2', ctrlKey: false, shiftKey: false });
+  assert.deepEqual(s1, { selected: ['h2'], anchorId: 'h2' });
+  const s2 = computeHostSelection({ visibleIds: visible, currentSelected: s1.selected, anchorId: s1.anchorId, clickedId: 'h4', ctrlKey: true, shiftKey: false });
+  assert.deepEqual(s2, { selected: ['h2', 'h4'], anchorId: 'h4' });
+  const s3 = computeHostSelection({ visibleIds: visible, currentSelected: s2.selected, anchorId: s2.anchorId, clickedId: 'h2', ctrlKey: true, shiftKey: false });
+  assert.deepEqual(s3, { selected: ['h4'], anchorId: 'h2' });
+
+  const s4 = computeHostSelection({ visibleIds: visible, currentSelected: ['h2'], anchorId: 'h2', clickedId: 'h4', ctrlKey: false, shiftKey: true });
+  assert.deepEqual(s4, { selected: ['h2', 'h3', 'h4'], anchorId: 'h2' });
+  const s5 = computeHostSelection({ visibleIds: visible, currentSelected: ['h1'], anchorId: 'h4', clickedId: 'h3', ctrlKey: true, shiftKey: true });
+  assert.deepEqual(s5, { selected: ['h1', 'h3', 'h4'], anchorId: 'h4' });
+
+  assert.equal(rectsIntersect({ left: 0, top: 0, right: 20, bottom: 20 }, { left: 10, top: 10, right: 30, bottom: 30 }), true);
+  assert.equal(rectsIntersect({ left: 0, top: 0, right: 10, bottom: 10 }, { left: 11, top: 0, right: 20, bottom: 10 }), false);
+  assert.deepEqual(resolveBoxSelection(['h1'], ['h2', 'h3'], false), ['h2', 'h3']);
+  assert.deepEqual(resolveBoxSelection(['h1'], ['h2', 'h3'], true), ['h1', 'h2', 'h3']);
+
+  const groups = [{ id: 'g1' }, { id: 'g2' }];
+  const hosts = [
+    { id: 'h1', groupId: 'g1' },
+    { id: 'h2', groupId: 'g2' },
+    { id: 'h3', groupId: null },
+  ];
+  assert.deepEqual(hostsNeedingGroupMove(['h1', 'h2', 'h2', 'h3'], hosts, 'g1', groups), ['h2', 'h3']);
+  assert.deepEqual(hostsNeedingGroupMove(['h1'], hosts, 'g1', groups), []);
+  assert.deepEqual(hostsNeedingGroupMove(['h1', 'h3'], hosts, null, groups), ['h1']);
+});
+
+test('分组树嵌套、3 层限制、防环、排序、搜索自动展开与折叠持久化校验', () => {
+  const groups = [
+    { id: 'g1', name: '生产', parentId: null, order: 0 },
+    { id: 'g2', name: '华东', parentId: 'g1', order: 0 },
+    { id: 'g3', name: '上海', parentId: 'g2', order: 0 },
+    { id: 'g4', name: '测试', parentId: null, order: 1 },
+  ];
+  const tree = buildGroupTree(groups);
+  assert.deepEqual(tree.flat.map((x) => [x.group.id, x.depth]), [['g1', 0], ['g2', 1], ['g3', 2], ['g4', 0]]);
+  assert.deepEqual(getGroupSubtreeIds('g1', groups), ['g1', 'g2', 'g3']);
+  assert.equal(canMoveGroupToParent('g4', 'g2', groups), true);
+  assert.equal(canMoveGroupToParent('g4', 'g3', groups), false);
+  assert.equal(canMoveGroupToParent('g1', 'g4', groups), false);
+  assert.equal(canMoveGroupToParent('g1', 'g2', groups), false);
+
+  assert.deepEqual(computeGroupReorder(groups, 'g4', 'g1', 'before'), { ids: ['g4', 'g1'], parentId: null });
+  assert.deepEqual(computeGroupReorder(groups, 'g1', 'g4', 'before'), null);
+  assert.deepEqual(computeGroupReorder(groups, 'g3', 'g4', 'into'), { ids: ['g3'], parentId: 'g4' });
+  assert.deepEqual(computeGroupReorder(groups, 'g3', null, 'after'), { ids: ['g1', 'g4', 'g3'], parentId: null });
+
+  assert.deepEqual(Array.from(computeGroupSearchAutoExpand(groups, ['g3'])).sort(), ['g1', 'g2', 'g3']);
+  assert.deepEqual(sanitizeCollapsedKeys(['g1', 'gone', '__none__', 'g1', 123], new Set(['g1', 'g2'])), ['g1', '__none__']);
 });

@@ -335,11 +335,8 @@ let toastTimer = 0;
 
 function markSelectedHost(hostId: string | null): void {
   selectedHostId = hostId;
-  document.querySelectorAll('.host-item').forEach((el) => {
-    const selected = hostId !== null && el.id === `host-${hostId}`;
-    el.classList.toggle('selected', selected);
-    el.setAttribute('aria-selected', selected ? 'true' : 'false');
-  });
+  if (hostId) treeCtrl.setSelection([hostId], hostId);
+  else treeCtrl.setSelection([], null);
 }
 
 function showToast(msg: string, kind: 'info' | 'error' = 'info'): void {
@@ -463,7 +460,12 @@ const sftpCtrl = new SftpController({
 const treeCtrl = new HostTreeController({
   onOpenHost: (hostId) => void openSshTab(hostId, true, 'reuse'),
   onOpenAnother: (hostId) => void openSshTab(hostId, true, 'another'),
-  onSelectHost: (hostId) => markSelectedHost(hostId),
+  onOpenHosts: (hostIds) => {
+    hostIds.forEach((id, idx) => {
+      void openSshTab(id, idx === 0, 'reuse');
+    });
+  },
+  onSelectionChange: (_hostIds, primaryId) => { selectedHostId = primaryId; },
   onCancelConnect: (hostId) => cancelConnect(hostId),
   toast: showToast,
   promptText,
