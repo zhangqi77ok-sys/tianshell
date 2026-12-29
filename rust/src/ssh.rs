@@ -1,6 +1,7 @@
 use std::collections::HashSet;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+#[cfg(windows)]
 use std::path::PathBuf;
 use std::time::Duration;
 use base64::Engine;
@@ -8,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use ssh2::Session;
 use thiserror::Error;
+#[cfg(windows)]
 use uuid::Uuid;
 use crate::keys::prepare_private_key;
 use crate::store::HostStore;
@@ -51,8 +53,10 @@ pub enum SshError {
     Message(String),
 }
 
+#[cfg(windows)]
 struct TempKey(PathBuf);
 
+#[cfg(windows)]
 impl Drop for TempKey {
     fn drop(&mut self) {
         if let Ok(meta) = std::fs::metadata(&self.0) {
@@ -270,26 +274,32 @@ fn check_host_key(sess: &Session, known: Option<&str>) -> Result<String, SshErro
     Ok(fingerprint)
 }
 
+/// Unix 的 libssh2 支持内存公钥认证，不创建解密后的临时文件。
+#[cfg(unix)]
+pub(crate) fn authenticate_key(sess: &Session, username: &str, key: &crate::keys::PreparedKey) -> Result<(), SshError> {
+    sess.userauth_pubkey_memory(username, None, &key.material, key.passphrase.as_deref())?;
+    Ok(())
+}
+
+/// Windows 原生加密后端只支持文件接口，创建成功即注册清理，覆盖写入失败路径。
+#[cfg(windows)]
+fn authenticate_key(sess: &Session, username: &str, key: &crate::keys::PreparedKey) -> Result<(), SshError> {
+    let path = std::env::temp_dir().join(format!("ts_{}.key", Uuid::new_v4()));
+    let mut file = std::fs::OpenOptions::new().create_new(true).write(true).open(&path)?;
+    let guard = TempKey(path);
+    file.write_all(key.material.as_bytes())?;
+    file.flush()?;
+    drop(file);
+    sess.userauth_pubkey_file(username, None, &guard.0, key.passphrase.as_deref())?;
+    Ok(())
+}
+
 fn authenticate_session(sess: &Session, target: &SshTarget) -> Result<(), SshError> {
     if let Some(password) = &target.password {
         sess.userauth_password(&target.username, password)?;
     } else if let Some(private_key) = &target.private_key {
         let prepared = prepare_private_key(private_key, target.passphrase.as_deref()).map_err(SshError::Message)?;
-        let key_file = std::env::temp_dir().join(format!("ts_{}.key", Uuid::new_v4()));
-        // 使用 create_new 防止路径碰撞或符号链接劫持，并在 TempKey::drop 中先覆写零再删除。
-        let mut opts = std::fs::OpenOptions::new();
-        opts.create_new(true).write(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let mut file = opts.open(&key_file)?;
-        file.write_all(prepared.material.as_bytes())?;
-        file.flush()?;
-        drop(file);
-        let _guard = TempKey(key_file.clone());
-        sess.userauth_pubkey_file(&target.username, None, &key_file, prepared.passphrase.as_deref())?;
+        authenticate_key(sess, &target.username, &prepared)?;
     }
     if !sess.authenticated() {
         return Err(SshError::AuthFailed);

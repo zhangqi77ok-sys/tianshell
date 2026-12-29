@@ -1766,7 +1766,7 @@ fn resolve_add_host_credentials(args: &Value) -> Result<(&'static str, String, O
             .or_else(|| args.get("secret"))
             .and_then(|v| v.as_str())
             .unwrap_or("");
-        if password.trim().is_empty() {
+        if password.is_empty() {
             return Err("密码认证必须提供 password".into());
         }
         return Ok(("password", password.to_string(), None));
@@ -1786,7 +1786,7 @@ fn resolve_add_host_credentials(args: &Value) -> Result<(&'static str, String, O
     let passphrase = args
         .get("passphrase")
         .and_then(|v| v.as_str())
-        .filter(|s| !s.trim().is_empty())
+        .filter(|s| !s.is_empty())
         .map(str::to_string);
     Ok(("privateKey", key_content, passphrase))
 }
@@ -1943,6 +1943,16 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn supplied_password_bytes_are_not_trimmed() {
+        let (_, password, _) = resolve_add_host_credentials(&json!({"password": "   "})).unwrap();
+        assert_eq!(password, "   ");
+        let (_, _, phrase) = resolve_add_host_credentials(&json!({
+            "auth_type":"privateKey", "private_key":"PRIVATE KEY", "passphrase":"   "
+        })).unwrap();
+        assert_eq!(phrase.as_deref(), Some("   "));
+    }
 
     #[test]
     fn shell_quote_and_remote_search_builders_prevent_injection() {

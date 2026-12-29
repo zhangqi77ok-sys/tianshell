@@ -304,13 +304,13 @@ mod tests {
             };
             pair.private.to_bytes()
         };
-        let encrypted = key.encrypt(&mut OsRng, b"correct horse").unwrap();
+        let encrypted = key.encrypt(&mut OsRng, b"  correct horse  ").unwrap();
         let armored = encrypted.to_openssh(LineEnding::LF).unwrap().to_string();
         let missing = prepare_private_key(&armored, None).unwrap_err();
         assert!(missing.contains("口令"), "{missing}");
         let wrong = prepare_private_key(&armored, Some("nope")).unwrap_err();
         assert!(wrong.contains("口令"), "{wrong}");
-        let prepared = prepare_private_key(&armored, Some("correct horse")).unwrap();
+        let prepared = prepare_private_key(&armored, Some("  correct horse  ")).unwrap();
         assert_eq!(prepared.format, KeyFormat::OpensshConverted);
         assert!(prepared.passphrase.is_none());
         assert_pkcs8(&prepared.material, "ssh-ed25519");
@@ -373,14 +373,14 @@ mod tests {
 }
 
 fn required_passphrase(passphrase: Option<&str>) -> Result<String, String> {
-    match passphrase.map(str::trim).filter(|item| !item.is_empty()) {
+    match passphrase.filter(|item| !item.is_empty()) {
         Some(pass) => Ok(pass.to_string()),
         None => Err("这把私钥有口令，请在主机里填写私钥口令".into()),
     }
 }
 
 fn blank_to_none(passphrase: Option<&str>) -> Option<String> {
-    passphrase.map(str::trim).filter(|item| !item.is_empty()).map(str::to_string)
+    passphrase.filter(|item| !item.is_empty()).map(str::to_string)
 }
 
 fn normalize(raw: &str) -> String {

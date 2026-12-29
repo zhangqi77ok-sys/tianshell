@@ -2732,7 +2732,9 @@ mod tests {
         let mut sess = ssh2::Session::new().map_err(|err| err.to_string())?;
         sess.set_tcp_stream(tcp);
         sess.handshake().map_err(|err| err.to_string())?;
-        sess.userauth_pubkey_file("tianshellsftp", None, key, None).map_err(|err| err.to_string())?;
+        let raw = std::fs::read_to_string(key).map_err(|err| err.to_string())?;
+        let prepared = crate::keys::prepare_private_key(&raw, None)?;
+        crate::ssh::authenticate_key(&sess, "tianshellsftp", &prepared).map_err(|err| err.to_string())?;
         if !sess.authenticated() {
             return Err("公钥登录没有完成".into());
         }
