@@ -1272,6 +1272,19 @@ mod tests {
     }
 
     #[test]
+    fn ambiguous_group_cannot_receive_imported_host() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = HostStore::load(dir.path().join("hosts.json"), [0; 32]).unwrap();
+        let first = store.save_group("east", None).unwrap();
+        let parent = store.save_group("prod", None).unwrap();
+        store.save_group("east", Some(parent.id)).unwrap();
+        let draft = json!({"alias":"test","host":"example.invalid","username":"u","authType":"password","secret":"pw"});
+        assert!(store.save_import(&draft, Some("east"), None).is_err());
+        assert!(store.list().is_empty());
+        assert_eq!(store.save_import(&draft, Some(&first.id), None).unwrap().group_id, Some(first.id));
+    }
+
+    #[test]
     fn grouped_host_is_committed_once() {
         let dir = tempfile::tempdir().unwrap();
         let key = load_or_create_master_key(&dir.path().join("vault.key")).unwrap();

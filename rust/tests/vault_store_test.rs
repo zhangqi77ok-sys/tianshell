@@ -305,11 +305,15 @@ fn test_group_nesting_depth_cycle_reorder_delete_and_batch_delete_hosts() {
     assert_eq!(store.list_public().iter().find(|h| h.id == h1.id).unwrap().group_id, None);
     assert_eq!(store.list_public().iter().find(|h| h.id == h2.id).unwrap().group_id.as_deref(), Some(g2.id.as_str()));
 
-    // 批量删除主机并清理跳板机引用
-    let removed = store.delete_hosts(&[h1.id.clone(), h1.id.clone()]).unwrap();
-    assert_eq!(removed, 1);
-    assert_eq!(store.list_public().len(), 1);
-    assert_eq!(store.list_public()[0].jump_host_id, None);
+    // 未一同删除的主机必须保留原跳板，不能悄悄改成直连。
+    assert!(store.delete_hosts(&[h1.id.clone(), h1.id.clone()]).is_err());
+    let disk = HostStore::load(&file, key).unwrap();
+    for view in [&store, &disk] {
+        assert_eq!(view.list().len(), 2);
+        assert!(view.list().iter().any(|h| h.jump_host_id.as_ref() == Some(&h1.id)));
+    }
+    assert_eq!(store.delete_hosts(&[h1.id.clone(), h1.id, h2.id]).unwrap(), 2);
+    assert!(HostStore::load(&file, key).unwrap().list().is_empty());
 }
 
 #[test]
@@ -445,4 +449,29 @@ fn invalid_settings_never_grant_full_access() {
         std::fs::write(&path, value.to_string()).unwrap();
         assert!(SettingsStore::load(&path).is_err());
     }
+}
+
+#[test]
+fn group_conflict_does_not_pop_an_existing_group() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("hosts.json");
+    let key = load_or_create_master_key(&dir.path().join("vault.key")).unwrap();
+    let mut first = HostStore::load(&path, key).unwrap();
+    let original = first.save_group("original", None).unwrap();
+    let mut stale = HostStore::load(&path, key).unwrap();
+    first.save_group("other", None).unwrap();
+    assert!(stale.save_group("stale", None).is_err());
+    assert_eq!(stale.list_groups().len(), 1);
+    assert_eq!(stale.list_groups()[0].id, original.id);
+}
+
+#[test]
+fn group_max_order_and_same_named_child_are_safe() {
+    let dir = tempdir().unwrap();
+    let mut store = HostStore::load(dir.path().join("hosts.json"), [0; 32]).unwrap();
+    let root = store.save_group_draft(&json!({"name":"same","order":i32::MAX})).unwrap();
+    assert!(store.save_group("next", None).is_err());
+    let child = store.save_group("same", Some(root.id.clone())).unwrap();
+    store.delete_group(&root.id).unwrap();
+    assert_eq!(store.list_groups()[0].id, child.id);
 }

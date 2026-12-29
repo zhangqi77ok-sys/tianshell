@@ -124,7 +124,6 @@ impl HostStore {
         }
         if let Some(id) = id.clone() {
             if let Some(pos) = self.groups.iter().position(|g| g.id == id) {
-                let prev = self.groups[pos].clone();
                 self.groups[pos].name = name;
                 if parent_present {
                     self.groups[pos].parent_id = parent_id;
@@ -133,22 +132,16 @@ impl HostStore {
                     self.groups[pos].order = order;
                 }
                 let group = self.groups[pos].clone();
-                if let Err(err) = self.persist() {
-                    self.groups[pos] = prev;
-                    return Err(err);
-                }
+                self.persist()?;
                 return Ok(group);
             }
         }
-        let next_order = order.unwrap_or_else(|| {
-            self.groups
-                .iter()
-                .filter(|g| g.parent_id == parent_id)
-                .map(|g| g.order)
-                .max()
-                .map(|m| m + 1)
-                .unwrap_or(0)
-        });
+        let next_order = match order {
+            Some(order) => order,
+            None => self.groups.iter().filter(|g| g.parent_id == parent_id)
+                .map(|g| g.order).max().unwrap_or(-1).checked_add(1)
+                .ok_or_else(|| StoreError::Invalid("分组顺序已到上限，请重新排序后再添加。".into()))?,
+        };
         let group = HostGroup {
             id: id.unwrap_or_else(|| Uuid::new_v4().to_string()),
             name,
@@ -156,10 +149,7 @@ impl HostStore {
             order: next_order,
         };
         self.groups.push(group.clone());
-        if let Err(err) = self.persist() {
-            self.groups.pop();
-            return Err(err);
-        }
+        self.persist()?;
         Ok(group)
     }
 
@@ -251,7 +241,6 @@ impl HostStore {
         moved_id: Option<&str>,
         new_parent: Option<Option<&str>>,
     ) -> Result<Vec<HostGroup>, StoreError> {
-        let prev_groups = self.groups.clone();
         if let (Some(mid), Some(parent_opt)) = (moved_id, new_parent) {
             let trimmed_mid = mid.trim();
             let Some(moved_group) = self.groups.iter().find(|g| g.id == trimmed_mid) else {
@@ -285,13 +274,9 @@ impl HostStore {
             }
         }
         if applied == 0 && moved_id.is_none() {
-            self.groups = prev_groups;
             return Err(StoreError::Invalid("请提供有效的分组排序列表".into()));
         }
-        if let Err(err) = self.persist() {
-            self.groups = prev_groups;
-            return Err(err);
-        }
+        self.persist()?;
         Ok(self.list_groups_sorted())
     }
 
@@ -310,15 +295,13 @@ impl HostStore {
         let promoted_parent = self.groups[pos].parent_id.clone();
         // 删除父分组前检查子分组上移一级后是否与上级已有分组重名
         for child in self.groups.iter().filter(|g| g.parent_id.as_deref() == Some(id)) {
-            if self.group_name_taken(&child.name, promoted_parent.as_deref(), Some(&child.id)) {
+            if self.group_name_taken(&child.name, promoted_parent.as_deref(), Some(id)) {
                 return Err(StoreError::Invalid(format!(
                     "无法删除分组：子分组「{}」上移后与上级已有同名分组冲突，请先重命名",
                     child.name
                 )));
             }
         }
-        let prev_groups = self.groups.clone();
-        let prev_hosts = self.hosts.clone();
         self.groups.remove(pos);
         // 删除父分组时，直接子分组上移一级，不丢失或孤立子分组
         for g in &mut self.groups {
@@ -336,11 +319,7 @@ impl HostStore {
                 host.group_id = None;
             }
         }
-        if let Err(err) = self.persist() {
-            self.groups = prev_groups;
-            self.hosts = prev_hosts;
-            return Err(err);
-        }
+        self.persist()?;
         Ok(())
     }
 
@@ -411,9 +390,22 @@ impl HostStore {
         result.map(|h| h.to_public())
     }
 
+    /// ID 优先，嵌套后不同父组允许重名，不能猜测命令或导入的目标。
+    pub(crate) fn resolve_group(&self, query: &str) -> Result<Option<&HostGroup>, StoreError> {
+        if let Some(group) = self.groups.iter().find(|g| g.id == query) {
+            return Ok(Some(group));
+        }
+        let mut matches = self.groups.iter().filter(|g| g.name.eq_ignore_ascii_case(query));
+        let first = matches.next();
+        if matches.next().is_some() {
+            return Err(StoreError::Invalid(format!("多个分组都叫「{query}」，请使用分组 ID 指定目标。")));
+        }
+        Ok(first)
+    }
+
     /// 在当前主机事务内解析已有分组或暂存新的顶层分组。
     fn stage_group(&mut self, name: &str) -> Result<String, StoreError> {
-        if let Some(found) = self.groups.iter().find(|g| g.id == name || g.name.eq_ignore_ascii_case(name)) {
+        if let Some(found) = self.resolve_group(name)? {
             return Ok(found.id.clone());
         }
         let name = require_text(Some(&json!(name)), "分组名称", 48)?;
@@ -594,40 +586,28 @@ impl HostStore {
             return Err(StoreError::Invalid("请指定要移动的主机".into()));
         }
         let now = iso_now();
-        let mut rollback: Vec<(usize, Option<String>, String)> = Vec::new();
+        let mut changed = false;
         for &pos in &positions {
             if self.hosts[pos].group_id != target {
-                rollback.push((pos, self.hosts[pos].group_id.clone(), self.hosts[pos].updated_at.clone()));
+                changed = true;
                 self.hosts[pos].group_id = target.clone();
                 self.hosts[pos].updated_at = now.clone();
             }
         }
-        if !rollback.is_empty() {
-            if let Err(err) = self.persist() {
-                for (pos, prev_group, prev_updated) in rollback {
-                    self.hosts[pos].group_id = prev_group;
-                    self.hosts[pos].updated_at = prev_updated;
-                }
-                return Err(err);
-            }
+        if changed {
+            self.persist()?;
         }
         Ok(positions.into_iter().map(|pos| self.hosts[pos].to_public()).collect())
     }
 
     pub fn delete(&mut self, id: &str) -> Result<bool, StoreError> {
-        if self.hosts.iter().any(|h| h.jump_host_id.as_deref() == Some(id)) {
-            return Err(StoreError::Invalid("还有主机使用这台跳板机，请先调整它们的跳板设置后再删除。".into()));
-        }
-        let before = self.hosts.len();
-        self.hosts.retain(|h| h.id != id);
-        if self.hosts.len() == before {
+        if !self.hosts.iter().any(|h| h.id == id) {
             return Ok(false);
         }
-        self.persist()?;
-        Ok(true)
+        self.delete_hosts(&[id.to_owned()]).map(|n| n == 1)
     }
 
-    /// 批量删除主机并清理跳板机引用（单次原子落盘，失败整体回滚）。
+    /// 先检查整个删除集合，保留集合外主机的跳板路径。
     pub fn delete_hosts(&mut self, ids: &[String]) -> Result<usize, StoreError> {
         let id_set: std::collections::HashSet<&str> = ids
             .iter()
@@ -637,22 +617,17 @@ impl HostStore {
         if id_set.is_empty() {
             return Err(StoreError::Invalid("请指定要删除的主机".into()));
         }
-        let prev_hosts = self.hosts.clone();
+        if self.hosts.iter().any(|h| !id_set.contains(h.id.as_str())
+            && h.jump_host_id.as_deref().is_some_and(|jump| id_set.contains(jump))) {
+            return Err(StoreError::Invalid(
+                "还有未选中的主机使用这台跳板机，请先调整跳板设置，或同时选中依赖它的主机。".into()
+            ));
+        }
+        let before = self.hosts.len();
         self.hosts.retain(|h| !id_set.contains(h.id.as_str()));
-        let removed = prev_hosts.len() - self.hosts.len();
-        if removed == 0 {
-            return Ok(0);
-        }
-        for host in &mut self.hosts {
-            if let Some(jump_id) = host.jump_host_id.as_deref() {
-                if id_set.contains(jump_id) {
-                    host.jump_host_id = None;
-                }
-            }
-        }
-        if let Err(err) = self.persist() {
-            self.hosts = prev_hosts;
-            return Err(err);
+        let removed = before - self.hosts.len();
+        if removed > 0 {
+            self.persist()?;
         }
         Ok(removed)
     }

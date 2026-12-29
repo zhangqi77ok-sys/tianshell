@@ -644,18 +644,10 @@ pub fn select_batch_hosts(
         }
     }
     if let Some(gq) = group_q {
-        let group_ids: HashSet<String> = store
-            .list_groups()
-            .iter()
-            .filter(|g| g.id == gq || g.name.eq_ignore_ascii_case(gq))
-            .map(|g| g.id.clone())
-            .collect();
+        let group = store.resolve_group(gq).map_err(|err| err.to_string())?
+            .ok_or_else(|| format!("未找到分组「{gq}」，请刷新分组列表后重试。"))?;
         for rec in store.list() {
-            let matched = rec
-                .group_id
-                .as_deref()
-                .map(|gid| gid == gq || group_ids.contains(gid))
-                .unwrap_or(false);
+            let matched = rec.group_id.as_ref() == Some(&group.id);
             if matched && seen.insert(rec.id.clone()) {
                 picked.push(rec.clone());
             }
@@ -784,6 +776,11 @@ __DISK__
         let by_tag = select_batch_hosts(&store, &[], None, Some("NGINX"), 32).unwrap();
         assert_eq!(by_tag.len(), 1);
         assert_eq!(by_tag[0].alias, "web-1");
+        // 同名子组不能扩大批量命令范围，精确 ID 仍可用。
+        let parent = store.save_group("other", None).unwrap();
+        store.save_group("WebCluster", Some(parent.id)).unwrap();
+        assert!(select_batch_hosts(&store, &[], Some("webcluster"), None, 32).is_err());
+        assert_eq!(select_batch_hosts(&store, &[], Some(&group.id), None, 32).unwrap().len(), 2);
         // 指定不存在的主机必须报错
         assert!(select_batch_hosts(&store, &["ghost".into()], None, None, 32).is_err());
     }
