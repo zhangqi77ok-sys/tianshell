@@ -185,6 +185,7 @@ pub fn effective_download_dir(configured: &str) -> PathBuf {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AppSettings {
     #[serde(rename = "monitorIntervalMs")]
     pub monitor_interval_ms: u64,

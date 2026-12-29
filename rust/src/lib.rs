@@ -21,6 +21,7 @@ pub mod screen;
 pub mod sftp;
 pub mod shared_ssh;
 pub mod ssh;
+mod snapshot;
 pub mod state;
 pub mod store;
 pub mod terminal;

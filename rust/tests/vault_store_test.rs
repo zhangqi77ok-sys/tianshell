@@ -222,3 +222,67 @@ fn sudo_store_roundtrip() {
     draft["clearSudoPassword"] = json!(true);
     assert_eq!(serde_json::to_value(store.save_draft(&draft).unwrap()).unwrap()["hasSudoPassword"], false);
 }
+
+#[test]
+fn stale_settings_cannot_replace_new_policy_or_publish_failed_edit() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("settings.json");
+    let mut first = SettingsStore::load(&path).unwrap();
+    let mut stale = SettingsStore::load(&path).unwrap();
+    first.apply_patch(&json!({"mcpPolicy":"paused"})).unwrap();
+    let before = stale.get().clone();
+    assert!(stale.apply_patch(&json!({"fontSize":19})).is_err());
+    assert_eq!(stale.get(), &before);
+    assert_eq!(SettingsStore::load(&path).unwrap().get().mcp_policy, "paused");
+}
+
+#[test]
+fn recover_previous_snippets_and_reject_future_host_version() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("snippets.json");
+    let mut store = SnippetStore::load(&path).unwrap();
+    for name in ["one", "two"] {
+        store.save_draft(&json!({"name":name,"command":"pwd"})).unwrap();
+    }
+    std::fs::write(&path, "{").unwrap();
+    assert_eq!(SnippetStore::load(&path).unwrap().list()[0].name, "one");
+    let hosts = dir.path().join("hosts.json");
+    std::fs::write(&hosts, r#"{"version":99}"#).unwrap();
+    assert!(HostStore::load(&hosts, [1;32]).is_err());
+}
+
+#[test]
+fn concurrent_key_creation_returns_one_key() {
+    let dir = tempdir().unwrap();
+    let barrier = std::sync::Barrier::new(12);
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..12).map(|_| scope.spawn(|| {
+            barrier.wait();
+            load_or_create_master_key(&dir.path().join("vault.key")).unwrap()
+        })).collect();
+        let keys: Vec<_> = workers.into_iter().map(|w| w.join().unwrap()).collect();
+        assert!(keys.iter().all(|key| key == &keys[0]));
+    });
+}
+
+#[test]
+fn groups_reject_cycles_and_reparent_on_delete() {
+    let dir = tempdir().unwrap();
+    let mut hosts = HostStore::load(dir.path().join("hosts.json"), [0;32]).unwrap();
+    let a = hosts.save_group("a", None).unwrap();
+    let b = hosts.save_group("b", Some(a.id.clone())).unwrap();
+    assert!(hosts.save_group_draft(&json!({"name":"a","id":a.id,"parentId":b.id})).is_err());
+    hosts.delete_group(&a.id).unwrap();
+    assert_eq!(hosts.list_groups()[0].parent_id, None);
+}
+
+#[test]
+fn empty_history_and_bom_settings_remain_readable() {
+    let dir = tempdir().unwrap();
+    let history = dir.path().join("command-history.json");
+    std::fs::write(&history, "").unwrap();
+    assert!(tianshell_core::history::CommandHistory::open(history).is_ok());
+    let settings = dir.path().join("settings.json");
+    std::fs::write(&settings, "\u{feff}{\"theme\":\"light\",\"mcpPolicy\":\"paused\"}").unwrap();
+    assert_eq!(SettingsStore::load(settings).unwrap().get().mcp_policy, "paused");
+}

@@ -2,14 +2,14 @@
 //!
 //! The binding is a reminder for a coding tool. It does not sync files.
 
-use std::fs;
 use std::path::PathBuf;
 use std::sync::Mutex;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use crate::redact::contains_secret;
 use crate::state::lock;
-use crate::util::{iso_now, write_private_atomic};
+use crate::util::iso_now;
+use crate::snapshot::Snapshot;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProjectBinding {
@@ -29,25 +29,15 @@ pub struct ProjectBinding {
 }
 
 pub struct BindingStore {
-    path: PathBuf,
+    file: Mutex<Snapshot>,
     items: Mutex<Vec<ProjectBinding>>,
 }
 
 impl BindingStore {
     pub fn open(path: impl Into<PathBuf>) -> Result<Self, String> {
-        let path = path.into();
-        let items = if path.exists() {
-            let raw = fs::read_to_string(&path).map_err(|err| err.to_string())?;
-            if raw.trim().is_empty() {
-                Vec::new()
-            } else {
-                serde_json::from_str(&raw).map_err(|err| err.to_string())?
-            }
-        } else {
-            Vec::new()
-        };
+        let (file, items) = Snapshot::load(path.into(), false).map_err(|err| err.to_string())?;
         Ok(Self {
-            path,
+            file: Mutex::new(file),
             items: Mutex::new(items),
         })
     }
@@ -85,8 +75,7 @@ impl BindingStore {
                 existing.note = note.filter(|text| !text.trim().is_empty());
                 existing.updated_at = iso_now();
                 let saved = existing.clone();
-                drop(items);
-                self.persist()?;
+                lock(&self.file).persist(&mut *items).map_err(|e| e.to_string())?;
                 return Ok(saved);
             }
         }
@@ -101,8 +90,7 @@ impl BindingStore {
             updated_at: iso_now(),
         };
         items.push(saved.clone());
-        drop(items);
-        self.persist()?;
+        lock(&self.file).persist(&mut *items).map_err(|e| e.to_string())?;
         Ok(saved)
     }
 
@@ -113,15 +101,10 @@ impl BindingStore {
         if items.len() == before {
             return Err("找不到这个路径绑定".into());
         }
-        drop(items);
-        self.persist()
+        lock(&self.file).persist(&mut *items).map_err(|e| e.to_string())
     }
 
-    fn persist(&self) -> Result<(), String> {
-        let items = lock(&self.items);
-        let body = serde_json::to_string_pretty(&*items).map_err(|err| err.to_string())?;
-        write_private_atomic(&self.path, body.as_bytes()).map_err(|err| err.to_string())
-    }
+
 }
 
 fn clean(value: &str, label: &str, max: usize) -> Result<String, String> {

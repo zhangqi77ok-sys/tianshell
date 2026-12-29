@@ -171,7 +171,8 @@ fn hex_encode(bytes: &[u8]) -> String {
 }
 
 pub fn load_or_create_master_key(key_path: &Path) -> Result<[u8; KEY_LEN], VaultError> {
-    if key_path.exists() {
+    let _guard = crate::snapshot::exclusive(key_path)?;
+    if key_path.try_exists()? {
         let raw = fs::read(key_path)?;
         if raw.starts_with(TS1S_HEADER) {
             return Err(VaultError::LegacyElectronKey);
@@ -203,14 +204,14 @@ pub fn load_or_create_master_key(key_path: &Path) -> Result<[u8; KEY_LEN], Vault
         let mut file_bytes = Vec::with_capacity(TS1D_HEADER.len() + protected.len());
         file_bytes.extend_from_slice(TS1D_HEADER);
         file_bytes.extend_from_slice(&protected);
-        fs::write(key_path, file_bytes)?;
+        crate::util::write_private_atomic(key_path, &file_bytes)?;
     }
     #[cfg(not(windows))]
     {
         let mut file_bytes = Vec::with_capacity(TS1R_HEADER.len() + KEY_LEN);
         file_bytes.extend_from_slice(TS1R_HEADER);
         file_bytes.extend_from_slice(&key);
-        fs::write(key_path, &file_bytes)?;
+        crate::util::write_private_atomic(key_path, &file_bytes)?;
     }
     #[cfg(unix)]
     {

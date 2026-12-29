@@ -7,7 +7,8 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use crate::redact::redact_secrets;
 use crate::state::lock;
-use crate::util::{iso_now, write_private_atomic};
+use crate::util::iso_now;
+use crate::snapshot::Snapshot;
 
 const MAX_ENTRIES: usize = 2000;
 
@@ -47,7 +48,7 @@ pub struct HistoryDraft {
 }
 
 pub struct CommandHistory {
-    path: Option<PathBuf>,
+    file: Option<Mutex<Snapshot>>,
     entries: Mutex<Vec<HistoryEntry>>,
     token: Mutex<String>,
 }
@@ -55,26 +56,16 @@ pub struct CommandHistory {
 impl CommandHistory {
     pub fn memory() -> Self {
         Self {
-            path: None,
+            file: None,
             entries: Mutex::new(Vec::new()),
             token: Mutex::new(String::new()),
         }
     }
 
     pub fn open(path: impl Into<PathBuf>) -> Result<Self, String> {
-        let path = path.into();
-        let entries = if path.exists() {
-            let raw = fs::read_to_string(&path).map_err(|err| err.to_string())?;
-            if raw.trim().is_empty() {
-                Vec::new()
-            } else {
-                serde_json::from_str(&raw).map_err(|err| err.to_string())?
-            }
-        } else {
-            Vec::new()
-        };
+        let (file, entries) = Snapshot::load(path.into(), true).map_err(|err| err.to_string())?;
         Ok(Self {
-            path: Some(path),
+            file: Some(Mutex::new(file)),
             entries: Mutex::new(entries),
             token: Mutex::new(String::new()),
         })
@@ -112,8 +103,7 @@ impl CommandHistory {
                 entries.drain(..extra);
             }
         }
-        self.persist();
-        Some(id)
+        self.persist().then_some(id)
     }
 
     pub fn redact_text(&self, text: &str) -> String {
@@ -173,12 +163,15 @@ impl CommandHistory {
         redact_secrets(text, &extra)
     }
 
-    fn persist(&self) {
-        let Some(path) = &self.path else { return };
-        let entries = lock(&self.entries);
-        if let Ok(body) = serde_json::to_string_pretty(&*entries) {
-            let _ = write_private_atomic(path, body.as_bytes());
+    /// 写盘冲突必须可见，不能把未保存的记录作为成功结果。
+    fn persist(&self) -> bool {
+        let Some(file) = &self.file else { return true };
+        let mut entries = lock(&self.entries);
+        if let Err(err) = lock(file).persist(&mut *entries) {
+            eprintln!("命令历史未保存，请检查数据目录。{err}");
+            return false;
         }
+        true
     }
 }
 

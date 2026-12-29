@@ -53,7 +53,7 @@ use crate::updater::{
     default_updates_dir, download_and_verify_installer, launch_detached_silent_installer,
     normalize_version, DownloadErr, UpdateManager,
 };
-use crate::util::{hex_encode, restrict_user_dir, restrict_user_file};
+use crate::util::{hex_encode, restrict_user_dir};
 use crate::vault::load_or_create_master_key;
 
 const JSON_API_BODY_LIMIT: usize = 16 * 1024 * 1024;
@@ -112,7 +112,7 @@ pub fn start_workbench(options: ServerOptions) -> Result<RunningServer, String> 
     }
     let settings = SettingsStore::load(data_dir.join("settings.json")).map_err(|err| err.to_string())?;
     let interval = settings.get().monitor_interval_ms;
-    let token = load_token(&data_dir);
+    let token = load_token(&data_dir).map_err(|e| format!("无法读取工作台令牌，请检查数据目录权限。{e}"))?;
     let history = Arc::new(CommandHistory::open(data_dir.join("command-history.json")).map_err(|err| err.to_string())?);
     history.set_token(&token);
     let hub = SessionHub::new(interval);
@@ -2658,26 +2658,27 @@ fn chosen_port(explicit: Option<u16>) -> u16 {
     std::env::var("TIANSHELL_PORT").ok().and_then(|value| value.trim().parse().ok()).unwrap_or(53921)
 }
 
-fn load_token(dir: &Path) -> String {
+fn load_token(dir: &Path) -> std::io::Result<String> {
     if let Ok(value) = std::env::var("TIANSHELL_TOKEN") {
         let token = value.trim();
         if !token.is_empty() {
-            return token.to_string();
+            return Ok(token.to_string());
         }
     }
     let path = dir.join("mcp.token");
-    if let Ok(existing) = std::fs::read_to_string(&path) {
+    let _guard = crate::snapshot::exclusive(&path)?;
+    if path.try_exists()? {
+        let existing = std::fs::read_to_string(&path)?;
         let token = existing.trim();
         if !token.is_empty() {
-            return token.to_string();
+            return Ok(token.to_string());
         }
     }
     let mut bytes = [0u8; 24];
     rand::thread_rng().fill_bytes(&mut bytes);
     let token = hex_encode(&bytes);
-    let _ = std::fs::write(&path, &token);
-    restrict_user_file(&path);
-    token
+    crate::util::write_private_atomic(&path, token.as_bytes())?;
+    Ok(token)
 }
 
 fn default_snippets() -> Vec<Value> {

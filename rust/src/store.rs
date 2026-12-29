@@ -1,7 +1,5 @@
-use std::fs;
-use std::path::{Path, PathBuf};
-use std::thread;
-use std::time::Duration;
+use crate::snapshot::Snapshot;
+use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use thiserror::Error;
@@ -38,46 +36,8 @@ struct HostsFilePayload {
     pub groups: Vec<HostGroup>,
 }
 
-fn atomic_write_json<T: Serialize>(path: &Path, value: &T) -> Result<(), StoreError> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let data = serde_json::to_string_pretty(value)?;
-    let tmp_path = path.with_extension(format!("tmp.{}", Uuid::new_v4()));
-    fs::write(&tmp_path, data.as_bytes())?;
-    let mut last_err: Option<std::io::Error> = None;
-    for attempt in 0..6 {
-        match fs::rename(&tmp_path, path) {
-            Ok(()) => {
-                last_err = None;
-                break;
-            }
-            Err(err) => {
-                last_err = Some(err);
-                if attempt < 5 {
-                    thread::sleep(Duration::from_millis(20 * (attempt as u64 + 1)));
-                }
-            }
-        }
-    }
-    if let Some(err) = last_err {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(err.into());
-    }
-    crate::util::restrict_user_file(path);
-    Ok(())
-}
-
-fn read_json_or_default<T: for<'de> Deserialize<'de> + Default>(path: &Path) -> Result<T, StoreError> {
-    if !path.exists() {
-        return Ok(T::default());
-    }
-    let raw = fs::read_to_string(path)?;
-    Ok(serde_json::from_str(&raw)?)
-}
-
 pub struct HostStore {
-    path: PathBuf,
+    file: Snapshot,
     key: [u8; 32],
     hosts: Vec<HostRecord>,
     groups: Vec<HostGroup>,
@@ -86,9 +46,12 @@ pub struct HostStore {
 impl HostStore {
     pub fn load(path: impl Into<PathBuf>, key: [u8; 32]) -> Result<Self, StoreError> {
         let p: PathBuf = path.into();
-        let payload: HostsFilePayload = read_json_or_default(&p)?;
+        let (file, payload) = Snapshot::load::<HostsFilePayload>(p, false)?;
+        if payload.version > 1 {
+            return Err(StoreError::Invalid("主机库由较新版本创建，请先升级 TianShell。".into()));
+        }
         Ok(Self {
-            path: p,
+            file,
             key,
             hosts: payload.hosts,
             groups: payload.groups,
@@ -130,7 +93,9 @@ impl HostStore {
         } else {
             None
         };
-        let order = draft.get("order").and_then(|v| v.as_i64()).map(|n| n as i32);
+        self.check_group_parent(id.as_deref(), parent_id.as_deref())?;
+        let order = draft.get("order").map(|v| v.as_i64().and_then(|n| i32::try_from(n).ok())
+            .ok_or_else(|| StoreError::Invalid("分组顺序超出范围，请输入有效整数。".into()))).transpose()?;
         if self.group_name_taken(&name, id.as_deref()) {
             return Err(StoreError::Invalid(format!("已经有叫「{name}」的分组了")));
         }
@@ -159,6 +124,21 @@ impl HostStore {
         Ok(group)
     }
 
+    /// 只允许选择存在且不会形成循环的父分组。
+    fn check_group_parent(&self, id: Option<&str>, parent: Option<&str>) -> Result<(), StoreError> {
+        let mut next = parent;
+        let mut seen = std::collections::HashSet::new();
+        while let Some(key) = next {
+            if Some(key) == id || !seen.insert(key) {
+                return Err(StoreError::Invalid("分组层级出现循环，请重新选择上级分组。".into()));
+            }
+            next = self.groups.iter().find(|g| g.id == key)
+                .ok_or_else(|| StoreError::Invalid("上级分组已不存在，请刷新列表后重试。".into()))?
+                .parent_id.as_deref();
+        }
+        Ok(())
+    }
+
     fn group_name_taken(&self, name: &str, except_id: Option<&str>) -> bool {
         self.groups.iter().any(|group| group.name.eq_ignore_ascii_case(name) && Some(group.id.as_str()) != except_id)
     }
@@ -168,6 +148,11 @@ impl HostStore {
         self.groups.retain(|g| g.id != id);
         if self.groups.len() == before {
             return Err(StoreError::Invalid("找不到这个分组".into()));
+        }
+        for child in &mut self.groups {
+            if child.parent_id.as_deref() == Some(id) {
+                child.parent_id = None;
+            }
         }
         for host in &mut self.hosts {
             if host.group_id.as_deref() == Some(id) {
@@ -199,26 +184,7 @@ impl HostStore {
         Ok(record)
     }
 
-    /// 落盘失败也回滚内存授权，不能在用户看到保存失败后放行明文请求。
-    fn persist_draft(&mut self, record: &HostRecord, previous: Option<HostRecord>) -> Result<(), StoreError> {
-        let pos = self.hosts.iter().position(|h| h.id == record.id).unwrap_or(self.hosts.len());
-        if previous.is_some() {
-            self.hosts[pos] = record.clone();
-        } else {
-            self.hosts.push(record.clone());
-        }
-        if let Err(err) = self.persist() {
-            if let Some(old) = previous {
-                self.hosts[pos] = old;
-            } else {
-                self.hosts.pop();
-            }
-            return Err(err);
-        }
-        Ok(())
-    }
-
-    /// 编辑时空密码表示保留，仅显式清除才恢复使用 SSH 登录密码。
+    /// 编辑未填写的凭据沿用原值，授权字段独立校验。
     fn sudo_settings(&self, draft: &Value, old: Option<&HostRecord>) -> Result<crate::types::SudoSettings, StoreError> {
         let mut settings = old.map(|h| h.sudo.clone()).unwrap_or_default();
         if draft.get("sudoUsername").is_some() {
@@ -346,11 +312,7 @@ impl HostStore {
         if self.hosts.iter().any(|h| h.id != record.id && h.alias.eq_ignore_ascii_case(&record.alias)) {
             return Err(StoreError::DuplicateAlias(record.alias));
         }
-        if let Some(jump_id) = &record.jump_host_id {
-            self.check_cycle(&record.id, jump_id)?;
-        }
-        self.persist_draft(&record, existing)?;
-        Ok(record.to_public())
+        Ok(self.save(record)?.to_public())
     }
 
     pub fn set_notes(&mut self, query: &str, notes: Option<String>) -> Result<PublicHost, StoreError> {
@@ -437,26 +399,32 @@ impl HostStore {
         Ok(())
     }
 
-    fn persist(&self) -> Result<(), StoreError> {
+    fn persist(&mut self) -> Result<(), StoreError> {
         let payload = HostsFilePayload {
             version: 1,
             hosts: self.hosts.clone(),
             groups: self.groups.clone(),
         };
-        atomic_write_json(&self.path, &payload)
+        if let Err(error) = self.file.commit(&payload) {
+            let previous: HostsFilePayload = self.file.previous()?;
+            self.hosts = previous.hosts;
+            self.groups = previous.groups;
+            return Err(error.into());
+        }
+        Ok(())
     }
 }
 
 pub struct SnippetStore {
-    path: PathBuf,
+    file: Snapshot,
     snippets: Vec<Snippet>,
 }
 
 impl SnippetStore {
     pub fn load(path: impl Into<PathBuf>) -> Result<Self, StoreError> {
         let p: PathBuf = path.into();
-        let snippets: Vec<Snippet> = read_json_or_default(&p)?;
-        Ok(Self { path: p, snippets })
+        let (file, snippets) = Snapshot::load::<Vec<Snippet>>(p, true)?;
+        Ok(Self { file, snippets })
     }
 
     pub fn list(&self) -> &[Snippet] {
@@ -478,7 +446,7 @@ impl SnippetStore {
         } else {
             self.snippets.push(snippet.clone());
         }
-        atomic_write_json(&self.path, &self.snippets)?;
+        self.file.persist(&mut self.snippets)?;
         Ok(snippet)
     }
 
@@ -515,21 +483,22 @@ impl SnippetStore {
         if self.snippets.len() == before {
             return Err(StoreError::Invalid("找不到该快捷命令".into()));
         }
-        atomic_write_json(&self.path, &self.snippets)?;
+        self.file.persist(&mut self.snippets)?;
         Ok(())
     }
 }
 
 pub struct SettingsStore {
-    path: PathBuf,
+    file: Snapshot,
     settings: AppSettings,
 }
 
 impl SettingsStore {
     pub fn load(path: impl Into<PathBuf>) -> Result<Self, StoreError> {
         let p: PathBuf = path.into();
-        let settings = normalize_settings(read_json_or_default(&p)?);
-        Ok(Self { path: p, settings })
+        let (file, settings) = Snapshot::load(p, false)?;
+        let settings = normalize_settings(settings);
+        Ok(Self { file, settings })
     }
 
     pub fn get(&self) -> &AppSettings {
@@ -537,8 +506,9 @@ impl SettingsStore {
     }
 
     pub fn update(&mut self, settings: AppSettings) -> Result<AppSettings, StoreError> {
-        self.settings = normalize_settings(settings);
-        atomic_write_json(&self.path, &self.settings)?;
+        let next = normalize_settings(settings);
+        self.file.commit(&next)?;
+        self.settings = next;
         Ok(self.settings.clone())
     }
 
@@ -594,15 +564,15 @@ impl SettingsStore {
 }
 
 pub struct TunnelStore {
-    path: PathBuf,
+    file: Snapshot,
     rules: Vec<TunnelRule>,
 }
 
 impl TunnelStore {
     pub fn load(path: impl Into<PathBuf>) -> Result<Self, StoreError> {
         let p: PathBuf = path.into();
-        let rules: Vec<TunnelRule> = read_json_or_default(&p)?;
-        Ok(Self { path: p, rules })
+        let (file, rules) = Snapshot::load::<Vec<TunnelRule>>(p, false)?;
+        Ok(Self { file, rules })
     }
 
     pub fn list(&self) -> &[TunnelRule] {
@@ -658,7 +628,7 @@ impl TunnelStore {
         } else {
             self.rules.push(rule.clone());
         }
-        atomic_write_json(&self.path, &self.rules)?;
+        self.file.persist(&mut self.rules)?;
         Ok(rule)
     }
 
@@ -668,7 +638,7 @@ impl TunnelStore {
         if self.rules.len() == before {
             return Err(StoreError::Invalid("找不到该隧道规则".into()));
         }
-        atomic_write_json(&self.path, &self.rules)?;
+        self.file.persist(&mut self.rules)?;
         Ok(())
     }
 }
