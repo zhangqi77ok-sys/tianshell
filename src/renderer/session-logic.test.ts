@@ -345,3 +345,9 @@ test('All 是可搜索的普通分类，空分类才表示全部', () => {
   assert.deepEqual(filterQuickOps(ops, ' all ', 'pwd'), [ops[0]]);
   assert.deepEqual(filterQuickOps(ops, '', 'pwd'), ops);
 });
+
+test('终端解码保留所有字节，包括多字节 UTF-8 的分包边界', async () => {
+  const { decodeTerminalBytes } = await import('./terminal-output.ts');
+  const bytes = Uint8Array.from({ length: 8192 }, (_, i) => i % 256);
+  assert.deepEqual(decodeTerminalBytes(Buffer.from(bytes).toString('base64')), bytes);
+});

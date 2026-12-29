@@ -6221,6 +6221,14 @@ WARNING: This link could potentially be dangerous`)) {
       return current;
     };
   }
+  function decodeTerminalBytes(encoded) {
+    const native = Uint8Array;
+    if (native.fromBase64) return native.fromBase64(encoded);
+    const binary = atob(encoded);
+    const data = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) data[i] = binary.charCodeAt(i);
+    return data;
+  }
 
   // src/renderer/renderer.ts
   var import_xterm = __toESM(require_xterm(), 1);
@@ -10347,7 +10355,7 @@ WARNING: This link could potentially be dangerous`)) {
     const type = String(msg.type || "");
     if (type === "term:data" && typeof msg.sessionId === "string" && typeof msg.data === "string") {
       const tab = tabs.get(msg.sessionId);
-      if (tab && !tab.closed) void tab.output(Uint8Array.from(atob(msg.data), (c) => c.charCodeAt(0)));
+      if (tab && !tab.closed) void tab.output(decodeTerminalBytes(msg.data));
     } else if ((type === "term:closed" || type === "session:closed") && typeof msg.sessionId === "string") {
       markClosed(msg.sessionId);
     } else if (type === "session:opened" && msg.session && typeof msg.session === "object") {

@@ -32,7 +32,7 @@ pub struct AppState {
     pub downloaded_files: Arc<Mutex<std::collections::HashSet<PathBuf>>>,
     pub download_grants: Arc<Mutex<DownloadGrants>>,
     pub sse: Arc<SseHub>,
-    pub mcp_sessions: Arc<Mutex<std::collections::HashSet<String>>>,
+    pub mcp_sessions: Arc<Mutex<std::collections::VecDeque<String>>>,
     pub updater: Arc<UpdateManager>,
     pub stopping: Arc<AtomicBool>,
 }

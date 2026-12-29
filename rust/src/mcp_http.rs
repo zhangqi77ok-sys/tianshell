@@ -113,7 +113,7 @@ pub async fn delete_mcp(State(state): State<AppState>, headers: HeaderMap, Query
         return err;
     }
     if let Some(session_id) = session_header(&headers) {
-        lock(&state.mcp_sessions).remove(&session_id);
+        lock(&state.mcp_sessions).retain(|id| id != &session_id);
     }
     StatusCode::NO_CONTENT.into_response()
 }
@@ -309,9 +309,9 @@ async fn dispatch_one(state: &AppState, value: Value, session_header: Option<Str
         let session_id = Uuid::new_v4().to_string();
         let mut sessions = lock(&state.mcp_sessions);
         if sessions.len() >= MAX_MCP_SESSIONS {
-            sessions.clear();
+            sessions.pop_front();
         }
-        sessions.insert(session_id.clone());
+        sessions.push_back(session_id.clone());
         return match response {
             Some(body) => DispatchOutcome::Reply(body, Some(session_id)),
             None => DispatchOutcome::Accepted(Some(session_id)),

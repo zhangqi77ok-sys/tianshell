@@ -184,6 +184,11 @@ impl<V> BoundedMap<V> {
         self.map.get(key)
     }
 
+    /// 按插入顺序读取未淘汰的记录。
+    pub(crate) fn values(&self) -> impl Iterator<Item = &V> {
+        self.order.iter().filter_map(|k| self.map.get(k))
+    }
+
     pub fn len(&self) -> usize {
         self.map.len()
     }
@@ -248,24 +253,8 @@ impl SessionHub {
         let screens = Arc::new(Mutex::new(HashMap::new()));
         let history = Arc::new(Mutex::new(None));
         let finished = Arc::new(Mutex::new(BoundedMap::new(MAX_FINISHED_JOBS)));
-        let pump_screens = screens.clone();
-        let pump_history = history.clone();
-        let pump_finished = finished.clone();
-        let pump_events = events.clone();
         let mut pump_rx = events.subscribe();
-        std::thread::Builder::new()
-            .name("term-screen".into())
-            .spawn(move || {
-                loop {
-                    match pump_rx.blocking_recv() {
-                        Ok(raw) => apply_terminal_output(&raw, &pump_screens, &pump_history, &pump_finished, &pump_events),
-                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                        Err(broadcast::error::RecvError::Closed) => break,
-                    }
-                }
-            })
-            .expect("无法启动终端回放线程");
-        Arc::new(Self {
+        let hub = Arc::new(Self {
             tabs: Mutex::new(HashMap::new()),
             screens,
             job_index: Arc::new(Mutex::new(BoundedMap::new(MAX_JOB_INDEX))),
@@ -273,7 +262,25 @@ impl SessionHub {
             history,
             events,
             interval: Arc::new(AtomicU64::new(interval_ms.clamp(1000, 10_000))),
-        })
+        });
+        // 回放线程不能持有永久发送端，否则最后一个工作台关闭后仍会阻塞。
+        let weak = Arc::downgrade(&hub);
+        std::thread::Builder::new()
+            .name("term-screen".into())
+            .spawn(move || loop {
+                let raw = match pump_rx.blocking_recv() {
+                    Ok(raw) => raw,
+                    Err(broadcast::error::RecvError::Lagged(n)) => {
+                        eprintln!("终端回放积压，已遗漏 {n} 条事件，请核对终端状态。");
+                        continue;
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
+                };
+                let Some(hub) = weak.upgrade() else { break };
+                apply_terminal_output(&raw, &hub);
+            })
+            .expect("无法启动终端回放线程");
+        hub
     }
 
     pub fn set_history(&self, history: Arc<CommandHistory>) {
@@ -561,6 +568,7 @@ impl SessionHub {
 
     pub fn write_input(&self, session_id: &str, data: &str, source: &str) -> Result<(), String> {
         let mind = self.mind(session_id)?;
+        self.write_raw(session_id, data)?;
         let submitted = {
             let mut mind = lock(&mind);
             let (tail, _) = mind.screen.text(256);
@@ -595,7 +603,7 @@ impl SessionHub {
                 self.broadcast(serde_json::json!({"type": "catalog:changed", "kind": "history"}));
             }
         }
-        self.write_raw(session_id, data)
+        Ok(())
     }
 
     pub fn begin_command(&self, session_id: &str, command: &str, source: &str) -> Result<JobView, String> {
@@ -679,16 +687,17 @@ impl SessionHub {
     pub fn wait_job(&self, job_id: &str, timeout: Duration) -> Result<JobView, String> {
         let deadline = Instant::now() + timeout;
         loop {
-            let view = self.poll_job(job_id)?;
-            if view.done {
+            // 回放线程会在收到结束标记时发布快照；等待中不复制整份输出。
+            if let Some(view) = lock(&self.finished).get(job_id).filter(|v| v.done).cloned() {
                 return Ok(view);
             }
-            if Instant::now() >= deadline {
-                let mut view = view;
-                view.timed_out = true;
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() || lock(&self.job_index).get(job_id).is_none() {
+                let mut view = self.poll_job(job_id)?;
+                view.timed_out = !view.done;
                 return Ok(view);
             }
-            std::thread::sleep(Duration::from_millis(40));
+            std::thread::sleep(left.min(Duration::from_millis(40)));
         }
     }
 
@@ -859,8 +868,7 @@ impl SessionHub {
     pub fn sample_metrics(&self, session_id: &str) -> Result<crate::monitor::ServerMetrics, String> {
         let remote = self.remote(session_id)?;
         let side = remote.side.clone();
-        let mut previous = lock(&remote.probes);
-        poll_probe(&mut previous, Instant::now(), || exec_probe(&side))
+        sample_probe(&side, &remote.probes)
     }
 
     fn remote(&self, session_id: &str) -> Result<RemoteTab, String> {
@@ -948,35 +956,34 @@ fn snapshot(session_id: &str, mind: &TabMind) -> Option<JobView> {
     })
 }
 
-fn apply_terminal_output(
-    raw: &str,
-    screens: &Mutex<HashMap<String, Arc<Mutex<TabMind>>>>,
-    history: &Mutex<Option<Arc<CommandHistory>>>,
-    finished: &Mutex<BoundedMap<JobView>>,
-    events: &broadcast::Sender<String>,
-) {
+fn apply_terminal_output(raw: &str, hub: &SessionHub) {
     let Ok(msg) = serde_json::from_str::<Value>(raw) else { return };
-    if msg.get("type").and_then(|value| value.as_str()) != Some("term:data") {
-        return;
+    let Some(session_id) = msg.get("sessionId").and_then(Value::as_str) else { return };
+    match msg["type"].as_str() {
+        Some("term:closed") => return hub.close_session(session_id),
+        Some("term:data") => {}
+        _ => return,
     }
-    let Some(session_id) = msg.get("sessionId").and_then(|value| value.as_str()) else { return };
     let Some(data) = msg.get("data").and_then(|value| value.as_str()) else { return };
     let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(data) else { return };
-    let Some(mind) = lock(screens).get(session_id).cloned() else { return };
+    let Some(mind) = lock(&hub.screens).get(session_id).cloned() else { return };
     let (finish, view) = {
         let mut mind = lock(&mind);
         mind.screen.ingest(&bytes);
+        // 没有新完成事件时不要为每帧复制整个终端记录。
+        if mind.job.as_ref().is_none_or(|job| job.done) { return; }
         let finish = observe_job(&mut mind);
-        let view = snapshot(session_id, &mind).filter(|view| view.done);
+        if !mind.job.as_ref().is_some_and(|job| job.done) { return; }
+        let view = snapshot(session_id, &mind);
         (finish, view)
     };
     if let Some(view) = view {
-        lock(finished).insert(view.job_id.clone(), view);
+        lock(&hub.finished).insert(view.job_id.clone(), view);
     }
     if let Some(finish) = finish {
-        if let Some(history) = lock(history).clone() {
+        if let Some(history) = lock(&hub.history).clone() {
             history.finish(&finish.id, finish.exit_code, finish.cwd, finish.ok);
-            let _ = events.send(serde_json::json!({"type": "catalog:changed", "kind": "history"}).to_string());
+            let _ = hub.events.send(serde_json::json!({"type": "catalog:changed", "kind": "history"}).to_string());
         }
     }
 }
@@ -1010,19 +1017,27 @@ fn exec_probe(ssh: &SideSsh) -> Result<String, String> {
     })?
 }
 
-struct ResetTimeout<'a>(&'a Session);
+struct ResetTimeout<'a>(&'a Session, u32);
 
 impl<'a> ResetTimeout<'a> {
     fn arm(session: &'a Session, timeout_ms: u32) -> Self {
+        let previous = session.timeout();
         session.set_timeout(timeout_ms);
-        Self(session)
+        Self(session, previous)
     }
 }
 
 impl Drop for ResetTimeout<'_> {
     fn drop(&mut self) {
-        self.0.set_timeout(0);
+        self.0.set_timeout(self.1);
     }
+}
+
+/// 远端采样在锁外完成，锁内只更新上一拍数据。
+fn sample_probe(ssh: &SideSsh, probes: &Mutex<Option<ProbeHistory>>) -> Result<crate::monitor::ServerMetrics, String> {
+    let raw = exec_probe(ssh)?;
+    let mut previous = lock(probes);
+    poll_probe(&mut previous, Instant::now(), || Ok(raw))
 }
 
 fn metrics_loop(
@@ -1036,10 +1051,7 @@ fn metrics_loop(
     // These 200ms steps only notice tab close. They are not a second probe
     // and they do not run on the PTY thread.
     while !stop.load(Ordering::Relaxed) {
-        let sample = {
-            let mut previous = lock(&probes);
-            poll_probe(&mut previous, Instant::now(), || exec_probe(&ssh))
-        };
+        let sample = sample_probe(&ssh, &probes);
         if let Ok(metrics) = sample {
             if let Ok(value) = serde_json::to_value(&metrics) {
                 let _ = events.send(
@@ -1215,4 +1227,24 @@ fn cancel_requires_delivery_and_stays_pending_until_completion() {
     let view = hub.cancel_job("live").unwrap();
     hub.close_session(&id);
     assert!(!view.done);
+}
+
+#[test]
+fn terminal_pump_releases_bus_and_closed_tab() {
+    let hub = SessionHub::new(1000);
+    let tab = hub.open_local(80, 24).unwrap();
+    hub.broadcast(json!({"type":"term:closed","sessionId":tab.session_id}));
+    for _ in 0..100 {
+        if hub.list_sessions().is_empty() { break; }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let removed = hub.list_sessions().is_empty();
+    hub.close_all();
+    let events = hub.subscribe();
+    drop(hub);
+    for _ in 0..100 {
+        if events.is_closed() { break; }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(removed && events.is_closed());
 }

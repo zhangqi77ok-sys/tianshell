@@ -1,5 +1,5 @@
 import { FitAddon } from '@xterm/addon-fit';
-import { createArrowRepeat, createTerminalOutput } from './terminal-output.js';
+import { createArrowRepeat, createTerminalOutput, decodeTerminalBytes } from './terminal-output.js';
 import { Terminal } from '@xterm/xterm';
 import '@xterm/xterm/css/xterm.css';
 import './styles.css';
@@ -496,7 +496,7 @@ function handleWsEvent(msg: Record<string, unknown>): void {
   const type = String(msg.type || '');
   if (type === 'term:data' && typeof msg.sessionId === 'string' && typeof msg.data === 'string') {
     const tab = tabs.get(msg.sessionId);
-    if (tab && !tab.closed) void tab.output(Uint8Array.from(atob(msg.data), (c) => c.charCodeAt(0)));
+    if (tab && !tab.closed) void tab.output(decodeTerminalBytes(msg.data));
   } else if ((type === 'term:closed' || type === 'session:closed') && typeof msg.sessionId === 'string') {
     markClosed(msg.sessionId);
   } else if (type === 'session:opened' && msg.session && typeof msg.session === 'object') {

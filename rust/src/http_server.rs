@@ -154,7 +154,7 @@ pub fn start_workbench(options: ServerOptions) -> Result<RunningServer, String> 
         downloaded_files: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
         download_grants: Arc::new(std::sync::Mutex::new(DownloadGrants::new())),
         sse: Arc::new(SseHub::default()),
-        mcp_sessions: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
+        mcp_sessions: Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())),
         updater: Arc::new(UpdateManager::new(default_updates_dir())),
         stopping: Arc::new(std::sync::atomic::AtomicBool::new(false)),
     };

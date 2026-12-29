@@ -119,3 +119,13 @@ export function createTerminalOutput(term: Terminal, kind: 'ssh' | 'local') {
     return current;
   };
 }
+
+/** 新版 WebView 直接解码到字节数组，旧版按索引复制以减少迭代器开销。 */
+export function decodeTerminalBytes(encoded: string): Uint8Array {
+  const native = Uint8Array as typeof Uint8Array & { fromBase64?: (text: string) => Uint8Array };
+  if (native.fromBase64) return native.fromBase64(encoded);
+  const binary = atob(encoded);
+  const data = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) data[i] = binary.charCodeAt(i);
+  return data;
+}

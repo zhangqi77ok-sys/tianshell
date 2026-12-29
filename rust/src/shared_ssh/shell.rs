@@ -5,13 +5,13 @@ use serde_json::json;
 use ssh2::{Channel, Session};
 use std::io::{Read, Write};
 use std::sync::atomic::AtomicBool;
-use std::sync::mpsc::{self, Sender};
+use std::sync::mpsc::{self, SyncSender};
 use std::sync::Arc;
 use tokio::sync::broadcast;
 
 #[derive(Clone)]
 pub struct PtySsh {
-    tx: Sender<PtyMsg>,
+    tx: SyncSender<PtyMsg>,
 }
 
 impl PtySsh {
@@ -22,7 +22,8 @@ impl PtySsh {
         id: String,
         stop: Arc<AtomicBool>,
     ) -> Self {
-        let (tx, rx) = mpsc::channel();
+        const INPUT_CAPACITY: usize = 256;
+        let (tx, rx) = mpsc::sync_channel(INPUT_CAPACITY);
         std::thread::Builder::new()
             .name(format!("ssh-{id}"))
             .spawn(move || {
@@ -105,7 +106,9 @@ fn drain_shell(
     events: &broadcast::Sender<String>,
     id: &str,
 ) -> bool {
-    loop {
+    // 每轮最多读取 128 KiB，持续输出时也要处理输入和关闭。
+    const READ_BUDGET: usize = 16;
+    for _ in 0..READ_BUDGET {
         match channel.read(buf) {
             Ok(0) => return false,
             Ok(n) => emit_data(events, id, &buf[..n]),

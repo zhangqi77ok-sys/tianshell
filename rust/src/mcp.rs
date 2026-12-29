@@ -262,6 +262,8 @@ pub struct WorkbenchMcp {
     pub token: String,
 }
 
+const MAX_EXEC_RECORDS: usize = 256;
+
 pub struct McpHandler {
     pub(crate) hosts: Arc<Mutex<HostStore>>,
     pub(crate) snippets: Option<Arc<Mutex<SnippetStore>>>,
@@ -272,7 +274,7 @@ pub struct McpHandler {
     pub(crate) terminals: Option<Arc<SessionHub>>,
     pub(crate) history: Arc<CommandHistory>,
     pub(crate) token: String,
-    pub(crate) sessions: Mutex<HashMap<String, SessionRecord>>,
+    pub(crate) sessions: Mutex<crate::hub::BoundedMap<SessionRecord>>,
     pub(crate) ssh_pool: ConnectionPool<ssh2::Session>,
     pub(crate) host_profiles: Mutex<HashMap<String, (HostProfile, Instant)>>,
     pub(crate) active_jobs: Mutex<HashMap<String, String>>,
@@ -301,7 +303,7 @@ impl McpHandler {
             terminals: None,
             history: Arc::new(history),
             token,
-            sessions: Mutex::new(HashMap::new()),
+            sessions: Mutex::new(crate::hub::BoundedMap::new(MAX_EXEC_RECORDS)),
             ssh_pool: ConnectionPool::new(SSH_POOL_TTL, SSH_POOL_MAX_IDLE),
             host_profiles: Mutex::new(HashMap::new()),
             active_jobs: Mutex::new(HashMap::new()),
@@ -323,7 +325,7 @@ impl McpHandler {
             terminals,
             history: Arc::new(CommandHistory::memory()),
             token: String::new(),
-            sessions: Mutex::new(HashMap::new()),
+            sessions: Mutex::new(crate::hub::BoundedMap::new(MAX_EXEC_RECORDS)),
             ssh_pool: ConnectionPool::new(SSH_POOL_TTL, SSH_POOL_MAX_IDLE),
             host_profiles: Mutex::new(HashMap::new()),
             active_jobs: Mutex::new(HashMap::new()),
@@ -342,7 +344,7 @@ impl McpHandler {
             terminals: Some(parts.hub),
             history: parts.history,
             token: parts.token,
-            sessions: Mutex::new(HashMap::new()),
+            sessions: Mutex::new(crate::hub::BoundedMap::new(MAX_EXEC_RECORDS)),
             ssh_pool: ConnectionPool::new(SSH_POOL_TTL, SSH_POOL_MAX_IDLE),
             host_profiles: Mutex::new(HashMap::new()),
             active_jobs: Mutex::new(HashMap::new()),
@@ -1660,6 +1662,22 @@ mod tests {
                 assert_eq!(spec["annotations"]["idempotentHint"], false);
             }
         }
+    }
+
+    #[test]
+    fn exec_records_evict_only_oldest() {
+        let handler = test_handler();
+        for i in 0..257 {
+            let id = i.to_string();
+            lock(&handler.sessions).insert(id.clone(), SessionRecord {
+                id, alias: String::new(), host: String::new(), command: String::new(),
+                status: "closed".into(), exit_code: Some(0), timed_out: None, error: None,
+            });
+        }
+        let records = lock(&handler.sessions);
+        assert_eq!(records.len(), 256);
+        assert!(records.get("0").is_none());
+        assert!(records.get("256").is_some());
     }
 
     fn test_handler() -> McpHandler {

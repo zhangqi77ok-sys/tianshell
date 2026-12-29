@@ -201,7 +201,7 @@ fn parse_df(lines: &[&str]) -> Vec<DiskStat> {
         if cols.len() >= 6 && !is_ignored_disk_mount(cols[0], cols[5]) {
             out.push(DiskStat {
                 filesystem: cols[0].to_string(),
-                mount: cols[5].to_string(),
+                mount: cols[5..].join(" "),
                 total_kb: cols[1].parse().unwrap_or(0),
                 used_kb: cols[2].parse().unwrap_or(0),
                 avail_kb: cols[3].parse().unwrap_or(0),
@@ -518,4 +518,10 @@ PID USER %CPU %MEM COMMAND
         assert_eq!(disks[0].mount, "/", "root mount must come first");
         assert_eq!(disks[1].mount, "/data");
     }
+}
+
+#[test]
+fn mount_path_keeps_spaces() {
+    let disks = parse_df(&["header", "/dev/sda1 20 10 10 50% /mnt/project data"]);
+    assert_eq!(disks[0].mount, "/mnt/project data");
 }
