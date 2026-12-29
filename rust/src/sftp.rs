@@ -245,9 +245,9 @@ pub fn read_bytes_limited(
 }
 
 pub(crate) fn looks_like_private_key(buf: &[u8]) -> bool {
-    let head = &buf[..buf.len().min(PRIVATE_KEY_PROBE_BYTES)];
-    let text = String::from_utf8_lossy(head).to_ascii_uppercase();
-    text.contains("PRIVATE KEY")
+    // 检查整个已读取窗口，避免注释占满首块后漏检，也不复制大块文本。
+    const MARKER: &[u8] = b"PRIVATE KEY";
+    buf.windows(MARKER.len()).any(|part| part.eq_ignore_ascii_case(MARKER))
 }
 
 const MAX_PATCH_BYTES: usize = 524_288;
@@ -384,6 +384,13 @@ pub fn read_text_range(
     };
 
     if start_offset > 0 {
+        // 尾读和偏移读取可能只看到密钥正文，先核对文件头。
+        const PREFIX_LIMIT: u64 = 64 * 1024;
+        let mut prefix = Vec::new();
+        (&mut file).take(PREFIX_LIMIT).read_to_end(&mut prefix)?;
+        if looks_like_private_key(&prefix) {
+            return Err(SftpError::Rejected("文件头包含私钥标记，请选择不含密钥的文本。".into()));
+        }
         file.seek(std::io::SeekFrom::Start(start_offset))?;
     }
 
@@ -509,7 +516,7 @@ pub fn remove_path(sess: &Session, file_path: &str) -> Result<(), SftpError> {
         return Err(SftpError::Rejected("安全拦截：禁止删除根目录 /".into()));
     }
     let sftp = sess.sftp()?;
-    remove_rec(&sftp, file_path)
+    remove_rec(&sftp, file_path, 0)
 }
 
 /// `stat` 会穿过符号链接。链接指向目录时，跟着走就会删掉目标里的内容。
@@ -528,7 +535,11 @@ pub fn remove_action(is_symlink: bool, is_dir: bool) -> RemoveAction {
     }
 }
 
-fn remove_rec(sftp: &ssh2::Sftp, file_path: &str) -> Result<(), SftpError> {
+/// 递归删除与目录传输使用同一个深度上限。
+fn remove_rec(sftp: &ssh2::Sftp, file_path: &str, depth: usize) -> Result<(), SftpError> {
+    if depth >= MAX_TRANSFER_DEPTH {
+        return Err(SftpError::Rejected(format!("目录层级达到 {MAX_TRANSFER_DEPTH} 层，删除已中止。请核对已删除内容，再分目录处理。")));
+    }
     let stat = sftp.lstat(Path::new(file_path))?;
     if remove_action(stat.file_type().is_symlink(), stat.is_dir()) == RemoveAction::Recurse {
         for item in sftp.readdir(Path::new(file_path))? {
@@ -537,7 +548,7 @@ fn remove_rec(sftp: &ssh2::Sftp, file_path: &str) -> Result<(), SftpError> {
                 continue;
             }
             let child = format!("{}/{}", file_path.trim_end_matches('/'), name);
-            remove_rec(sftp, &child)?;
+            remove_rec(sftp, &child, depth + 1)?;
         }
         sftp.rmdir(Path::new(file_path))?;
     } else {
@@ -992,6 +1003,10 @@ pub(crate) fn validate_remote_transfer_path(remote_path: &str, allow_root: bool)
 /// 校验单个路径文件名片段在 POSIX 与 Windows 上均为安全的普通单段名称（防止 `..` 或 Windows 盘符前缀逃逸）。
 fn is_safe_entry_name(name: &str) -> bool {
     if name.is_empty() || name == "." || name == ".." || name.contains('/') || name.contains('\\') || name.contains('\0') {
+        return false;
+    }
+    #[cfg(windows)]
+    if crate::transfer::sanitize_local_filename(name) != name {
         return false;
     }
     let mut comps = Path::new(name).components();
@@ -1891,6 +1906,25 @@ fn download_one_file(
     Ok(())
 }
 
+/// 本地已有目录不能把递归下载重定向到另一处。
+fn check_download_directory(path: &Path) -> Result<(), SftpError> {
+    let meta = std::fs::symlink_metadata(path)?;
+    #[cfg(windows)]
+    let redirected = {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    };
+    #[cfg(not(windows))]
+    let redirected = meta.file_type().is_symlink();
+    if !meta.is_dir() || redirected {
+        return Err(SftpError::Rejected(format!(
+            "无法安全写入 {}，请选择不含链接的普通目录。", path.display()
+        )));
+    }
+    Ok(())
+}
+
 fn download_dir_rec(
     sftp: &ssh2::Sftp,
     remote_dir: &str,
@@ -1901,10 +1935,13 @@ fn download_dir_rec(
     if depth >= MAX_TRANSFER_DEPTH {
         return Err(SftpError::Rejected(format!("目录递归深度超过上限 ({MAX_TRANSFER_DEPTH})")));
     }
+    check_download_directory(local_dir)?;
     for (entry_path, stat) in sftp.readdir(Path::new(remote_dir))? {
         let name = entry_path.file_name().and_then(|n| n.to_str()).unwrap_or("");
         if !is_safe_entry_name(name) {
-            continue;
+            return Err(SftpError::Rejected(format!(
+                "目录 {remote_dir} 中有本机无法原样保存的文件名，请检查名称后重试。"
+            )));
         }
         let child_remote = format!("{}/{}", remote_dir.trim_end_matches('/'), name);
         let perm = stat.perm.unwrap_or(0);
@@ -2160,7 +2197,7 @@ pub fn remove_path_guarded(sess: &Session, file_path: &str, recursive: bool) -> 
         sftp.rmdir(Path::new(file_path))?;
         return Ok(());
     }
-    remove_rec(&sftp, file_path)
+    remove_rec(&sftp, file_path, 0)
 }
 
 #[cfg(test)]
@@ -2251,6 +2288,8 @@ mod tests {
         std::fs::write(keep.join("data.txt"), b"keep-me").unwrap();
         let link = root.join("link");
         std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert!(check_download_directory(&real).is_ok());
+        assert!(check_download_directory(&link).is_err());
         let followed = std::fs::metadata(&link).unwrap();
         assert!(followed.is_dir());
         assert_eq!(remove_action(false, followed.is_dir()), RemoveAction::Recurse);
@@ -2518,6 +2557,12 @@ mod tests {
         write_bytes(&sess, &patch_file, &large, |_, _| true).unwrap();
         patch_text(&sess, &patch_file, "xxx", "yyy", true, None).unwrap();
         assert!(sftp_bytes(&sess, &patch_file).unwrap().starts_with(b"yyy"));
+        let key_path = format!("{dir}/blocked-key");
+        let mut key_data = b"-----BEGIN OPENSSH PRIVATE KEY-----\n".to_vec();
+        key_data.resize(9000, b'A');
+        write_bytes(&sess, &key_path, &key_data, |_, _| true).unwrap();
+        assert!(read_text_range(&sess, &key_path, None, true, 1024).is_err());
+        assert!(read_text_range(&sess, &key_path, Some(4096), false, 1024).is_err());
         let mut replacement = vec![0x5a; 262_144];
         replacement[..4].copy_from_slice(b"NEW!");
         let mut saw_private_temp = false;
@@ -2960,6 +3005,31 @@ mod tests {
         // 整字符边界起始，不跳过任何字节
         assert_eq!(trim_leading_continuation_bytes(full), 0);
         assert_eq!(trim_leading_continuation_bytes(&full[3..]), 0);
+    }
+
+    #[test]
+    fn recursive_download_requires_real_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("file");
+        std::fs::write(&file, b"test").unwrap();
+        assert!(check_download_directory(root.path()).is_ok());
+        assert!(check_download_directory(&file).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn recursive_transfer_rejects_windows_aliases() {
+        for name in ["CON.txt", "file:stream", "alias.", "alias "] {
+            assert!(!is_safe_entry_name(name), "{name}");
+        }
+        assert!(is_safe_entry_name("正常.txt"));
+    }
+
+    #[test]
+    fn private_marker_after_comment_is_rejected() {
+        let mut text = vec![b'#'; PRIVATE_KEY_PROBE_BYTES + 1];
+        text.extend_from_slice(b"\n-----BEGIN OPENSSH PRIVATE KEY-----\n");
+        assert!(remote_text_preview(&text, text.len()).is_err());
     }
 
     #[test]
