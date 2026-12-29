@@ -93,6 +93,22 @@ fn redact_url_token(url: &str) -> String {
     }
 }
 
+/// 解析工作台端口，保留显式的随机端口 0。
+fn parse_port(args: &[String]) -> Result<Option<u16>, String> {
+    let mut port = None;
+    let mut index = 0;
+    while index < args.len() {
+        if args[index] == "--port" {
+            let value = args.get(index + 1).ok_or("缺少端口号，请在 --port 后填写 0 到 65535 的数字。")?;
+            port = Some(value.parse().map_err(|_| "端口号无效，请在 --port 后填写 0 到 65535 的数字。")?);
+            index += 2;
+            continue;
+        }
+        index += 1;
+    }
+    Ok(port)
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     log_debug("=== tianshell main() started ===");
 
@@ -125,16 +141,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     log_debug("start_workbench starting");
-    let mut port = None;
-    let mut index = 0;
-    while index < args.len() {
-        if args[index] == "--port" {
-            port = args.get(index + 1).and_then(|value| value.parse().ok());
-            index += 2;
-            continue;
-        }
-        index += 1;
-    }
+    let port = parse_port(&args)?;
     let running = match start_workbench(ServerOptions {
         data_dir: None,
         port,
@@ -1067,6 +1074,13 @@ unsafe fn get_or_create_app_icon(hwnd: isize) -> isize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn invalid_port_is_never_ignored() {
+        assert!(parse_port(&["--port".into(), "70000".into()]).is_err());
+        assert!(parse_port(&["--port".into()]).is_err());
+        assert_eq!(parse_port(&["--port".into(), "0".into()]).unwrap(), Some(0));
+    }
 
     #[test]
     fn redact_url_token_masks_only_exact_token_query_param() {

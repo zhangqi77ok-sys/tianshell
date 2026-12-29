@@ -99,23 +99,52 @@ fn enumerate_registry_fonts(root: isize, subkey: &str, out: &mut Vec<String>) {
     }
 }
 
+#[cfg(any(test, not(windows)))]
+fn font_output(cmd: &mut std::process::Command, limit: u64, timeout: std::time::Duration) -> std::io::Result<Vec<u8>> {
+    use std::{io::{Error, ErrorKind, Read}, process::Stdio, time::{Duration, Instant}};
+    let mut child = cmd.stdout(Stdio::piped()).spawn()?;
+    let stdout = child.stdout.take().ok_or_else(|| Error::other("字体列表输出不可用"))?;
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    // 并行排空 stdout，防止输出达到管道容量时子进程无法结束。
+    std::thread::spawn(move || {
+        let mut data = Vec::new();
+        let read = stdout.take(limit + 1).read_to_end(&mut data);
+        let _ = tx.send(read.map(|_| data));
+    });
+    let start = Instant::now();
+    let result = (|| {
+        let data = rx.recv_timeout(timeout)
+            .map_err(|_| Error::new(ErrorKind::TimedOut, "读取字体列表超时"))??;
+        if data.len() as u64 > limit {
+            return Err(Error::new(ErrorKind::InvalidData, "字体列表超过大小限制"));
+        }
+        while start.elapsed() < timeout {
+            if let Some(status) = child.try_wait()? {
+                return if status.success() { Ok(data) } else { Err(Error::other("字体枚举进程执行失败")) };
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        Err(Error::new(ErrorKind::TimedOut, "字体枚举超时"))
+    })();
+    if result.is_err() {
+        let _ = child.kill();
+        child.wait()?;
+    }
+    result
+}
+
 #[cfg(not(target_os = "windows"))]
 fn list_raw_font_names() -> Vec<String> {
     let mut out = Vec::new();
-    if let Ok(output) = std::process::Command::new("fc-list").args([":", "family"]).output() {
-        if output.status.success() {
-            let text = String::from_utf8_lossy(&output.stdout);
-            for line in text.lines() {
-                for part in line.split(',') {
-                    if let Some(clean) = sanitize_font_name(part) {
-                        out.push(clean);
-                    }
-                }
-            }
-            if !out.is_empty() {
-                return out;
-            }
+    const MAX_FONT_BYTES: u64 = 4 * 1024 * 1024;
+    let cmd = &mut std::process::Command::new("fc-list");
+    match font_output(cmd.args([":", "family"]), MAX_FONT_BYTES, std::time::Duration::from_secs(5)) {
+        Ok(bytes) => {
+            let text = String::from_utf8_lossy(&bytes);
+            out.extend(text.lines().flat_map(|line| line.split(',')).filter_map(sanitize_font_name));
+            if !out.is_empty() { return out; }
         }
+        Err(err) => eprintln!("系统字体列表读取失败，请检查 fc-list 是否可用。{err}"),
     }
     #[cfg(target_os = "macos")]
     {
@@ -140,7 +169,9 @@ fn collect_font_files(dir: &std::path::Path, out: &mut Vec<String>) {
     };
     for entry in entries.flatten() {
         let path = entry.path();
-        if path.is_dir() {
+        let Ok(kind) = entry.file_type() else { continue };
+        if kind.is_symlink() { continue; }
+        if kind.is_dir() {
             collect_font_files(&path, out);
             continue;
         }
@@ -269,6 +300,15 @@ fn sort_and_dedup_fonts(raw: Vec<String>) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn font_process_output_and_time_are_bounded() {
+        use std::{process::Command, time::Duration};
+        let mut output = Command::new(std::env::current_exe().unwrap());
+        output.arg("--list");
+        assert!(font_output(&mut output, 8, Duration::from_secs(10)).is_err());
+        assert!(font_output(&mut output, 1_000_000, Duration::ZERO).is_err());
+    }
 
     #[test]
     fn preserves_family_weight_names() {

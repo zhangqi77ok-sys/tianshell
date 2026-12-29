@@ -103,7 +103,9 @@ impl McpHandler {
 
     pub(crate) fn tool_close_terminal(&self, args: Value) -> Result<Value, String> {
         let id = text_arg(&args, "session_id").ok_or("缺少 session_id")?;
-        self.hub()?.close_session(&id);
+        if !self.hub()?.close_session(&id) {
+            return Err("终端已关闭或不存在，请刷新终端列表。".into());
+        }
         Ok(tool_text(json_text(&json!({"closed": true, "sessionId": id})), false))
     }
 
@@ -391,7 +393,9 @@ impl McpHandler {
             find_rule(rules.list(), &args)?.clone()
         };
         self.enforce_mcp_policy("stop_tunnel", &json!({"host":rule.host_id}))?;
-        tunnels.stop(&rule.id);
+        if !tunnels.stop(&rule.id) {
+            return Err("隧道没有运行，请刷新隧道列表。".into());
+        }
         Ok(tool_text(json_text(&json!({"id": rule.id, "active": false})), false))
     }
 

@@ -160,14 +160,16 @@ impl TunnelManager {
         Ok(port)
     }
 
-    pub fn stop(&self, id: &str) {
+    pub fn stop(&self, id: &str) -> bool {
         let active = lock(&self.active).remove(id);
         if let Some(mut active) = active {
             active.stop.store(true, Ordering::Relaxed);
             if let Some(join) = active.join.take() {
                 let _ = join.join();
             }
+            return true;
         }
+        false
     }
 
     pub fn stop_all(&self) {

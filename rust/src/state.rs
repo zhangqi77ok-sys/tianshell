@@ -40,11 +40,11 @@ pub struct AppState {
 
 #[derive(Clone, Default)]
 pub struct SseHub {
-    inner: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<String>>>>,
+    inner: Arc<Mutex<HashMap<String, mpsc::Sender<String>>>>,
 }
 
 impl SseHub {
-    pub fn insert(&self, id: String, sender: mpsc::UnboundedSender<String>) {
+    pub fn insert(&self, id: String, sender: mpsc::Sender<String>) {
         self.inner.lock().unwrap_or_else(|err| err.into_inner()).insert(id, sender);
     }
 
@@ -52,9 +52,9 @@ impl SseHub {
         self.inner.lock().unwrap_or_else(|err| err.into_inner()).remove(id);
     }
 
-    pub fn send(&self, id: &str, message: String) -> bool {
-        let guard = self.inner.lock().unwrap_or_else(|err| err.into_inner());
-        guard.get(id).map(|sender| sender.send(message).is_ok()).unwrap_or(false)
+    /// 获取发送端副本，等待响应容量时不能持有共享锁。
+    pub fn sender(&self, id: &str) -> Option<mpsc::Sender<String>> {
+        lock(&self.inner).get(id).cloned()
     }
 }
 

@@ -663,3 +663,32 @@ fn incomplete_writes_are_rejected_before_opening_an_ssh_channel() {
         assert!(body.contains(field), "{body}");
     }
 }
+
+
+#[test]
+fn stop_missing_resources_reports_not_found() {
+    let dir = tempdir().unwrap();
+    let server = start_workbench(ServerOptions {
+        data_dir: Some(dir.path().to_path_buf()), port: Some(0), open_browser: false,
+    }).unwrap();
+    let statuses = [
+        ("POST", "/api/transfers/missing/cancel"),
+        ("DELETE", "/api/sessions/missing"),
+        ("POST", "/api/tunnels/stop"),
+    ].map(|(method, path)| {
+        http(server.port, method, path, Some(&server.token), Some(r#"{"id":"missing"}"#)).0
+    });
+    assert_eq!(statuses, [404; 3]);
+}
+
+
+#[test]
+fn legacy_post_requires_a_connected_event_stream() {
+    let dir = tempdir().unwrap();
+    let server = start_workbench(ServerOptions {
+        data_dir: Some(dir.path().to_path_buf()), port: Some(0), open_browser: false,
+    }).unwrap();
+    let (status, _, _) = http(server.port, "POST", "/message?sessionId=missing",
+        Some(&server.token), Some(r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#));
+    assert_eq!(status, 404);
+}

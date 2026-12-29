@@ -7367,6 +7367,7 @@ WARNING: This link could potentially be dangerous`)) {
     blankContextMenu = document.getElementById("sftp-blank-context-menu");
     activeContextEntry = null;
     filterQuery = "";
+    filterTimer;
     currentEntries = [];
     sortField = "name";
     sortOrder = "asc";
@@ -7497,6 +7498,7 @@ WARNING: This link could potentially be dangerous`)) {
       }
       this.selectedPaths.clear();
       this.updateBatchBar();
+      if (switched || !sid) window.clearTimeout(this.filterTimer);
       if (!sid) {
         this.currentDir = "/";
         this.listedNames = [];
@@ -8850,12 +8852,15 @@ WARNING: This link could potentially be dangerous`)) {
       });
       this.filterInput?.addEventListener("input", () => {
         this.filterQuery = this.filterInput?.value.trim() ?? "";
-        this.applyFilter();
+        window.clearTimeout(this.filterTimer);
+        const filterDelayMs = 100;
+        this.filterTimer = window.setTimeout(() => this.applyFilter(), filterDelayMs);
       });
       this.filterInput?.addEventListener("keydown", (e) => {
         if (e.key === "Escape") {
           e.preventDefault();
           if (this.filterInput) this.filterInput.value = "";
+          window.clearTimeout(this.filterTimer);
           this.filterQuery = "";
           this.applyFilter();
           this.filterInput?.blur();

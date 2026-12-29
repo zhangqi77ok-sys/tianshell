@@ -61,8 +61,8 @@ class FontAndOps(unittest.TestCase):
         self.page.click("#open-settings")
         self.page.wait_for_selector("#settings-dialog")
 
-    def test_unreadable_link_permissions(self):
-        """对不存在的会话发真实 stat 请求，确认失败后不提示提交链接权限。"""
+    def load_file_panel(self):
+        """向隔离页面加载可单独观测的文件面板模块。"""
         self.page.goto(self.url)
         source = subprocess.check_output([
             "node", "-e", "process.stdout.write(require('esbuild').buildSync({"
@@ -70,6 +70,27 @@ class FontAndOps(unittest.TestCase):
             "format:'iife',globalName:'FilePanel'}).outputFiles[0].text)"
         ], cwd=ROOT).decode("utf-8")
         self.page.add_script_tag(content=source)
+
+    def test_filter_coalesces_burst(self):
+        """模拟连续键入，最后一次输入只触发一轮过滤。"""
+        self.load_file_panel()
+        updates = self.page.evaluate("""async () => {
+            const panel = new FilePanel.SftpController({getActiveSshId: () => null});
+            const seen = [];
+            panel.applyFilter = () => seen.push(panel.filterQuery);
+            const field = document.getElementById('sftp-filter');
+            for (const value of ['l', 'lo', 'log']) {
+                field.value = value;
+                field.dispatchEvent(new Event('input'));
+            }
+            await new Promise(resolve => setTimeout(resolve, 200));
+            return seen;
+        }""")
+        self.assertEqual(updates, ["log"])
+
+    def test_unreadable_link_permissions(self):
+        """对不存在的会话发真实 stat 请求，确认失败后不提示提交链接权限。"""
+        self.load_file_panel()
         result = self.page.evaluate("""async () => {
             const controller = Object.create(FilePanel.SftpController.prototype);
             const state = {prompted:false, message:''};

@@ -102,6 +102,7 @@ export class SftpController {
   private readonly blankContextMenu = document.getElementById('sftp-blank-context-menu') as HTMLDivElement | null;
   private activeContextEntry: SftpEntry | null = null;
   private filterQuery = '';
+  private filterTimer?: number;
   private currentEntries: SftpEntry[] = [];
   private sortField: 'name' | 'size' | 'mtime' = 'name';
   private sortOrder: 'asc' | 'desc' = 'asc';
@@ -234,6 +235,7 @@ export class SftpController {
     }
     this.selectedPaths.clear();
     this.updateBatchBar();
+    if (switched || !sid) window.clearTimeout(this.filterTimer);
     if (!sid) {
       this.currentDir = '/';
       this.listedNames = [];
@@ -1709,12 +1711,16 @@ export class SftpController {
     // 内存极速过滤搜索（0 网络开销）
     this.filterInput?.addEventListener('input', () => {
       this.filterQuery = this.filterInput?.value.trim() ?? '';
-      this.applyFilter();
+      // 连续键入时只重建最后一次过滤结果，Esc 仍同步清空。
+      window.clearTimeout(this.filterTimer);
+      const filterDelayMs = 100;
+      this.filterTimer = window.setTimeout(() => this.applyFilter(), filterDelayMs);
     });
     this.filterInput?.addEventListener('keydown', (e) => {
       if (e.key === 'Escape') {
         e.preventDefault();
         if (this.filterInput) this.filterInput.value = '';
+        window.clearTimeout(this.filterTimer);
         this.filterQuery = '';
         this.applyFilter();
         this.filterInput?.blur();

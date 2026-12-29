@@ -94,7 +94,8 @@ impl Drop for RunningServer {
 
 pub fn start_workbench(options: ServerOptions) -> Result<RunningServer, String> {
     // 随机端口用于隔离验证，不能将临时令牌同步给用户的 AI 客户端。
-    let sync_clients = options.port != Some(0);
+    let listen_port = chosen_port(options.port)?;
+    let sync_clients = listen_port != 0;
     let data_dir = options.data_dir.unwrap_or_else(resolve_data_dir);
     std::fs::create_dir_all(&data_dir).map_err(|err| err.to_string())?;
     restrict_user_dir(&data_dir);
@@ -160,7 +161,6 @@ pub fn start_workbench(options: ServerOptions) -> Result<RunningServer, String> 
         stopping: Arc::new(std::sync::atomic::AtomicBool::new(false)),
     };
     spawn_catalog_watch(state.clone());
-    let listen_port = chosen_port(options.port);
     let (ready_tx, ready_rx) = std::sync::mpsc::channel();
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
     let thread_state = state.clone();
@@ -500,7 +500,14 @@ async fn ws_loop(socket: axum::extract::ws::WebSocket, state: AppState) {
     });
     while let Some(Ok(message)) = reader.next().await {
         match message {
-            Message::Text(text) => state.hub.dispatch(&text),
+            Message::Text(text) => {
+                // 输入和历史写入保持顺序，同时避免磁盘操作阻塞异步网络线程。
+                let hub = state.hub.clone();
+                if let Err(err) = tokio::task::spawn_blocking(move || hub.dispatch(&text)).await {
+                    eprintln!("终端输入处理异常，请重新连接工作台。{err}");
+                    break;
+                }
+            }
             Message::Close(_) => break,
             _ => {}
         }
@@ -685,14 +692,18 @@ async fn start_tunnel(_auth: Authed, State(state): State<AppState>, Json(body): 
 }
 
 async fn stop_tunnel(_auth: Authed, State(state): State<AppState>, Json(body): Json<Value>) -> Response {
-    if let Some(id) = body.get("id").and_then(|v| v.as_str()) {
-        if id.starts_with("eph-") {
-            let _ = state.tunnels.stop_ephemeral(id);
-        } else {
-            state.tunnels.stop(id);
-        }
-        notify_catalog(&state, "tunnels");
+    let Some(id) = body.get("id").and_then(|v| v.as_str()) else {
+        return json_err(StatusCode::BAD_REQUEST, "未指定隧道，请选择要停止的隧道。");
+    };
+    let stopped = if id.starts_with("eph-") {
+        state.tunnels.stop_ephemeral(id).is_ok()
+    } else {
+        state.tunnels.stop(id)
+    };
+    if !stopped {
+        return json_err(StatusCode::NOT_FOUND, "隧道没有运行，请刷新隧道列表。");
     }
+    notify_catalog(&state, "tunnels");
     json_ok(json!(true))
 }
 
@@ -752,7 +763,9 @@ async fn open_session(_auth: Authed, State(state): State<AppState>, Json(body): 
 }
 
 async fn close_session(_auth: Authed, State(state): State<AppState>, IdPath(id): IdPath<String>) -> Response {
-    state.hub.close_session(&id);
+    if !state.hub.close_session(&id) {
+        return json_err(StatusCode::NOT_FOUND, "终端已关闭或不存在，请刷新终端列表。");
+    }
     json_ok(json!(true))
 }
 
@@ -1469,9 +1482,10 @@ mod chunks;
 use chunks::{sftp_upload_init, sftp_upload_chunk, sftp_upload_complete, sftp_upload_abort};
 
 async fn cancel_transfer(_auth: Authed, State(state): State<AppState>, IdPath(id): IdPath<String>) -> Response {
-    if let Some(flag) = lock(&state.transfers).get(&id) {
-        flag.store(true, Ordering::Relaxed);
-    }
+    let Some(flag) = lock(&state.transfers).get(&id).cloned() else {
+        return json_err(StatusCode::NOT_FOUND, "传输已结束或不存在，请刷新传输列表。");
+    };
+    flag.store(true, Ordering::Relaxed);
     json_ok(json!(true))
 }
 
@@ -2403,11 +2417,17 @@ fn encode_filename(name: &str) -> String {
     out
 }
 
-fn chosen_port(explicit: Option<u16>) -> u16 {
+/// 只有未指定端口时才使用默认值，错误配置不能静默启动在另一端口。
+fn chosen_port(explicit: Option<u16>) -> Result<u16, String> {
     if let Some(port) = explicit {
-        return port;
+        return Ok(port);
     }
-    std::env::var("TIANSHELL_PORT").ok().and_then(|value| value.trim().parse().ok()).unwrap_or(53921)
+    const DEFAULT_PORT: u16 = 53921;
+    match std::env::var("TIANSHELL_PORT") {
+        Err(std::env::VarError::NotPresent) => Ok(DEFAULT_PORT),
+        value => value.ok().and_then(|v| v.trim().parse().ok())
+            .ok_or_else(|| "TIANSHELL_PORT 无效，请填写 0 到 65535 的数字或移除该配置。".into()),
+    }
 }
 
 fn load_token(dir: &Path) -> std::io::Result<String> {

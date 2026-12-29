@@ -445,9 +445,9 @@ impl SessionHub {
         Ok(info)
     }
 
-    pub fn close_session(&self, session_id: &str) {
+    pub fn close_session(&self, session_id: &str) -> bool {
         let tab = lock(&self.tabs).remove(session_id);
-        let Some(tab) = tab else { return };
+        let Some(tab) = tab else { return false };
         self.broadcast(json!({"type": "session:closed", "sessionId": session_id}));
         let mut unfinished = None;
         let removed = lock(&self.screens).remove(session_id);
@@ -477,6 +477,7 @@ impl SessionHub {
                 remote.side.close();
             }
         }
+        true
     }
 
     pub fn close_all(&self) {
@@ -980,7 +981,7 @@ fn apply_terminal_output(raw: &str, hub: &SessionHub) {
     let Ok(msg) = serde_json::from_str::<Value>(raw) else { return };
     let Some(session_id) = msg.get("sessionId").and_then(Value::as_str) else { return };
     match msg["type"].as_str() {
-        Some("term:closed") => return hub.close_session(session_id),
+        Some("term:closed") => { hub.close_session(session_id); return; }
         Some("term:data") => {}
         _ => return,
     }
@@ -1185,6 +1186,15 @@ mod tests {
 fn cancel_requires_delivery_and_stays_pending_until_completion() {
     let hub = SessionHub::new(2000);
     let id = hub.open_local(80, 24).unwrap().session_id;
+    // shell 尚未安装信号处理时，Ctrl+C 会直接终止 Unix 子进程。
+    // 仅在确实收到执行结果后中断，避免把输入回显当成就绪信号。
+    let probe = if cfg!(windows) { "Write-Output ('TIAN_' + 'READY')\r" } else { "printf 'TIAN_%s\\n' READY\r" };
+    hub.write_raw(&id, probe).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !hub.read_screen(&id, 2048).unwrap()["text"].as_str().unwrap().contains("TIAN_READY") {
+        assert!(std::time::Instant::now() < deadline, "本地 shell 未就绪");
+        std::thread::sleep(Duration::from_millis(20));
+    }
     let mind = hub.mind(&id).unwrap();
     lock(&mind).job = Some(LiveJob {
         id: "live".into(), nonce: "test".into(), history_id: None, log_mark: 0,

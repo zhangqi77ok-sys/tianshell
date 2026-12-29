@@ -141,7 +141,8 @@ pub async fn get_sse(State(state): State<AppState>, headers: HeaderMap, Query(qu
         return err;
     }
     let id = Uuid::new_v4().to_string();
-    let (inbound, mut inbound_rx) = mpsc::unbounded_channel();
+    const MAX_PENDING_RESPONSES: usize = 32;
+    let (inbound, mut inbound_rx) = mpsc::channel(MAX_PENDING_RESPONSES);
     state.sse.insert(id.clone(), inbound);
     let (outbound, outbound_rx) = mpsc::channel::<Result<Event, std::convert::Infallible>>(32);
     let endpoint = format!("/message?sessionId={id}");
@@ -153,7 +154,12 @@ pub async fn get_sse(State(state): State<AppState>, headers: HeaderMap, Query(qu
             sse.remove(&remove_id);
             return;
         }
-        while let Some(message) = inbound_rx.recv().await {
+        loop {
+            let message = tokio::select! {
+                _ = outbound.closed() => break,
+                Some(message) = inbound_rx.recv() => message,
+                else => break,
+            };
             let event = Event::default().event("message").data(message);
             if outbound.send(Ok(event)).await.is_err() {
                 break;
@@ -180,11 +186,24 @@ pub async fn post_message(
         return StatusCode::BAD_REQUEST.into_response();
     };
     let mcp = state.mcp.clone();
-    let sse = state.sse.clone();
+    // 先预留响应位置再执行，断开的旧客户端不能留下无人接收的任务。
+    let Some(sender) = state.sse.sender(&session_id) else {
+        return (StatusCode::NOT_FOUND, "事件流已关闭，请重新连接后再提交。").into_response();
+    };
+    let Ok(permit) = sender.try_reserve_owned() else {
+        return (StatusCode::TOO_MANY_REQUESTS, "待接收的响应过多，请先读取已有响应再提交。").into_response();
+    };
     // 旧版 SSE 规范要求 POST /message 立即返 202 Accepted，在后台完成工具调用后推入 SSE 通道。
     tokio::spawn(async move {
-        if let Ok(Some(response)) = tokio::task::spawn_blocking(move || mcp.handle_request(request)).await {
-            let _ = sse.send(&session_id, response.to_string());
+        let id = request.id.clone();
+        match tokio::task::spawn_blocking(move || mcp.handle_request(request)).await {
+            Ok(Some(response)) => { permit.send(response.to_string()); }
+            Ok(None) => {}
+            Err(err) => {
+                eprintln!("工作台请求中断，请检查任务状态。{err}");
+                permit.send(serde_json::json!({"jsonrpc":"2.0", "id":id,
+                    "error":{"code":-32603,"message":"处理请求时发生异常，请核对执行状态。"}}).to_string());
+            }
         }
     });
     StatusCode::ACCEPTED.into_response()
