@@ -91,14 +91,15 @@ pub fn route_run_smart(
     new_session: bool,
     isolate: bool,
 ) -> SmartRoute {
-    if new_session || isolate {
-        return SmartRoute::Dial;
-    }
     if let Some(id) = session_id.map(str::trim).filter(|s| !s.is_empty()) {
         return match tabs.iter().find(|tab| tab.session_id == id) {
-            Some(tab) => SmartRoute::Attach(tab.session_id.clone()),
-            None => SmartRoute::NoSuchSession(tabs.to_vec()),
+            Some(tab) if !new_session && !isolate && host.is_none_or(|h| tab_matches(tab, h)) =>
+                SmartRoute::Attach(tab.session_id.clone()),
+            _ => SmartRoute::NoSuchSession(tabs.to_vec()),
         };
+    }
+    if new_session || isolate {
+        return SmartRoute::Dial;
     }
     match pick_terminal(tabs, None, host) {
         TerminalPick::One(tab) if tab.busy => SmartRoute::Busy(tab),
@@ -154,6 +155,14 @@ fn tab_matches(tab: &TerminalView, host: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explicit_session_never_switches_target() {
+        let tabs = [tab("s", "ssh", "prod")];
+        for (host, isolate) in [(Some("different"), false), (Some("prod"), true)] {
+            assert!(matches!(route_run_smart(&tabs, Some("s"), host, false, isolate), SmartRoute::NoSuchSession(_)));
+        }
+    }
 
     fn tab(id: &str, kind: &str, alias: &str) -> TerminalView {
         TerminalView {

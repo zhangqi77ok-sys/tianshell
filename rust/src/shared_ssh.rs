@@ -13,7 +13,7 @@ use serde_json::json;
 use ssh2::Session;
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::broadcast;
@@ -36,12 +36,13 @@ type SideJob = Box<dyn FnOnce(&Session) + Send>;
 
 #[derive(Clone)]
 pub struct SideSsh {
-    tx: Sender<ActorMsg<SideJob>>,
+    tx: SyncSender<ActorMsg<SideJob>>,
 }
 
 impl SideSsh {
     pub fn spawn(session: Session, id: String) -> Self {
-        let (tx, rx) = mpsc::channel();
+        const MAX_PENDING: usize = 64;
+        let (tx, rx) = mpsc::sync_channel(MAX_PENDING);
         std::thread::Builder::new()
             .name(format!("ssh-side-{id}"))
             .spawn(move || side_actor(session, rx))
@@ -62,14 +63,19 @@ impl SideSsh {
         op: impl FnOnce(&Session) -> T + Send + 'static,
     ) -> Result<T, String> {
         let (reply_tx, reply_rx) = mpsc::channel();
+        let deadline = std::time::Instant::now() + timeout;
         let job: SideJob = Box::new(move |session| {
+            if std::time::Instant::now() >= deadline { return; }
             let _ = reply_tx.send(op(session));
         });
         self.tx
-            .send(ActorMsg::Job(job))
-            .map_err(|_| "SSH 会话已经关闭".to_string())?;
+            .try_send(ActorMsg::Job(job))
+            .map_err(|err| match err {
+                mpsc::TrySendError::Full(_) => "SSH 后台队列已满，请稍后再试。",
+                mpsc::TrySendError::Disconnected(_) => "SSH 会话已经关闭，请重新连接。",
+            }.to_string())?;
         reply_rx.recv_timeout(timeout).map_err(|err| match err {
-            RecvTimeoutError::Timeout => "SSH 后台操作超时，请检查网络连接".to_string(),
+            RecvTimeoutError::Timeout => "SSH 等待超时，操作结果未确认，请先核对状态再重试。".to_string(),
             RecvTimeoutError::Disconnected => "SSH 会话已经关闭".to_string(),
         })
     }
@@ -84,8 +90,11 @@ impl SideSsh {
             let _ = reply_tx.send(op(session));
         });
         self.tx
-            .send(ActorMsg::Job(job))
-            .map_err(|_| "SSH 会话已经关闭".to_string())?;
+            .try_send(ActorMsg::Job(job))
+            .map_err(|err| match err {
+                mpsc::TrySendError::Full(_) => "SSH 后台队列已满，请稍后再试。",
+                mpsc::TrySendError::Disconnected(_) => "SSH 会话已经关闭，请重新连接。",
+            }.to_string())?;
         reply_rx.recv().map_err(|_| "SSH 会话已经关闭".to_string())
     }
 

@@ -44,6 +44,9 @@ impl McpHandler {
         let timeout = timeout_secs(&args);
         let session_id = text_arg(&args, "session_id");
         let host = text_arg(&args, "host");
+        if (new_session || isolate) && (!wait || session_id.is_some()) {
+            return Err("独立执行需要等待结果且不能指定已有终端，请使用 host 并移除 session_id 和 wait=false。".into());
+        }
         if !wait {
             let opts = TabStartOpts {
                 session_id: session_id.as_deref(),
@@ -205,7 +208,7 @@ impl McpHandler {
         }
         let id = self.one_tab(text_arg(&args, "session_id").as_deref(), text_arg(&args, "host").as_deref())?;
         hub.interrupt(&id)?;
-        Ok(tool_text(json_text(&json!({"sessionId": id, "cancelled": true})), false))
+        Ok(tool_text(json_text(&json!({"sessionId": id, "cancelRequested": true, "cancelled": false})), false))
     }
 
     pub(crate) fn tool_search_history(&self, args: Value) -> Result<Value, String> {

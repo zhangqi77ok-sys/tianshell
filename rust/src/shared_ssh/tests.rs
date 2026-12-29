@@ -89,7 +89,7 @@ fn failed_write_reports_error_and_stops_queued_keys() {
 struct Release {
     release: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
-    side_tx: Sender<ActorMsg<Box<dyn FnOnce() + Send>>>,
+    side_tx: mpsc::Sender<ActorMsg<Box<dyn FnOnce() + Send>>>,
 }
 
 impl Drop for Release {
@@ -240,7 +240,7 @@ fn publish_does_not_wait_when_nobody_is_listening() {
 
 #[test]
 fn side_call_with_timeout_fails_instead_of_hanging() {
-    let (tx, _rx) = mpsc::channel::<ActorMsg<SideJob>>();
+    let (tx, _rx) = mpsc::sync_channel::<ActorMsg<SideJob>>(1);
     let side = SideSsh { tx };
     let err = side
         .call_with_timeout(Duration::from_millis(30), |_| ())
@@ -250,7 +250,7 @@ fn side_call_with_timeout_fails_instead_of_hanging() {
 
 #[test]
 fn side_call_unbounded_completes_when_actor_replies() {
-    let (tx, rx) = mpsc::channel::<ActorMsg<SideJob>>();
+    let (tx, rx) = mpsc::sync_channel::<ActorMsg<SideJob>>(1);
     let side = SideSsh { tx };
     std::thread::spawn(move || {
         if let Ok(ActorMsg::Job(job)) = rx.recv() {
@@ -283,4 +283,24 @@ fn side_actor_sends_keepalive_while_idle_and_exits_on_close() {
     let _ = tx.send(ActorMsg::Close);
     worker.join().expect("side actor must exit cleanly on Close");
     assert!(ticks.load(Ordering::SeqCst) >= 2, "expected keepalive ticks during idle");
+}
+
+#[test]
+fn expired_side_operation_never_starts() {
+    let side = SideSsh::spawn(ssh2::Session::new().unwrap(), "isolated".into());
+    let (entered, ready) = std::sync::mpsc::channel();
+    let (release, wait) = std::sync::mpsc::channel();
+    let worker = side.clone();
+    let active = std::thread::spawn(move || worker.call(move |_| {
+        entered.send(()).unwrap();
+        wait.recv().unwrap();
+    }));
+    ready.recv_timeout(Duration::from_secs(2)).unwrap();
+    let (ran, probe) = std::sync::mpsc::channel();
+    assert!(side.call_with_timeout(Duration::from_millis(10), move |_| ran.send(())).is_err());
+    release.send(()).unwrap();
+    active.join().unwrap().unwrap();
+    side.call(|_| ()).unwrap();
+    assert!(probe.try_recv().is_err());
+    side.close();
 }

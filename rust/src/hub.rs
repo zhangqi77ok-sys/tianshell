@@ -723,55 +723,30 @@ impl SessionHub {
             .get(job_id)
             .cloned()
             .ok_or_else(|| "没有这条命令".to_string())?;
-        let _ = self.write_raw(&session_id, "\u{3}");
-        if let Some(mind) = lock(&self.screens).get(&session_id).cloned() {
-            let finish = {
-                let mut mind = lock(&mind);
-                let finish = if let Some(job) = mind.job.as_mut().filter(|job| job.id == job_id && !job.done) {
-                    job.done = true;
-                    job.cancelled = true;
-                    job.history_id.clone().map(|id| HistoryFinish {
-                        id,
-                        exit_code: None,
-                        cwd: mind.cwd.clone(),
-                        ok: Some(false),
-                    })
-                } else {
-                    None
-                };
-                if let Some(view) = snapshot(&session_id, &mind).filter(|view| view.job_id == job_id) {
-                    lock(&self.finished).insert(view.job_id.clone(), view);
-                }
-                finish
-            };
-            self.apply_finish(finish);
-        }
+        self.request_interrupt(&session_id, Some(job_id))?;
         self.poll_job(job_id)
     }
 
+    /// 用户主动中断当前终端，发送成功不代表远程进程已经结束。
     pub fn interrupt(&self, session_id: &str) -> Result<(), String> {
-        self.write_raw(session_id, "\u{3}")?;
-        if let Some(mind) = lock(&self.screens).get(session_id).cloned() {
-            let finish = {
-                let mut mind = lock(&mind);
-                let finish = if let Some(job) = mind.job.as_mut().filter(|job| !job.done) {
-                    job.done = true;
-                    job.cancelled = true;
-                    job.history_id.clone().map(|id| HistoryFinish {
-                        id,
-                        exit_code: None,
-                        cwd: mind.cwd.clone(),
-                        ok: Some(false),
-                    })
-                } else {
-                    None
-                };
-                if let Some(view) = snapshot(session_id, &mind) {
-                    lock(&self.finished).insert(view.job_id.clone(), view);
-                }
-                finish
-            };
-            self.apply_finish(finish);
+        self.request_interrupt(session_id, None)
+    }
+
+    /// 先取 IO 再锁任务，避免与列出标签时的加锁顺序相反。
+    fn request_interrupt(&self, id: &str, expected: Option<&str>) -> Result<(), String> {
+        let io = lock(&self.tabs).get(id).map(|tab| tab.io.clone())
+            .ok_or("终端已关闭，请重新打开后再操作。")?;
+        let mind = self.mind(id)?;
+        let mut state = lock(&mind);
+        let current = state.job.as_mut().filter(|j| !j.done);
+        if let Some(job_id) = expected {
+            if !current.as_ref().is_some_and(|j| j.id == job_id && !j.cancelled) {
+                return Ok(());
+            }
+        }
+        Self::send_raw(io, "\u{3}")?;
+        if let Some(job) = current {
+            job.cancelled = true;
         }
         Ok(())
     }
@@ -815,6 +790,11 @@ impl SessionHub {
                 .map(|tab| tab.io.clone())
                 .ok_or_else(|| "找不到这个会话".to_string())?
         };
+        Self::send_raw(io, data)
+    }
+
+    /// 将输入交给已经选定的终端。
+    fn send_raw(io: TabIo, data: &str) -> Result<(), String> {
         let ok = match io {
             TabIo::Local(session) => lock(&session).write(data.as_bytes()).is_ok(),
             TabIo::Remote(remote) => remote.pty.write(data.as_bytes()),
@@ -957,7 +937,7 @@ fn snapshot(session_id: &str, mind: &TabMind) -> Option<JobView> {
         session_id: session_id.to_string(),
         command: job.command.clone(),
         done,
-        cancelled: job.cancelled,
+        cancelled: job.cancelled && done && job.exit_code != Some(0),
         timed_out: false,
         exit_code: job.exit_code.or_else(|| marker.as_ref().map(|(code, _)| *code)),
         cwd: job.cwd.clone().or_else(|| marker.map(|(_, cwd)| cwd)).or(mind.cwd.clone()),
@@ -1220,4 +1200,19 @@ mod tests {
         assert_eq!(next3, text.len());
         assert!(reset3);
     }
+}
+
+#[test]
+fn cancel_requires_delivery_and_stays_pending_until_completion() {
+    let hub = SessionHub::new(2000);
+    let id = hub.open_local(80, 24).unwrap().session_id;
+    let mind = hub.mind(&id).unwrap();
+    lock(&mind).job = Some(LiveJob {
+        id: "live".into(), nonce: "test".into(), history_id: None, log_mark: 0,
+        command: "pwd".into(), done: false, cancelled: false, exit_code: None, cwd: None,
+    });
+    lock(&hub.job_index).insert("live".into(), id.clone());
+    let view = hub.cancel_job("live").unwrap();
+    hub.close_session(&id);
+    assert!(!view.done);
 }

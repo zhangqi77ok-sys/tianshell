@@ -210,12 +210,22 @@ fn post_with_hot_reload(
     payload: &str,
 ) -> Result<(u16, HashMap<String, String>, String), String> {
     match http_post(&info.mcp_url, &info.token, mcp_session.as_deref(), payload) {
-        Ok((404, _, _)) | Err(_) => {
+        // 只有工作台明确表示会话失效，才能确认请求尚未分派。
+        Ok((404, _, ref body)) if mcp_session.is_some()
+            && serde_json::from_str::<Value>(body).ok().and_then(|v| v["error"]["code"].as_i64()) == Some(-32001) => {
             if let Some(fresh) = read_runtime(data_dir) {
                 *info = fresh;
             }
             *mcp_session = None;
             http_post(&info.mcp_url, &info.token, None, payload)
+        }
+        Err(err) => {
+            // 只为后续新请求刷新地址，不能重放执行结果未知的请求。
+            if let Some(fresh) = read_runtime(data_dir) {
+                *info = fresh;
+                *mcp_session = None;
+            }
+            Err(format!("工作台连接中断，执行结果未确认，请先核对状态再决定是否重试。{err}"))
         }
         other => other,
     }
@@ -452,4 +462,30 @@ mod tests {
         assert_eq!(out["error"]["code"], -32000);
         assert_eq!(out["error"]["message"], "down");
     }
+}
+
+#[test]
+fn disconnected_bridge_does_not_repeat_call() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let mut info = crate::runtime::RuntimeInfo {
+        pid: 1, port, workbench_url: String::new(), mcp_url: format!("http://127.0.0.1:{port}/mcp"),
+        sse_url: String::new(), token: String::new(), protocol_version: String::new(), started_at: String::new(),
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let serve = std::thread::spawn(move || {
+        let mut stream = listener.accept().unwrap().0;
+        let mut data = [0; 4096];
+        assert!(stream.read(&mut data).unwrap() > 0);
+        drop(stream);
+        listener.set_nonblocking(true).unwrap();
+        for _ in 0..50 {
+            if listener.accept().is_ok() { return true; }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        false
+    });
+    let result = post_with_hot_reload(dir.path(), &mut info, &mut None, r#"{"id":1,"method":"tools/call"}"#);
+    assert!(result.is_err());
+    assert!(!serve.join().unwrap());
 }

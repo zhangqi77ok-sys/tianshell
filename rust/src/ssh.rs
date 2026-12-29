@@ -195,7 +195,9 @@ pub fn resolve_targets(hosts: &HostStore, query: &str) -> Result<Vec<SshTarget>,
         current = record
             .jump_host_id
             .as_ref()
-            .and_then(|jid| all.iter().find(|h| &h.id == jid).cloned());
+            .map(|jid| all.iter().find(|h| &h.id == jid).cloned()
+                .ok_or("跳板机已不存在，请重新选择跳板机后再连接。"))
+            .transpose()?;
     }
     Ok(hops)
 }
@@ -454,6 +456,16 @@ fn read_nonblocking_once(reader: &mut impl Read, out: &mut Vec<u8>, chunk: &mut 
 /// 非阻塞并发 drain stdout 与 stderr，防止大量 stderr 填满 SSH 窗口导致经典双流互锁。
 pub fn exec_command(sess: &Session, command: &str) -> Result<ExecResult, SshError> {
     let was_blocking = sess.is_blocking();
+    let result = exec_bounded(sess, command);
+    sess.set_blocking(was_blocking);
+    result
+}
+
+/// 连接超时只作用于单次阻塞调用，读取循环还需独立的总预算。
+fn exec_bounded(sess: &Session, command: &str) -> Result<ExecResult, SshError> {
+    const MAX_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
+    let timeout = match sess.timeout() { 0 => 30_000, ms => ms };
+    let deadline = std::time::Instant::now() + Duration::from_millis(u64::from(timeout));
     sess.set_blocking(true);
     let mut channel = sess.channel_session()?;
     channel.exec(command)?;
@@ -463,6 +475,12 @@ pub fn exec_command(sess: &Session, command: &str) -> Result<ExecResult, SshErro
     let mut stderr_buf = Vec::new();
     let mut chunk = [0u8; 8192];
     let drain_res: Result<(), std::io::Error> = loop {
+        if std::time::Instant::now() >= deadline {
+            break Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "执行超时 (timeout)，请先核对远端状态。"));
+        }
+        if stdout_buf.len() + stderr_buf.len() > MAX_OUTPUT_BYTES {
+            break Err(std::io::Error::other("命令输出超过 8 MiB，请缩小输出范围并先核对执行状态。"));
+        }
         let got_out = match read_nonblocking_once(&mut channel, &mut stdout_buf, &mut chunk) {
             Ok(v) => v,
             Err(e) => break Err(e),
@@ -480,12 +498,10 @@ pub fn exec_command(sess: &Session, command: &str) -> Result<ExecResult, SshErro
     };
     sess.set_blocking(true);
     if let Err(err) = drain_res {
-        sess.set_blocking(was_blocking);
         return Err(err.into());
     }
     channel.wait_close()?;
     let exit_code = channel.exit_status()?;
-    sess.set_blocking(was_blocking);
     Ok(ExecResult {
         exit_code,
         stdout: String::from_utf8_lossy(&stdout_buf).into_owned(),
@@ -797,4 +813,12 @@ __DISK__
         assert_eq!(nf_val["candidates"][0]["alias"], "GCP-practice");
         assert!(nf_val["hint"].as_str().unwrap().contains("add_host"));
     }
+}
+
+#[test]
+fn failed_exec_restores_session_mode() {
+    let session = Session::new().unwrap();
+    session.set_blocking(false);
+    assert!(exec_command(&session, "pwd").is_err());
+    assert!(!session.is_blocking());
 }

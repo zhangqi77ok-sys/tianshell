@@ -187,6 +187,15 @@ impl Screen {
     }
 
     fn push_byte(&mut self, byte: u8) {
+        // 异常控制串不能吞掉下一行的命令完成标记。
+        if matches!(self.mode, EscMode::Osc | EscMode::StringBody) {
+            if matches!(byte, 10 | 13) || self.esc.len() >= MAX_LINE {
+                self.mode = EscMode::Normal;
+                self.esc.clear();
+            } else {
+                self.esc.push(byte);
+            }
+        }
         match self.mode {
             EscMode::Normal => {
                 if byte == 0x1b {
@@ -269,10 +278,11 @@ impl Screen {
             }
             _ => {}
         }
+        self.col = self.col.min(MAX_LINE);
     }
 
     fn move_row(&mut self, delta: isize) {
-        let next = self.row as isize + delta;
+        let next = (self.row as isize).saturating_add(delta).min(MAX_LINES as isize - 1);
         if next < 0 {
             self.row = 0;
         } else {
@@ -808,4 +818,13 @@ mod tests {
         assert!(!trunc);
         assert_eq!(zero, "line 1\nline 2\nline 3\nline 4\nline 5");
     }
+}
+
+#[test]
+fn malformed_title_recovers_on_newline_and_cursor_stays_bounded() {
+    let mut screen = Screen::new();
+    screen.ingest(b"\x1b]0;title\r\nvisible");
+    assert!(screen.text(100).0.contains("visible"));
+    screen.ingest(b"\x1b[2000G");
+    assert!(screen.col <= MAX_LINE);
 }

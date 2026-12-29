@@ -1023,7 +1023,7 @@ impl McpHandler {
     }
 
     /// 统一获取主机 SSH 会话：短耗时操作优先复用工作台标签侧通道，其次借用空闲连接池，最后新建连接。
-    /// 仅当复用连接发生底层传输断开时自动重拨重试 1 次；业务错误直接返回并保留健康连接。
+    /// 一旦交给会话就不再重放操作，传输异常只淘汰借出的连接。
     pub(crate) fn with_host_ssh<T, F>(
         &self,
         host_query: &str,
@@ -1045,8 +1045,7 @@ impl McpHandler {
                 match hub.with_ssh(&tab_id, move |sess| Ok(op_clone(sess))) {
                     Ok(Ok(val)) => return Ok((val, "tab_side")),
                     Ok(Err(SshOpError::App(msg))) | Ok(Err(SshOpError::Discard(msg))) => return Err(msg),
-                    Ok(Err(SshOpError::Transport(_))) => {}
-                    Err(hub_err) if hub_err.contains("关闭") || hub_err.contains("找不到") => {}
+                    Ok(Err(SshOpError::Transport(msg))) => return Err(format!("连接中断，结果未确认，请先核对远端状态。{msg}")),
                     Err(hub_err) => return Err(hub_err),
                 }
             }
@@ -1063,7 +1062,7 @@ impl McpHandler {
                     return Err(msg);
                 }
                 Err(SshOpError::Discard(msg)) => return Err(msg),
-                Err(SshOpError::Transport(_)) => {}
+                Err(SshOpError::Transport(msg)) => return Err(format!("连接中断，结果未确认，请先核对远端状态。{msg}")),
             }
         }
 
