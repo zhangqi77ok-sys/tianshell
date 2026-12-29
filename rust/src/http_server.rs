@@ -669,7 +669,11 @@ async fn reorder_groups(
         }
         None => return json_err(StatusCode::BAD_REQUEST, "请提供有效的 ids 数组"),
     };
-    let moved_id = body.get("movedId").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty());
+    let moved_id = match body.get("movedId") {
+        None => None,
+        Some(Value::String(id)) if !id.trim().is_empty() => Some(id.trim()),
+        _ => return json_err(StatusCode::BAD_REQUEST, "移动的分组 ID 无效，请刷新列表后重试。"),
+    };
     let new_parent = match body.get("parentId") {
         None => None,
         Some(Value::Null) => Some(None),

@@ -370,6 +370,22 @@ fn move_host_group_endpoint_updates_group_and_validates_payload() {
     assert_eq!(moved_arr.len(), 2);
     assert!(moved_arr.iter().all(|h| h["groupId"] == group_id));
 
+    // 请求中有错误时，不得把局部排序或移回顶层当成成功。
+    for payload in [
+        serde_json::json!({"ids":[group_id,"missing"]}),
+        serde_json::json!({"ids":[group_id,group_id]}),
+        serde_json::json!({"ids":[group_id],"parentId":null}),
+        serde_json::json!({"ids":[group_id],"movedId":group_id}),
+        serde_json::json!({"ids":[group_id],"movedId":3,"parentId":null}),
+    ] {
+        let (status, _, _) = http(server.port, "PUT", "/api/groups/order",
+            Some(&server.token), Some(&payload.to_string()));
+        assert_eq!(status, 400, "{payload}");
+    }
+    let (status, _, _) = http(server.port, "POST", "/api/groups", Some(&server.token),
+        Some(r#"{"name":"错误父组","parentId":42}"#));
+    assert_eq!(status, 400);
+
     // 分组排序与子分组移动接口
     let (status, _, g2_body) = http(server.port, "POST", "/api/groups", Some(&server.token), Some(r#"{"name":"预发"}"#));
     assert_eq!(status, 200, "{g2_body}");

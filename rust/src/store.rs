@@ -98,14 +98,10 @@ impl HostStore {
         let name = require_text(draft.get("name"), "分组名称", 48)?;
         let id = text_field(draft, "id");
         let parent_present = draft.get("parentId").is_some();
-        let parent_id = if parent_present {
-            draft["parentId"]
-                .as_str()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-        } else {
-            None
+        let parent_id = match draft.get("parentId") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(id)) => Some(id.trim()).filter(|s| !s.is_empty()).map(str::to_owned),
+            _ => return Err(StoreError::Invalid("上级分组格式无效，请重新选择分组。".into())),
         };
         let order = draft.get("order").map(|v| v.as_i64().and_then(|n| i32::try_from(n).ok())
             .ok_or_else(|| StoreError::Invalid("分组顺序超出范围，请输入有效整数。".into()))).transpose()?;
@@ -241,40 +237,35 @@ impl HostStore {
         moved_id: Option<&str>,
         new_parent: Option<Option<&str>>,
     ) -> Result<Vec<HostGroup>, StoreError> {
-        if let (Some(mid), Some(parent_opt)) = (moved_id, new_parent) {
-            let trimmed_mid = mid.trim();
-            let Some(moved_group) = self.groups.iter().find(|g| g.id == trimmed_mid) else {
-                return Err(StoreError::Invalid("找不到要移动的分组".into()));
-            };
-            let moved_name = moved_group.name.clone();
-            let moved_prev_parent = moved_group.parent_id.clone();
-            let normalized_parent = parent_opt.map(str::trim).filter(|s| !s.is_empty());
-            self.validate_group_parent(Some(trimmed_mid), normalized_parent)?;
-            if moved_prev_parent.as_deref() != normalized_parent
-                && self.group_name_taken(&moved_name, normalized_parent, Some(trimmed_mid))
-            {
-                return Err(StoreError::Invalid(format!(
-                    "目标位置已经有叫「{moved_name}」的同级分组了"
-                )));
-            }
-            if let Some(group) = self.groups.iter_mut().find(|g| g.id == trimmed_mid) {
-                group.parent_id = normalized_parent.map(str::to_string);
-            }
+        if moved_id.is_some() != new_parent.is_some() || (ordered_ids.is_empty() && moved_id.is_none()) {
+            return Err(StoreError::Invalid("请提供排序列表，移动分组时请同时指定分组和目标层级。".into()));
         }
-        let mut applied = 0i32;
+        // 全部 ID 校验通过再修改层级，避免过期列表只保存了一部分。
+        let positions: std::collections::HashMap<_, _> = self.groups.iter().enumerate()
+            .map(|(i, g)| (g.id.as_str(), i)).collect();
         let mut seen = std::collections::HashSet::new();
-        for raw in ordered_ids {
-            let gid = raw.trim();
-            if gid.is_empty() || !seen.insert(gid.to_string()) {
-                continue;
-            }
-            if let Some(group) = self.groups.iter_mut().find(|g| g.id == gid) {
-                group.order = applied;
-                applied += 1;
-            }
+        let mut updates = Vec::with_capacity(ordered_ids.len());
+        for (order, raw) in ordered_ids.iter().enumerate() {
+            let pos = positions.get(raw.trim()).filter(|&&pos| seen.insert(pos))
+                .ok_or_else(|| StoreError::Invalid("分组已变更或重复，请刷新列表后重新排序。".into()))?;
+            let order = i32::try_from(order)
+                .map_err(|_| StoreError::Invalid("分组数量过多，请减少分组后再排序。".into()))?;
+            updates.push((*pos, order));
         }
-        if applied == 0 && moved_id.is_none() {
-            return Err(StoreError::Invalid("请提供有效的分组排序列表".into()));
+        if let (Some(mid), Some(parent)) = (moved_id, new_parent) {
+            let mid = mid.trim();
+            let pos = *positions.get(mid)
+                .ok_or_else(|| StoreError::Invalid("找不到要移动的分组，请刷新列表后重试。".into()))?;
+            let parent = parent.map(str::trim).filter(|s| !s.is_empty());
+            self.validate_group_parent(Some(mid), parent)?;
+            let name = &self.groups[pos].name;
+            if self.group_name_taken(name, parent, Some(mid)) {
+                return Err(StoreError::Invalid(format!("目标层级中已有「{name}」，请先重命名。")));
+            }
+            self.groups[pos].parent_id = parent.map(str::to_owned);
+        }
+        for (pos, order) in updates {
+            self.groups[pos].order = order;
         }
         self.persist()?;
         Ok(self.list_groups_sorted())
