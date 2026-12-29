@@ -105,3 +105,19 @@ pub fn restrict_user_dir(path: &Path) {
         let _ = path;
     }
 }
+
+/// 统一处理共享状态的互斥锁。
+pub fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|err| err.into_inner())
+}
+
+/// 标准化版本号字符串（去除前后空白及 `v`/`V` 前缀）。
+pub fn normalize_version(raw: &str) -> String {
+    let trimmed = raw.trim();
+    trimmed
+        .strip_prefix('v')
+        .or_else(|| trimmed.strip_prefix('V'))
+        .unwrap_or(trimmed)
+        .trim()
+        .to_string()
+}

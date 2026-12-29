@@ -29,6 +29,7 @@ fn rotate_log_if_oversized(log_path: &std::path::Path, max_bytes: u64) {
     }
 }
 
+#[cfg(any(feature = "desktop", test))]
 fn resolve_webview_data_dir(
     home_override: Option<&str>,
     local_appdata: Option<&str>,
@@ -553,37 +554,37 @@ fn activate_existing_window() -> bool {
     false
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(all(target_os = "windows", feature = "desktop"))]
 const NIM_ADD: u32 = 0x00000000;
-#[cfg(target_os = "windows")]
+#[cfg(all(target_os = "windows", feature = "desktop"))]
 const NIM_DELETE: u32 = 0x00000002;
 
-#[cfg(target_os = "windows")]
+#[cfg(all(target_os = "windows", feature = "desktop"))]
 const NIF_MESSAGE: u32 = 0x00000001;
-#[cfg(target_os = "windows")]
+#[cfg(all(target_os = "windows", feature = "desktop"))]
 const NIF_ICON: u32 = 0x00000002;
-#[cfg(target_os = "windows")]
+#[cfg(all(target_os = "windows", feature = "desktop"))]
 const NIF_TIP: u32 = 0x00000004;
 
-#[cfg(target_os = "windows")]
+#[cfg(all(target_os = "windows", feature = "desktop"))]
 const WM_APP: u32 = 0x8000;
-#[cfg(target_os = "windows")]
+#[cfg(all(target_os = "windows", feature = "desktop"))]
 const WM_TRAY_CALLBACK: u32 = WM_APP + 42;
 
-#[cfg(target_os = "windows")]
+#[cfg(all(target_os = "windows", feature = "desktop"))]
 const NIN_SELECT: u32 = 0x0400;
-#[cfg(target_os = "windows")]
+#[cfg(all(target_os = "windows", feature = "desktop"))]
 const NIN_KEYSELECT: u32 = 0x0401;
-#[cfg(target_os = "windows")]
+#[cfg(all(target_os = "windows", feature = "desktop"))]
 const WM_CONTEXTMENU: u32 = 0x007B;
-#[cfg(target_os = "windows")]
+#[cfg(all(target_os = "windows", feature = "desktop"))]
 const WM_LBUTTONUP: u32 = 0x0202;
-#[cfg(target_os = "windows")]
+#[cfg(all(target_os = "windows", feature = "desktop"))]
 const WM_LBUTTONDBLCLK: u32 = 0x0203;
-#[cfg(target_os = "windows")]
+#[cfg(all(target_os = "windows", feature = "desktop"))]
 const WM_RBUTTONUP: u32 = 0x0205;
 
-#[cfg(target_os = "windows")]
+#[cfg(all(target_os = "windows", feature = "desktop"))]
 #[repr(C)]
 struct NOTIFYICONDATAW {
     cb_size: u32,
@@ -603,14 +604,14 @@ struct NOTIFYICONDATAW {
     h_balloon_icon: isize,
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(all(target_os = "windows", feature = "desktop"))]
 #[repr(C)]
 struct POINT {
     x: i32,
     y: i32,
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(all(target_os = "windows", feature = "desktop"))]
 #[repr(C)]
 struct WNDCLASSW {
     style: u32,
@@ -625,14 +626,14 @@ struct WNDCLASSW {
     lpsz_class_name: *const u16,
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(all(target_os = "windows", feature = "desktop"))]
 static TRAY_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
-#[cfg(target_os = "windows")]
+#[cfg(all(target_os = "windows", feature = "desktop"))]
 static GLOBAL_NID: Mutex<Option<NOTIFYICONDATAW>> = Mutex::new(None);
-#[cfg(target_os = "windows")]
+#[cfg(all(target_os = "windows", feature = "desktop"))]
 static WM_TASKBAR_CREATED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
-#[cfg(target_os = "windows")]
+#[cfg(all(target_os = "windows", feature = "desktop"))]
 fn spawn_tray_thread(proxy: tao::event_loop::EventLoopProxy<AppWindowEvent>, url: String) {
     let _ = std::thread::Builder::new()
         .name("tianshell-tray".into())
@@ -641,7 +642,7 @@ fn spawn_tray_thread(proxy: tao::event_loop::EventLoopProxy<AppWindowEvent>, url
         });
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(all(target_os = "windows", feature = "desktop"))]
 unsafe fn tray_thread_main(_proxy: tao::event_loop::EventLoopProxy<AppWindowEvent>, _url: String) {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
@@ -695,7 +696,7 @@ unsafe fn tray_thread_main(_proxy: tao::event_loop::EventLoopProxy<AppWindowEven
     }
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(all(target_os = "windows", feature = "desktop"))]
 unsafe fn create_tray_window() -> isize {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
@@ -750,7 +751,7 @@ unsafe fn create_tray_window() -> isize {
     )
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(all(target_os = "windows", feature = "desktop"))]
 unsafe extern "system" fn tray_wnd_proc(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> isize {
     extern "system" {
         fn DefWindowProcW(hWnd: isize, Msg: u32, wParam: usize, lParam: isize) -> isize;
@@ -790,7 +791,7 @@ unsafe extern "system" fn tray_wnd_proc(hwnd: isize, msg: u32, wparam: usize, lp
     DefWindowProcW(hwnd, msg, wparam, lparam)
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(all(target_os = "windows", feature = "desktop"))]
 unsafe fn show_tray_popup_menu(hwnd: isize, url: &str) {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
@@ -864,7 +865,7 @@ unsafe fn show_tray_popup_menu(hwnd: isize, url: &str) {
     }
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(all(target_os = "windows", feature = "desktop"))]
 unsafe fn setup_tray_icon(hwnd: isize) {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
@@ -940,7 +941,7 @@ unsafe fn setup_tray_icon(hwnd: isize) {
     WM_TASKBAR_CREATED.store(taskbar_msg, std::sync::atomic::Ordering::SeqCst);
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(all(target_os = "windows", feature = "desktop"))]
 unsafe fn remove_tray_icon() {
     log_debug("remove_tray_icon called");
     extern "system" {
@@ -956,7 +957,7 @@ unsafe fn remove_tray_icon() {
     }
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(all(target_os = "windows", feature = "desktop"))]
 unsafe fn get_or_create_app_icon(hwnd: isize) -> isize {
     extern "system" {
         fn SendMessageW(hWnd: isize, Msg: u32, wParam: usize, lParam: isize) -> isize;

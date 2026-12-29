@@ -92,8 +92,13 @@ pub fn redact_json_value(value: &mut serde_json::Value, extra: &[&str]) -> bool 
         }
         serde_json::Value::Object(map) => {
             let mut changed = false;
-            for (_, item) in map.iter_mut() {
-                changed |= redact_json_value(item, extra);
+            for (name, item) in map.iter_mut() {
+                if name_is_secret(name) && item.as_str().is_some_and(|s| !s.is_empty() && s != "[redacted]") {
+                    *item = serde_json::Value::String("[redacted]".into());
+                    changed = true;
+                } else {
+                    changed |= redact_json_value(item, extra);
+                }
             }
             changed
         }
@@ -440,6 +445,7 @@ mod tests {
         let mut payload = serde_json::json!({
             "stdout": "Authorization: Bearer secret123\nAPI_KEY=xyz",
             "cert": cert,
+            "nested": [{"password":"secret-value","hasPassword":true}],
             "key": "-----BEGIN PRIVATE KEY-----\nabc\n-----END PRIVATE KEY-----\n"
         });
         let changed = redact_json_value(&mut payload, &[]);
@@ -448,6 +454,8 @@ mod tests {
         let reparsed: serde_json::Value = serde_json::from_str(&serialized).unwrap();
         assert_eq!(reparsed["stdout"], "Authorization: Bearer [redacted]\nAPI_KEY=[redacted]");
         assert_eq!(reparsed["cert"], cert);
+        assert_eq!(reparsed["nested"][0]["password"], "[redacted]");
+        assert_eq!(reparsed["nested"][0]["hasPassword"], true);
         assert_eq!(reparsed["key"], "[redacted]");
         // 幂等性：对已脱敏的 JSON 再次脱敏不应产生 [redacted]]
         assert!(!redact_json_value(&mut payload, &[]));

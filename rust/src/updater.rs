@@ -36,16 +36,7 @@ pub struct SemVer {
     pub pre: Vec<String>,
 }
 
-/// 标准化版本号字符串（去除前后空白及 `v`/`V` 前缀）。
-pub fn normalize_version(raw: &str) -> String {
-    let trimmed = raw.trim();
-    trimmed
-        .strip_prefix('v')
-        .or_else(|| trimmed.strip_prefix('V'))
-        .unwrap_or(trimmed)
-        .trim()
-        .to_string()
-}
+pub use crate::util::normalize_version;
 
 /// 解析语义化版本号，非法格式返回 `None`。
 pub fn parse_semver(raw: &str) -> Option<SemVer> {
@@ -268,7 +259,7 @@ fn is_hex_sha256(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-/// 校验下载完成的安装包：大小一致、具备 Windows PE `MZ` 魔数，且在提供摘要时比对 SHA-256。
+/// 校验下载完成的安装包：大小一致、具备 Windows PE `MZ` 魔数，且必须比对 SHA-256。
 pub fn verify_installer_file(
     path: &Path,
     expected_size: u64,
@@ -291,20 +282,19 @@ pub fn verify_installer_file(
     if first < 2 || &buf[..2] != b"MZ" {
         return Err("安装包文件头无效（非合法 Windows 可执行安装包）".into());
     }
-    if let Some(wanted) = expected_sha256 {
-        let mut hasher = Sha256::new();
-        hasher.update(&buf[..first]);
-        loop {
-            let n = file.read(&mut buf).map_err(|err| format!("计算安装包校验和失败: {err}"))?;
-            if n == 0 {
-                break;
-            }
-            hasher.update(&buf[..n]);
+    let wanted = expected_sha256.ok_or("安装包缺少 SHA-256 校验值，已停止安装。请从官方发布页获取带校验文件的版本。")?;
+    let mut hasher = Sha256::new();
+    hasher.update(&buf[..first]);
+    loop {
+        let n = file.read(&mut buf).map_err(|err| format!("计算安装包校验和失败: {err}"))?;
+        if n == 0 {
+            break;
         }
-        let actual = crate::util::hex_encode(&hasher.finalize());
-        if !actual.eq_ignore_ascii_case(wanted) {
-            return Err("安装包 SHA-256 完整性校验失败，已中止安装".into());
-        }
+        hasher.update(&buf[..n]);
+    }
+    let actual = crate::util::hex_encode(&hasher.finalize());
+    if !actual.eq_ignore_ascii_case(wanted) {
+        return Err("安装包 SHA-256 完整性校验失败，已中止安装".into());
     }
     Ok(())
 }
@@ -958,6 +948,7 @@ mod tests {
 
         let digest = crate::util::hex_encode(&Sha256::digest(payload));
         assert!(verify_installer_file(&path, payload.len() as u64, Some(&digest)).is_ok());
+        assert!(verify_installer_file(&path, payload.len() as u64, None).is_err());
         assert!(verify_installer_file(&path, payload.len() as u64 + 1, None).is_err());
         assert!(verify_installer_file(&path, payload.len() as u64, Some(&"0".repeat(64))).is_err());
 

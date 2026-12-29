@@ -11,7 +11,7 @@ use bytes::Bytes;
 use ssh2::Session;
 use crate::download_grant::archive_failure;
 use crate::ssh::{connect_chain, resolve_targets, SshTarget};
-use crate::state::lock;
+use crate::util::lock;
 use crate::store::HostStore;
 
 /// 自适应读写窗口起始大小（256KB，兼顾小文件首字节延迟与慢速链路取消响应）。
@@ -63,7 +63,10 @@ impl TransferPool {
 
     /// 计算跳板链唯一池化键，确保经不同跳板机到达同 IP 主机时严格隔离。
     pub fn chain_key(chain: &[SshTarget]) -> String {
-        chain.iter().map(|t| t.id.as_str()).collect::<Vec<_>>().join("->")
+        let identity: Vec<_> = chain.iter().map(|t| (
+            &t.id, &t.host, t.port, &t.username, &t.known_fingerprint, &t.credential_revision
+        )).collect();
+        serde_json::to_string(&identity).expect("连接标识只包含字符串和端口")
     }
 
     /// 借用一条未过期的空闲传输连接。

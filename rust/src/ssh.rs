@@ -24,6 +24,8 @@ pub struct SshTarget {
     pub private_key: Option<String>,
     pub passphrase: Option<String>,
     pub known_fingerprint: Option<String>,
+    /// 仅保存密文版本摘要，连接池不持有明文口令。
+    pub credential_revision: String,
 }
 
 #[derive(Debug, Clone)]
@@ -234,6 +236,10 @@ fn target_from(hosts: &HostStore, record: &HostRecord) -> Result<SshTarget, Stri
         private_key,
         passphrase,
         known_fingerprint: record.fingerprint.clone(),
+        credential_revision: crate::util::hex_encode(&Sha256::digest(
+            serde_json::to_vec(&(&record.secret, &record.passphrase, &record.auth_type))
+                .map_err(|err| err.to_string())?,
+        )),
     })
 }
 
@@ -678,6 +684,7 @@ mod tests {
             private_key: None,
             passphrase: None,
             known_fingerprint: None,
+            credential_revision: String::new(),
         };
         let Err(err) = connect_direct(&target) else {
             panic!("connecting to closed port 1 should fail");

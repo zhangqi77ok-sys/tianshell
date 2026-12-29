@@ -243,7 +243,7 @@ impl HostStore {
             _ => return Err(StoreError::Invalid("认证方式只能是密码或私钥".into())),
         };
         let raw_secret = draft.get("secret").and_then(|v| v.as_str()).unwrap_or("");
-        let secret = if !raw_secret.trim().is_empty() {
+        let secret = if !raw_secret.is_empty() {
             if auth == AuthType::PrivateKey && !raw_secret.contains("PRIVATE KEY") {
                 return Err(StoreError::Invalid(
                     "私钥需要是 OpenSSH 或 PEM 格式（内容里要有 PRIVATE KEY）".into(),
@@ -261,7 +261,7 @@ impl HostStore {
             None
         } else if draft.get("clearPassphrase").and_then(|v| v.as_bool()).unwrap_or(false) {
             None
-        } else if let Some(phrase) = draft.get("passphrase").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) {
+        } else if let Some(phrase) = draft.get("passphrase").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
             Some(self.seal_secret(phrase)?)
         } else {
             existing.as_ref().and_then(|h| h.passphrase.clone())
@@ -553,7 +553,7 @@ impl SettingsStore {
             next.download_dir = trimmed.to_string();
         }
         if let Some(ignored) = patch.get("ignoredUpdateVersion").and_then(|v| v.as_str()) {
-            let clean = crate::updater::normalize_version(ignored);
+            let clean = crate::util::normalize_version(ignored);
             if clean.chars().count() > 64 {
                 return Err(StoreError::Invalid("忽略的版本号格式无效".into()));
             }
@@ -663,7 +663,7 @@ fn normalize_settings(mut settings: AppSettings) -> AppSettings {
         settings.mcp_policy = "full".into();
     }
     settings.download_dir = settings.download_dir.trim().to_string();
-    settings.ignored_update_version = crate::updater::normalize_version(&settings.ignored_update_version);
+    settings.ignored_update_version = crate::util::normalize_version(&settings.ignored_update_version);
     settings
 }
 

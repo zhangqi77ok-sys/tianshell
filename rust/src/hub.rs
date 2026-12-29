@@ -15,7 +15,7 @@ use crate::pty::LocalShellSession;
 use crate::screen::{note_cd, parse_end_marker, transcript_before_marker, LineAssembler, Screen, ShellKind};
 use crate::shared_ssh::{emit_data, PtySsh, SideSsh};
 use crate::ssh::{connect_chain, exec_command, truncate_output};
-use crate::state::lock;
+use crate::util::lock;
 use crate::store::HostStore;
 use crate::terminal::TerminalView;
 
@@ -572,7 +572,9 @@ impl SessionHub {
         let submitted = {
             let mut mind = lock(&mind);
             let (tail, _) = mind.screen.text(256);
-            if looks_like_secret_prompt(&tail) {
+            // 一次粘贴里的后续行可能是尚未回显提示符的密码回答。
+            let multiline = data.trim_end_matches(['\r', '\n']).contains(['\r', '\n']);
+            if multiline || looks_like_secret_prompt(&tail) {
                 // 处于密码/口令交互提示行时仅清空行缓冲，严禁将敏感输入记入命令历史。
                 mind.assembler.feed("\u{15}");
                 Vec::new()
@@ -1007,68 +1009,8 @@ fn open_shell(session: &Session, cols: u32, rows: u32) -> Result<ssh2::Channel, 
     Ok(channel)
 }
 
-/// One probe on the side session. A stuck `df` or `ps` gives up after 5s so the
-/// next SFTP job can run. The shell actor never sees it. The timeout is cleared
-/// before the call returns, so a later transfer is not cut off at 5 seconds.
-fn exec_probe(ssh: &SideSsh) -> Result<String, String> {
-    ssh.call(|session| {
-        let _reset = ResetTimeout::arm(session, 5_000);
-        exec_command(session, PROBE_COMMAND).map(|item| item.stdout).map_err(|err| err.to_string())
-    })?
-}
-
-struct ResetTimeout<'a>(&'a Session, u32);
-
-impl<'a> ResetTimeout<'a> {
-    fn arm(session: &'a Session, timeout_ms: u32) -> Self {
-        let previous = session.timeout();
-        session.set_timeout(timeout_ms);
-        Self(session, previous)
-    }
-}
-
-impl Drop for ResetTimeout<'_> {
-    fn drop(&mut self) {
-        self.0.set_timeout(self.1);
-    }
-}
-
-/// 远端采样在锁外完成，锁内只更新上一拍数据。
-fn sample_probe(ssh: &SideSsh, probes: &Mutex<Option<ProbeHistory>>) -> Result<crate::monitor::ServerMetrics, String> {
-    let raw = exec_probe(ssh)?;
-    let mut previous = lock(probes);
-    poll_probe(&mut previous, Instant::now(), || Ok(raw))
-}
-
-fn metrics_loop(
-    ssh: SideSsh,
-    probes: Arc<Mutex<Option<ProbeHistory>>>,
-    events: broadcast::Sender<String>,
-    stop: Arc<AtomicBool>,
-    interval: Arc<AtomicU64>,
-    session_id: String,
-) {
-    // These 200ms steps only notice tab close. They are not a second probe
-    // and they do not run on the PTY thread.
-    while !stop.load(Ordering::Relaxed) {
-        let sample = sample_probe(&ssh, &probes);
-        if let Ok(metrics) = sample {
-            if let Ok(value) = serde_json::to_value(&metrics) {
-                let _ = events.send(
-                    json!({"type": "metrics:update", "sessionId": session_id, "metrics": value}).to_string(),
-                );
-            }
-        }
-        let wait = interval.load(Ordering::Relaxed).max(1000);
-        let steps = (wait / 200).max(1);
-        for _ in 0..steps {
-            if stop.load(Ordering::Relaxed) {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(200));
-        }
-    }
-}
+mod metrics;
+use metrics::{metrics_loop, sample_probe};
 
 #[cfg(test)]
 mod tests {
@@ -1227,6 +1169,17 @@ fn cancel_requires_delivery_and_stays_pending_until_completion() {
     let view = hub.cancel_job("live").unwrap();
     hub.close_session(&id);
     assert!(!view.done);
+}
+
+#[test]
+fn multiline_paste_does_not_store_unconfirmed_prompt_responses() {
+    let history = Arc::new(crate::history::CommandHistory::memory());
+    let hub = SessionHub::new(1000);
+    hub.set_history(history.clone());
+    let id = hub.open_local(80, 24).unwrap().session_id;
+    hub.write_input(&id, "echo ok\recho second\r", "user").unwrap();
+    hub.close_all();
+    assert!(history.search(None, None, 10).iter().all(|entry| !entry.command.contains("second")));
 }
 
 #[test]

@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 use ssh2::{Channel, Session};
 use uuid::Uuid;
 use crate::ssh::{connect_chain, SshTarget};
-use crate::state::lock;
+use crate::util::lock;
 use crate::types::TunnelRule;
 use crate::util::iso_now;
 

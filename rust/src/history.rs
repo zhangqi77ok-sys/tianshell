@@ -6,7 +6,7 @@ use std::sync::Mutex;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use crate::redact::redact_secrets;
-use crate::state::lock;
+use crate::util::lock;
 use crate::util::iso_now;
 use crate::snapshot::Snapshot;
 

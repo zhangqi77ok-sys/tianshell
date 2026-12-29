@@ -23,7 +23,7 @@ use crate::ssh::{
     connect_chain, exec_command, find_host_record, parse_host_probe_output, resolve_targets,
     select_batch_hosts, truncate_output, SshTarget, HOST_PROBE_COMMAND,
 };
-use crate::state::lock;
+use crate::util::lock;
 use crate::terminal::{format_route_error, is_local_host, route_run_smart, SmartRoute};
 use crate::tunnel::EphemeralTunnelRequest;
 use crate::types::HostRecord;
@@ -571,6 +571,7 @@ impl McpHandler {
                 private_key: if auth_type == "privateKey" { Some(secret.clone()) } else { None },
                 passphrase: passphrase.clone(),
                 known_fingerprint: None,
+                credential_revision: temp_id.clone(),
             });
             let (_sess, learned) = connect_chain(&chain)
                 .map_err(|err| format!("SSH 连通性预检失败（未写入主机列表）: {err}"))?;
@@ -749,8 +750,15 @@ impl McpHandler {
         }
         sftp::validate_remote_transfer_path(&remote_raw, is_upload && local_path.is_file())
             .map_err(|err| err.to_string())?;
+        let restricted = !is_upload && self.restricted_download(&args);
+        if restricted {
+            let configured = self.settings.as_ref()
+                .map(|s| lock(s).get().download_dir.clone()).unwrap_or_default();
+            let root = crate::types::effective_download_dir(&configured);
+            check_download_destination(&root, &local_path)?;
+        }
         let opts = TransferOptions {
-            overwrite: args.get("overwrite").and_then(|v| v.as_bool()).unwrap_or(true),
+            overwrite: !restricted && args.get("overwrite").and_then(|v| v.as_bool()).unwrap_or(true),
             max_bytes: args.get("max_bytes").and_then(|v| v.as_u64()).filter(|n| *n > 0),
             max_files: args
                 .get("max_files")
@@ -765,7 +773,7 @@ impl McpHandler {
             let dial_extra = || {
                 let (extra, learned) = crate::ssh::connect_chain(&dial_chain).map_err(|err| err.to_string())?;
                 if !learned.is_empty() {
-                    let mut guard = crate::state::lock(&dial_hosts);
+                    let mut guard = crate::util::lock(&dial_hosts);
                     for (id, fp) in learned {
                         let _ = guard.remember_fingerprint(&id, &fp);
                     }
@@ -1903,8 +1911,34 @@ fn merge_host_tags(raw: Vec<String>, inherit_readonly: bool) -> Vec<String> {
     out
 }
 
+/// 只读下载只接受下载目录下的新目标，不穿过已有目录或链接。
+fn check_download_destination(root: &std::path::Path, dest: &std::path::Path) -> Result<(), String> {
+    let err = "只读下载需要在设置的下载目录内指定一个新文件名，请检查路径后重试。";
+    let base = root.canonicalize().map_err(|_| err)?;
+    let parent = dest.parent().ok_or(err)?.canonicalize().map_err(|_| err)?;
+    let name = dest.file_name().and_then(|s| s.to_str()).ok_or(err)?;
+    if parent != base || name.contains([':', '\\', '/']) || name.starts_with('.') {
+        return Err(err.into());
+    }
+    match std::fs::symlink_metadata(dest) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        _ => Err(err.into()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn restricted_download_requires_a_fresh_child() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let child = root.join("log.txt");
+        assert!(super::check_download_destination(root, &child).is_ok());
+        assert!(super::check_download_destination(root, &root.join("../out")).is_err());
+        std::fs::write(&child, "keep").unwrap();
+        assert!(super::check_download_destination(root, &child).is_err());
+    }
+
     use super::*;
 
     #[test]

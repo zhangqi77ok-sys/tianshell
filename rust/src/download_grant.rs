@@ -140,14 +140,14 @@ fn shell_quote(text: &str) -> String {
 /// 普通下载只接受普通文件。目录仍提示改走打包。
 /// 管道、设备和套接字不能打开来读：管道会堵住这条连接，设备则没有结束。
 /// 打包下载不在这里拒绝。
-pub fn file_download_rejected(kind: DownloadKind, node: crate::sftp::ReadNode) -> Option<&'static str> {
+pub fn file_download_rejected(kind: DownloadKind, node: crate::types::ReadNode) -> Option<&'static str> {
     if kind != DownloadKind::File {
         return None;
     }
     match node {
-        crate::sftp::ReadNode::Regular => None,
-        crate::sftp::ReadNode::Directory => Some("这是目录，请用打包下载"),
-        crate::sftp::ReadNode::Special => Some("这不是普通文件，没有开始下载"),
+        crate::types::ReadNode::Regular => None,
+        crate::types::ReadNode::Directory => Some("这是目录，请用打包下载"),
+        crate::types::ReadNode::Special => Some("这不是普通文件，没有开始下载"),
     }
 }
 
@@ -249,8 +249,11 @@ impl DownloadGrants {
         if grant.redeemed && !is_range {
             return Err("下载票无效、已过期或已经用过");
         }
-        grant.redeemed = true;
-        grant.expires_at = now + RESUME_GRANT_TTL;
+        // 从首次下载起计时，续传不重新计时。
+        if !grant.redeemed {
+            grant.redeemed = true;
+            grant.expires_at = now + RESUME_GRANT_TTL;
+        }
         Ok(IssuedGrant {
             session_id: grant.session_id.clone(),
             path: grant.path.clone(),
@@ -290,6 +293,7 @@ mod tests {
         // 携带 Range 头续传在 30 分钟窗口内允许恢复
         let resumed = grants.redeem_for_http(&id, true, now + Duration::from_secs(120)).unwrap();
         assert_eq!(resumed.path, "/var/log/app.log");
+        assert!(grants.redeem_for_http(&id, true, now + RESUME_GRANT_TTL).is_err());
     }
 
     #[test]
@@ -355,7 +359,7 @@ mod tests {
 
     #[test]
     fn file_download_rejects_a_directory() {
-        use crate::sftp::ReadNode;
+        use crate::types::ReadNode;
         assert_eq!(file_download_rejected(DownloadKind::File, ReadNode::Directory), Some("这是目录，请用打包下载"));
         assert_eq!(file_download_rejected(DownloadKind::File, ReadNode::Regular), None);
         assert_eq!(file_download_rejected(DownloadKind::File, ReadNode::Special), Some("这不是普通文件，没有开始下载"));

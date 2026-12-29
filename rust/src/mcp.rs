@@ -17,7 +17,7 @@ use crate::sftp::{
     write_text, ListQuery, SftpError,
 };
 use crate::ssh::{connect_chain, resolve_targets, HostProfile, SshError, SshTarget};
-use crate::state::lock;
+use crate::util::lock;
 use crate::store::{HostStore, SettingsStore, SnippetStore, TunnelStore};
 use crate::tunnel::TunnelManager;
 use crate::vault::load_or_create_master_key;
@@ -164,67 +164,35 @@ impl SshOpError {
 }
 
 pub(crate) fn pool_key_for_chain(chain: &[SshTarget]) -> String {
-    chain
-        .iter()
-        .map(|t| format!("{}@{}:{}:{}", t.id, t.username, t.host, t.port))
-        .collect::<Vec<_>>()
-        .join("->")
+    crate::transfer::TransferPool::chain_key(chain)
 }
 
 mod sudo;
 mod contract;
 
+/// 从同一目录生成工具名称，避免工作台与 MCP 漂移。
 pub fn tool_names() -> &'static [&'static str] {
-    &[
-        "workbench_overview",
-        "list_hosts",
-        "add_host",
-        "read_host_credentials",
-        "sudo_run",
-        "list_groups",
-        "list_terminal_sessions",
-        "open_terminal",
-        "close_terminal",
-        "read_terminal",
-        "write_terminal",
-        "interrupt_terminal",
-        "run_command",
-        "start_command",
-        "poll_command",
-        "cancel_command",
-        "session_status",
-        "search_history",
-        "list_snippets",
-        "save_snippet",
-        "run_snippet",
-        "list_tunnels",
-        "start_tunnel",
-        "stop_tunnel",
-        "open_ephemeral_tunnel",
-        "close_ephemeral_tunnel",
-        "get_settings",
-        "list_bindings",
-        "save_binding",
-        "delete_binding",
-        "set_host_note",
-        "sftp_list",
-        "sftp_stat",
-        "sftp_mkdir",
-        "sftp_rename",
-        "sftp_chmod",
-        "sftp_delete",
-        "sftp_read",
-        "sftp_patch",
-        "sftp_write",
-        "sftp_download",
-        "sftp_upload",
-        "sftp_transfer",
-        "remote_grep",
-        "remote_find",
-        "batch_run",
-        "probe_host",
-        "system_metrics",
-    ]
+    static NAMES: std::sync::OnceLock<Vec<&str>> = std::sync::OnceLock::new();
+    NAMES.get_or_init(|| {
+        tool_catalog()["tools"].as_array().unwrap().iter()
+            .map(|tool| tool["name"].as_str().unwrap()).collect()
+    })
+}
+
+/// 只在进程首次访问时解析内嵌目录并附加策略。
+fn tool_catalog() -> &'static Value {
+    static CATALOG: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
+    CATALOG.get_or_init(|| {
+        let mut tools: Vec<Value> = serde_json::from_str(include_str!("mcp/tools.json"))
+            .expect("内置工具目录无法解析，请检查 tools.json");
+        for tool in &mut tools {
+            let name = tool["name"].as_str().unwrap().to_owned();
+            let schema = tool["inputSchema"].take();
+            tool["inputSchema"] = contract::schema(&name, schema);
+            tool["annotations"] = tool_annotations(&name);
+        }
+        json!({ "tools": tools })
+    })
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -470,405 +438,7 @@ impl McpHandler {
 
     /// 目录不含工作台数据，避免每次参数验证重复生成全部工具描述。
     fn catalog(&self) -> &'static Value {
-        static CATALOG: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
-        CATALOG.get_or_init(|| json!({
-            "tools": [
-                tool_def("workbench_overview", "【推荐首调】一次性返回工作台全景状态：当前 mcpPolicy、已打开终端（含 cwd/忙碌态）、公开主机列表（含分组/标签/备注，零凭据）、项目绑定与活跃隧道，1 跳掌握现场。One-shot overview of policy, open tabs, saved hosts, bindings, and active tunnels.", json!({"type": "object", "properties": {}}), json!([])),
-                tool_def("list_hosts", "列出本机保存的 SSH 主机（含分组与跳板机关联，不含密码私钥）。List saved SSH hosts without secrets.", json!({"type": "object", "properties": {}}), json!([])),
-                tool_def("read_host_credentials", "仅限桌面端已明确授权的单台主机。返回明文登录和 sudo 账号密码，绝不返回私钥。仅用户要求读取时调用，提权请用 sudo_run。", json!({
-                    "type":"object", "properties":{"host":{"type":"string","description":"已授权的主机 ID 或唯一别名"}},
-                    "required":["host"],"additionalProperties":false
-                }), json!(["host"])),
-                tool_def("sudo_run", "用主机保存的凭据自动提权执行单条非交互命令。独立通道，不改变当前终端，禁止在参数中输入密码。", json!({
-                    "type":"object","properties":{
-                        "host":{"type":"string","description":"目标主机 ID 或别名"},
-                        "command":{"type":"string","description":"不带 sudo 前缀的非交互 shell 命令，如 id -u"}
-                    },"required":["host","command"],"additionalProperties":false
-                }), json!(["host","command"])),
-                tool_def("add_host", "向本机主机列表新增一台 SSH 服务器（仅新增，不覆盖或修改已有主机；凭据经 AES-256-GCM 加密落盘且绝不回显；私钥建议优先传 private_key_path 由后端直读避免明文进上下文；受 mcpPolicy 与 ai:deny 护栏约束）。Add a new SSH host to the saved list without modifying existing entries.", json!({
-                    "type": "object",
-                    "properties": {
-                        "alias": {"type": "string", "description": "主机别名（唯一，1-64 字符）"},
-                        "host": {"type": "string", "description": "服务器 IP 或域名"},
-                        "port": {"type": "integer", "description": "SSH 端口，默认 22"},
-                        "username": {"type": "string", "description": "SSH 登录用户名"},
-                        "auth_type": {"type": "string", "enum": ["password", "privateKey"], "description": "可选认证方式，不传时按是否提供私钥自动推断"},
-                        "password": {"type": "string", "description": "密码认证时的登录密码（加密保存，不回显）"},
-                        "private_key_path": {"type": "string", "description": "私钥认证推荐：本机私钥文件路径（如 ~/.ssh/id_ed25519），由后端直读加密，明文不进上下文"},
-                        "private_key": {"type": "string", "description": "私钥认证备选：OpenSSH 或 PEM 格式私钥内容"},
-                        "passphrase": {"type": "string", "description": "可选私钥口令（加密保存，不回显）"},
-                        "group": {"type": "string", "description": "可选分组 ID 或分组名称（未命中时自动新建分组）"},
-                        "jump_host": {"type": "string", "description": "可选跳板机 ID 或别名（不能引用 ai:deny 主机）"},
-                        "tags": {"type": "array", "items": {"type": "string"}, "description": "可选标签列表"},
-                        "notes": {"type": "string", "description": "可选非机密备注（拒绝密码/私钥/令牌）"},
-                        "test_connection": {"type": "boolean", "description": "可选，为 true 时先验证 SSH 连通与认证成功再写入主机列表，默认 false"}
-                    },
-                    "required": ["alias", "host", "username"]
-                }), json!(["alias", "host", "username"])),
-                tool_def("list_terminal_sessions", "列出工作台里已经打开的交互终端。run_command 会优先打进这里。List open interactive tabs, including cwd and last exit.", json!({"type": "object", "properties": {}}), json!([])),
-                tool_def("run_command", "优先把命令打进已经打开的匹配终端并等待退出码，支持 binding（自动解析主机与远端工作目录）、cwd 与 non_interactive（禁用分页器）。没有标签，或 new_session 为 true 时，才另开一条 SSH。Prefer an open tab; dial only when none matches or new_session is true.", json!({
-                    "type": "object",
-                    "properties": {
-                        "host": {"type": "string", "description": "主机 id、别名，或 local"},
-                        "binding": {"type": "string", "description": "可选项目绑定名/id/本地路径，自动补齐 host 与默认 cwd"},
-                        "command": {"type": "string", "description": "要执行的命令"},
-                        "cwd": {"type": "string", "description": "可选工作目录，执行前自动切换"},
-                        "non_interactive": {"type": "boolean", "description": "可选。设为 true 时注入 PAGER=cat GIT_PAGER=cat 等非交互环境变量防止分页卡死"},
-                        "session_id": {"type": "string", "description": "指定已经打开的终端"},
-                        "timeout_seconds": {"type": "integer", "description": "超时秒数，默认 30，最大 120"},
-                        "new_session": {"type": "boolean", "description": "为 true 时不复用已打开的终端"},
-                        "isolate": {"type": "boolean", "description": "为 true 时跳过界面交互终端改用独立连接，避免打断用户当前操作"},
-                        "wait": {"type": "boolean", "description": "为 false 时立刻返回 jobId，用 poll_command 接着看"}
-                    },
-                    "required": ["command"]
-                }), json!(["command"])),
-                tool_def("open_terminal", "按主机别名或唯一 IP 打开交互终端；已有匹配标签时直接返回它。Open or reuse an interactive tab.", json!({
-                    "type": "object",
-                    "properties": {
-                        "host": {"type": "string", "description": "主机 id、别名、唯一 IP/user@host，或 local"},
-                        "kind": {"type": "string", "enum": ["ssh", "local"], "description": "终端类型：ssh 或 local"},
-                        "new_session": {"type": "boolean", "description": "为 true 时不复用已有标签，强制新开一个终端，默认 false"},
-                        "cols": {"type": "integer", "description": "终端列宽，默认 120"},
-                        "rows": {"type": "integer", "description": "终端行数，默认 32"}
-                    }
-                }), json!([])),
-                tool_def("close_terminal", "关闭一个交互终端。Close an interactive tab.", json!({
-                    "type": "object",
-                    "properties": {
-                        "session_id": {"type": "string", "description": "要关闭的交互终端 sessionId"}
-                    },
-                    "required": ["session_id"]
-                }), json!(["session_id"])),
-                tool_def("read_terminal", "读取已打开终端的近期屏幕、cwd 和上次退出码。Read the live screen of an open tab.", json!({
-                    "type": "object",
-                    "properties": {
-                        "session_id": {"type": "string", "description": "可选：指定交互终端 sessionId"},
-                        "host": {"type": "string", "description": "可选：按主机别名/IP 或 local 定位已开终端"},
-                        "max_chars": {"type": "integer", "description": "最多返回的屏幕字符数，默认 12000"}
-                    }
-                }), json!([])),
-                tool_def("write_terminal", "向已打开的终端发送文本或结构化按键序列（如 keys: [\"Ctrl+C\", \"Up\", \"Enter\"]）。submit 为 true 时补上回车。Type text or structured keys into an open tab.", json!({
-                    "type": "object",
-                    "properties": {
-                        "session_id": {"type": "string", "description": "可选：指定交互终端 sessionId"},
-                        "host": {"type": "string", "description": "可选：按主机别名/IP 或 local 定位已开终端"},
-                        "data": {"type": "string", "description": "要输入的文本内容"},
-                        "keys": {"type": "array", "items": {"type": "string"}, "description": "可选结构化按键序列，如 Ctrl+C、Ctrl+D、Enter、Tab、Escape、Up/Down/Left/Right"},
-                        "submit": {"type": "boolean", "description": "为 true 时在 data 末尾自动补回车提交，默认 false"}
-                    }
-                }), json!([])),
-                tool_def("interrupt_terminal", "向已打开的终端发送 Ctrl+C。Interrupt the foreground command in a tab.", json!({
-                    "type": "object",
-                    "properties": {
-                        "session_id": {"type": "string", "description": "可选：指定交互终端 sessionId"},
-                        "host": {"type": "string", "description": "可选：按主机别名/IP 或 local 定位已开终端"}
-                    }
-                }), json!([])),
-                tool_def("start_command", "把命令打进已打开的终端并立刻返回 jobId，支持 cwd 与 non_interactive，不阻塞。Start a command on an open tab without waiting.", json!({
-                    "type": "object",
-                    "properties": {
-                        "session_id": {"type": "string", "description": "可选：指定交互终端 sessionId"},
-                        "host": {"type": "string", "description": "可选：按主机别名/IP 或 local 定位已开终端"},
-                        "command": {"type": "string", "description": "要在终端中异步执行的命令"},
-                        "cwd": {"type": "string", "description": "可选工作目录，执行前自动切换"},
-                        "non_interactive": {"type": "boolean", "description": "可选，设为 true 禁用分页器"}
-                    },
-                    "required": ["command"]
-                }), json!(["command"])),
-                tool_def("poll_command", "查看 start_command 或 run_command 的 jobId；传入上次返回的 cursor 可只拉增量输出 delta 并自动探测交互阻塞提示 waitingForInput。Poll a command started on an open tab with optional incremental cursor.", json!({
-                    "type": "object",
-                    "properties": {
-                        "job_id": {"type": "string", "description": "start_command 或 run_command 返回的任务 jobId"},
-                        "cursor": {"type": "integer", "description": "可选，传入上次返回的 nextCursor 仅获取新增输出 delta"}
-                    },
-                    "required": ["job_id"]
-                }), json!(["job_id"])),
-                tool_def("cancel_command", "取消一条还在跑的命令（Ctrl+C）。Cancel a running tab command.", json!({
-                    "type": "object",
-                    "properties": {
-                        "job_id": {"type": "string", "description": "可选：要取消的任务 jobId"},
-                        "session_id": {"type": "string", "description": "可选：直接指定要中断的终端 sessionId"}
-                    }
-                }), json!([])),
-                tool_def("search_history", "搜索数据目录里的命令历史，最近的在前。Search persistent command history.", json!({
-                    "type": "object",
-                    "properties": {
-                        "query": {"type": "string", "description": "可选命令关键字（不区分大小写）"},
-                        "host": {"type": "string", "description": "可选按主机别名/IP 或 local 筛选"},
-                        "limit": {"type": "integer", "description": "最多返回条数，默认 50"}
-                    }
-                }), json!([])),
-                tool_def("list_groups", "列出主机分组，不含凭据。List host groups.", json!({"type":"object","properties":{}}), json!([])),
-                tool_def("list_snippets", "列出快捷命令。秘密样式的参数会被抹掉。List snippets without secret values.", json!({"type":"object","properties":{}}), json!([])),
-                tool_def("save_snippet", "保存一条快捷命令。拒绝私钥、密码和令牌。Save a snippet.", json!({
-                    "type": "object",
-                    "properties": {
-                        "name": {"type": "string", "description": "快捷命令名称"},
-                        "command": {"type": "string", "description": "命令文本（不含敏感凭据）"},
-                        "category": {"type": "string", "description": "可选分类名称"},
-                        "description": {"type": "string", "description": "可选用途说明"}
-                    },
-                    "required": ["name", "command"]
-                }), json!(["name","command"])),
-                tool_def("run_snippet", "按名称或 id 执行已保存的快捷命令，优先打进已打开的终端。Run a saved snippet.", json!({
-                    "type": "object",
-                    "properties": {
-                        "name": {"type": "string", "description": "快捷命令名称（与 id 二选一）"},
-                        "id": {"type": "string", "description": "快捷命令 id（与 name 二选一）"},
-                        "host": {"type": "string", "description": "目标主机 id/别名/唯一 IP 或 local"},
-                        "session_id": {"type": "string", "description": "可选：指定交互终端 sessionId"},
-                        "timeout_seconds": {"type": "integer", "description": "超时秒数，默认 30，最大 120"},
-                        "new_session": {"type": "boolean", "description": "为 true 时不复用已打开终端"}
-                    }
-                }), json!([])),
-                tool_def("list_tunnels", "列出端口转发规则（含活跃临时隧道）和是否在跑。不含凭据。List persistent and ephemeral tunnels.", json!({"type":"object","properties":{}}), json!([])),
-                tool_def("start_tunnel", "按规则 id 或名称启动已保存的端口转发。这条连接独立于交互终端。Start a saved port forward.", json!({
-                    "type": "object",
-                    "properties": {
-                        "id": {"type": "string", "description": "隧道规则 id（与 name 二选一）"},
-                        "name": {"type": "string", "description": "隧道规则名称（与 id 二选一）"}
-                    }
-                }), json!([])),
-                tool_def("stop_tunnel", "停止一条端口转发。Stop a port forward.", json!({
-                    "type": "object",
-                    "properties": {
-                        "id": {"type": "string", "description": "隧道规则 id（与 name 二选一）"},
-                        "name": {"type": "string", "description": "隧道规则名称（与 id 二选一）"}
-                    }
-                }), json!([])),
-                tool_def("open_ephemeral_tunnel", "按需建立一条仅监听 127.0.0.1 的临时本地端口转发（不写入 tunnels.json，默认自动分配空闲本地端口，进程退出自动关闭）。Open an ephemeral loopback port forward.", json!({
-                    "type": "object",
-                    "properties": {
-                        "host": {"type": "string", "description": "主机 id、别名或唯一 IP（也可通过 binding 自动解析）"},
-                        "binding": {"type": "string", "description": "可选项目绑定名/id/本地路径"},
-                        "remote_host": {"type": "string", "description": "远端目标地址，默认 127.0.0.1"},
-                        "remote_port": {"type": "integer", "description": "远端服务端口（1..=65535）"},
-                        "local_port": {"type": "integer", "description": "可选本地监听端口，默认 0 表示自动分配空闲端口"}
-                    },
-                    "required": ["remote_port"]
-                }), json!(["remote_port"])),
-                tool_def("close_ephemeral_tunnel", "关闭由 open_ephemeral_tunnel 创建的临时端口转发。Close an ephemeral port forward.", json!({
-                    "type": "object",
-                    "properties": {
-                        "id": {"type": "string", "description": "临时隧道 id（以 eph- 开头）"}
-                    },
-                    "required": ["id"]
-                }), json!(["id"])),
-                tool_def("get_settings", "读取非机密的工作台设置。Read non-secret settings.", json!({"type":"object","properties":{}}), json!([])),
-                tool_def("list_bindings", "列出本地项目路径和远端目录的绑定。List project path bindings.", json!({"type":"object","properties":{}}), json!([])),
-                tool_def("save_binding", "记住本地路径对应哪台主机的哪个远端目录（兼容 local_path/localPath 与 remote_path/remotePath）。Save a project path binding.", json!({
-                    "type": "object",
-                    "properties": {
-                        "name": {"type": "string", "description": "绑定名称（如项目名），默认 project"},
-                        "local_path": {"type": "string", "description": "本地项目目录路径（也兼容驼峰 localPath）"},
-                        "localPath": {"type": "string", "description": "local_path 的驼峰别名"},
-                        "host": {"type": "string", "description": "目标主机 id、别名或唯一 IP"},
-                        "remote_path": {"type": "string", "description": "远端项目目录路径（也兼容驼峰 remotePath）"},
-                        "remotePath": {"type": "string", "description": "remote_path 的驼峰别名"},
-                        "note": {"type": "string", "description": "可选非机密备注"},
-                        "id": {"type": "string", "description": "可选：更新已有绑定时传入其 id"}
-                    },
-                    "required": ["host"]
-                }), json!(["host"])),
-                tool_def("delete_binding", "删除一条路径绑定。Delete a project path binding.", json!({
-                    "type": "object",
-                    "properties": {
-                        "id": {"type": "string", "description": "要删除的项目绑定 id"}
-                    },
-                    "required": ["id"]
-                }), json!(["id"])),
-                tool_def("set_host_note", "写主机备注（端口、服务名、注意事项）。拒绝私钥、密码和令牌。Set a host note without secrets.", json!({
-                    "type": "object",
-                    "properties": {
-                        "host": {"type": "string", "description": "主机 id、别名或唯一 IP"},
-                        "notes": {"type": "string", "description": "备注文本（传 null 清空；拒绝敏感凭据）"}
-                    },
-                    "required": ["host"]
-                }), json!(["host"])),
-                tool_def("session_status", "查看 run_command 留下的命令记录。不含界面里的交互终端，那些用 list_terminal_sessions。Read exec records for this MCP process.", json!({
-                    "type": "object",
-                    "properties": {"session_id": {"type": "string", "description": "可选会话 ID"}}
-                }), json!([])),
-                tool_def("sftp_list", "通过 SFTP 列远端目录，支持 glob 过滤、类型过滤、排序和分页，返回 total/hasMore/entries。List a remote directory with optional filtering, sorting, and pagination.", json!({
-                    "type": "object",
-                    "properties": {
-                        "host": {"type": "string", "description": "主机 id 或别名"},
-                        "path": {"type": "string", "description": "POSIX 远端路径，默认 /"},
-                        "glob": {"type": "string", "description": "可选文件名通配符（支持 * 和 ?），如 *.log"},
-                        "kind": {"type": "string", "enum": ["file", "dir", "symlink"], "description": "可选按条目类型过滤"},
-                        "sort_by": {"type": "string", "enum": ["name", "size", "mtime"], "description": "排序字段，默认 name"},
-                        "order": {"type": "string", "enum": ["asc", "desc"], "description": "排序方向，默认 asc"},
-                        "offset": {"type": "integer", "description": "分页偏移量，默认 0"},
-                        "limit": {"type": "integer", "description": "每页最大返回条数（1..=1000）"}
-                    },
-                    "required": ["host"]
-                }), json!(["host"])),
-                tool_def("sftp_stat", "查看远端文件/目录/软链的元数据（类型、大小、权限、修改时间与软链目标）。Stat a remote path over SFTP.", json!({
-                    "type": "object",
-                    "properties": {
-                        "host": {"type": "string", "description": "主机 id 或别名"},
-                        "path": {"type": "string", "description": "远端 POSIX 路径"}
-                    },
-                    "required": ["host", "path"]
-                }), json!(["host", "path"])),
-                tool_def("sftp_mkdir", "通过 SFTP 新建远端目录。Create a remote directory over SFTP.", json!({
-                    "type": "object",
-                    "properties": {
-                        "host": {"type": "string", "description": "主机 id 或别名"},
-                        "path": {"type": "string", "description": "要创建的 POSIX 目录"}
-                    },
-                    "required": ["host", "path"]
-                }), json!(["host", "path"])),
-                tool_def("sftp_rename", "通过 SFTP 重命名或移动远端文件/目录。Rename or move a remote path over SFTP.", json!({
-                    "type": "object",
-                    "properties": {
-                        "host": {"type": "string", "description": "主机 id 或别名"},
-                        "old_path": {"type": "string", "description": "原远端路径"},
-                        "new_path": {"type": "string", "description": "新远端路径"}
-                    },
-                    "required": ["host", "old_path", "new_path"]
-                }), json!(["host", "old_path", "new_path"])),
-                tool_def("sftp_chmod", "通过 SFTP 修改远端路径的 POSIX 权限位（仅接受八进制字符串如 0644/0755）。Change remote POSIX permissions over SFTP.", json!({
-                    "type": "object",
-                    "properties": {
-                        "host": {"type": "string", "description": "主机 id 或别名"},
-                        "path": {"type": "string", "description": "远端路径"},
-                        "mode": {"type": "string", "description": "八进制权限字符串，如 0644、0755"}
-                    },
-                    "required": ["host", "path", "mode"]
-                }), json!(["host", "path", "mode"])),
-                tool_def("sftp_delete", "通过 SFTP 删除远端文件、符号链接或目录（禁止删 /；非空目录需显式传 recursive=true）。Delete a remote path over SFTP.", json!({
-                    "type": "object",
-                    "properties": {
-                        "host": {"type": "string", "description": "主机 id 或别名"},
-                        "path": {"type": "string", "description": "远端路径"},
-                        "recursive": {"type": "boolean", "description": "删除非空目录时必须显式设为 true，默认 false"}
-                    },
-                    "required": ["host", "path"]
-                }), json!(["host", "path"])),
-                tool_def("sftp_read", "通过 SFTP 只读读取配置/日志等 UTF-8 文本文件。支持按行范围 (start_line/end_line)、尾部行数 (tail_lines)、行号显示 (numbered) 以及 tail/offset 分片读取。Read remote UTF-8 text file with line-range or byte-range support.", json!({
-                    "type": "object",
-                    "properties": {
-                        "host": {"type": "string", "description": "主机 id 或别名"},
-                        "path": {"type": "string", "description": "远端文件路径"},
-                        "offset": {"type": "integer", "description": "可选起始字节偏移量 (从 0 开始)"},
-                        "tail": {"type": "boolean", "description": "可选。设为 true 时直接从文件末尾向前截取最新内容"},
-                        "max_bytes": {"type": "integer", "description": "单次读取字节数，默认 131072 (128KB)，最大 262144 (256KB)"},
-                        "start_line": {"type": "integer", "description": "可选 1-based 起始行号"},
-                        "end_line": {"type": "integer", "description": "可选 1-based 结束行号（含）"},
-                        "tail_lines": {"type": "integer", "description": "可选读取末尾 N 行（大文件自动从文件尾部截取窗口）"},
-                        "numbered": {"type": "boolean", "description": "可选。设为 true 时在每行前附带行号"}
-                    },
-                    "required": ["host", "path"]
-                }), json!(["host", "path"])),
-                tool_def("sftp_patch", "通过 SFTP 对远端 UTF-8 文本文件执行精确局部替换（保留其它行及密钥不被改写），支持 SHA-256 乐观锁校验。Patch a remote UTF-8 file in place.", json!({
-                    "type": "object",
-                    "properties": {
-                        "host": {"type": "string", "description": "主机 id 或别名"},
-                        "path": {"type": "string", "description": "远端文件路径"},
-                        "old_text": {"type": "string", "description": "待替换的原始文本片段（非空）"},
-                        "new_text": {"type": "string", "description": "替换后的新文本片段"},
-                        "replace_all": {"type": "boolean", "description": "可选。设为 true 时替换全部匹配，否则要求唯一匹配"},
-                        "expected_sha256": {"type": "string", "description": "可选。传入上次 sftp_read 返回的 sha256，防止并发覆盖"},
-                        "allow_redacted_literal": {"type": "boolean", "description": "可选。仅在确需写入字面量 [redacted] 时显式设为 true"}
-                    },
-                    "required": ["host", "path", "old_text", "new_text"]
-                }), json!(["host", "path", "old_text", "new_text"])),
-                tool_def("sftp_write", "另开一条 SSH，把 UTF-8 文本写入远端文件（覆盖，上限 512KB；默认拦截含 [redacted] 占位符的误写，修改配置文件请优先使用 sftp_patch）。Write a UTF-8 file over a separate SSH login.", json!({
-                    "type": "object",
-                    "properties": {
-                        "host": {"type": "string", "description": "主机 id 或别名"},
-                        "path": {"type": "string", "description": "远端文件路径"},
-                        "content": {"type": "string", "description": "完整文件内容（上限 512KB）"},
-                        "allow_redacted_literal": {"type": "boolean", "description": "可选。仅在确需写入字面量 [redacted] 时显式设为 true"}
-                    },
-                    "required": ["host", "path", "content"]
-                }), json!(["host", "path", "content"])),
-                tool_def("sftp_download", "下载远端文件返回 base64（不设强制体积上限，自动拦截私钥；大文件建议优先用 sftp_transfer 直写本地磁盘以节省上下文）。Download a remote file as base64.", json!({
-                    "type": "object",
-                    "properties": {
-                        "host": {"type": "string", "description": "主机 id、别名或唯一 IP"},
-                        "path": {"type": "string", "description": "远端 POSIX 文件路径"},
-                        "max_bytes": {"type": "integer", "description": "可选读取字节上限，不传则不限制"}
-                    },
-                    "required": ["host", "path"]
-                }), json!(["host","path"])),
-                tool_def("sftp_upload", "上传 base64 文件到远端（不设强制体积上限，自动拦截私钥；大文件建议优先用 sftp_transfer 从本地磁盘流式直传）。Upload a base64-encoded file.", json!({
-                    "type": "object",
-                    "properties": {
-                        "host": {"type": "string", "description": "主机 id、别名或唯一 IP"},
-                        "path": {"type": "string", "description": "远端目标 POSIX 文件路径"},
-                        "content_base64": {"type": "string", "description": "Base64 编码的文件内容（也兼容 contentBase64）"}
-                    },
-                    "required": ["host", "path", "content_base64"]
-                }), json!(["host","path","content_base64"])),
-                tool_def("sftp_transfer", "在本地文件系统与远端 SFTP 之间流式直传任意大小文件或整个目录（O(1) 内存占用，默认不限大小与文件数，绕开 base64 与上下文上限，自动跳过软链并拦截私钥）。Stream files or directories of any size directly between local disk and remote SFTP.", json!({
-                    "type": "object",
-                    "properties": {
-                        "host": {"type": "string", "description": "主机 id 或别名"},
-                        "direction": {"type": "string", "enum": ["upload", "download"], "description": "upload（本地到远端）或 download（远端到本地）"},
-                        "local_path": {"type": "string", "description": "本机文件或目录路径"},
-                        "remote_path": {"type": "string", "description": "远端 POSIX 文件或目录路径（禁止直接传 /）"},
-                        "overwrite": {"type": "boolean", "description": "目标已存在时是否覆盖，默认 true；false 时跳过"},
-                        "max_bytes": {"type": "integer", "description": "可选安全上限（字节）；不传则不限制总大小"},
-                        "max_files": {"type": "integer", "description": "可选安全上限（文件数）；不传则不限制文件数"}
-                    },
-                    "required": ["host", "direction", "local_path", "remote_path"]
-                }), json!(["host", "direction", "local_path", "remote_path"])),
-                tool_def("remote_grep", "在远端主机指定路径下只读检索文本内容（自动优先 rg 否则回退 grep -rnI，返回结构化 file/line/text，自动脱敏且不干扰交互终端）。Search text on a remote host.", json!({
-                    "type": "object",
-                    "properties": {
-                        "host": {"type": "string", "description": "主机 id 或别名"},
-                        "path": {"type": "string", "description": "远端文件或目录路径"},
-                        "pattern": {"type": "string", "description": "搜索模式（正则或字面量）"},
-                        "fixed_strings": {"type": "boolean", "description": "为 true 时按纯字面量匹配，默认 false"},
-                        "ignore_case": {"type": "boolean", "description": "为 true 时忽略大小写，默认 false"},
-                        "glob": {"type": "string", "description": "可选文件名通配过滤，如 *.conf"},
-                        "max_results": {"type": "integer", "description": "最多返回命中行数，默认 100，最大 500"}
-                    },
-                    "required": ["host", "path", "pattern"]
-                }), json!(["host", "path", "pattern"])),
-                tool_def("remote_find", "在远端主机指定目录下只读查找文件/目录（支持名称通配、类型与深度限制，不干扰交互终端）。Find files or directories on a remote host.", json!({
-                    "type": "object",
-                    "properties": {
-                        "host": {"type": "string", "description": "主机 id 或别名"},
-                        "path": {"type": "string", "description": "远端起始目录"},
-                        "name": {"type": "string", "description": "可选文件名通配符（find -name），如 *.yml"},
-                        "kind": {"type": "string", "enum": ["file", "dir", "symlink"], "description": "可选类型过滤"},
-                        "max_depth": {"type": "integer", "description": "最大递归深度（1..=16），默认 4"},
-                        "max_results": {"type": "integer", "description": "最多返回路径数（1..=500），默认 100"}
-                    },
-                    "required": ["host", "path"]
-                }), json!(["host", "path"])),
-                tool_def("batch_run", "在多台主机上并发执行同一条巡检或运维命令（按 hosts/group/tag 筛选，逐台执行 ai:deny/ai:readonly 安全护栏，返回聚合摘要与各台结果）。Run a command concurrently across multiple hosts.", json!({
-                    "type": "object",
-                    "properties": {
-                        "command": {"type": "string", "description": "要执行的命令"},
-                        "hosts": {"type": "array", "items": {"type": "string"}, "description": "可选目标主机 id 或别名列表"},
-                        "group": {"type": "string", "description": "可选按主机分组名称或 id 筛选"},
-                        "tag": {"type": "string", "description": "可选按主机标签筛选"},
-                        "cwd": {"type": "string", "description": "可选工作目录"},
-                        "non_interactive": {"type": "boolean", "description": "默认 true，注入 PAGER=cat 等防分页阻塞"},
-                        "timeout_seconds": {"type": "integer", "description": "单台超时秒数，默认 20，最大 120"},
-                        "max_concurrency": {"type": "integer", "description": "最大并发数，默认 5，最大 16"}
-                    },
-                    "required": ["command"]
-                }), json!(["command"])),
-                tool_def("probe_host", "探测并缓存目标主机基础环境画像（发行版、内核、架构、Shell、包管理器、可用 CLI 工具、CPU/内存/根分区），缓存 10 分钟。Probe and cache remote host environment profile.", json!({
-                    "type": "object",
-                    "properties": {
-                        "host": {"type": "string", "description": "主机 id 或别名"},
-                        "refresh": {"type": "boolean", "description": "设为 true 时跳过缓存重新探测"}
-                    },
-                    "required": ["host"]
-                }), json!(["host"])),
-                tool_def("system_metrics", "采集目标主机 CPU、内存、Swap、磁盘挂载、网卡和 Top 进程状态。Sample server system metrics.", json!({
-                    "type": "object",
-                    "properties": {"host": {"type": "string", "description": "主机 id 或别名"}},
-                    "required": ["host"]
-                }), json!(["host"]))
-            ]
-        }))
+        tool_catalog()
     }
 
     fn handle_tools_call(&self, params: Value) -> Result<Value, String> {
@@ -1290,6 +860,12 @@ impl McpHandler {
         Ok(args)
     }
 
+    /// 全局或主机只读时，下载也不能替换本地已有文件。
+    pub(crate) fn restricted_download(&self, args: &Value) -> bool {
+        self.mcp_policy_snapshot().0 == "readonly"
+            || self.resolve_target_host_tags(args).iter().any(|t| t.eq_ignore_ascii_case("ai:readonly"))
+    }
+
     fn mcp_policy_snapshot(&self) -> (String, bool) {
         if let Some(settings) = &self.settings {
             let guard = lock(settings);
@@ -1341,6 +917,9 @@ impl McpHandler {
                 .map(|d| d.trim().eq_ignore_ascii_case("download"))
                 .unwrap_or(false);
         let read_only = is_read_only_tool(name) || is_transfer_download;
+        if is_transfer_download && self.restricted_download(args) && args["overwrite"] == true {
+            return Err("当前为只读模式，请关闭覆盖选项并选择下载目录中的新文件。".into());
+        }
         if policy == "readonly" && !read_only {
             return Err(format!("当前处于 MCP 只读模式（mcpPolicy=readonly），已拦截写/执行工具 `{name}`。"));
         }
@@ -1580,15 +1159,6 @@ fn tool_annotations(name: &str) -> Value {
         "destructiveHint": destructive,
         "idempotentHint": idempotent,
         "openWorldHint": true
-    })
-}
-
-fn tool_def(name: &str, description: &str, schema: Value, _required: Value) -> Value {
-    json!({
-        "name": name,
-        "description": description,
-        "inputSchema": contract::schema(name, schema),
-        "annotations": tool_annotations(name)
     })
 }
 
@@ -1906,6 +1476,35 @@ mod tests {
     }
 
     #[test]
+    fn pools_separate_saved_credential_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = load_or_create_master_key(&dir.path().join("vault.key")).unwrap();
+        let mut store = HostStore::load(&dir.path().join("hosts.json"), key).unwrap();
+        let mut draft = json!({"alias":"pool","host":"localhost","username":"u",
+            "authType":"password","secret":"before"});
+        let host = store.save_draft(&draft).unwrap();
+        let old = crate::ssh::resolve_targets(&store, "pool").unwrap();
+        draft["id"] = json!(host.id);
+        draft["secret"] = json!("after");
+        store.save_draft(&draft).unwrap();
+        let new = crate::ssh::resolve_targets(&store, "pool").unwrap();
+        assert_ne!(super::pool_key_for_chain(&old), super::pool_key_for_chain(&new));
+        use crate::transfer::TransferPool;
+        assert_ne!(TransferPool::chain_key(&old), TransferPool::chain_key(&new));
+    }
+
+    #[test]
+    fn password_whitespace_survives_storage() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = crate::vault::load_or_create_master_key(&dir.path().join("vault.key")).unwrap();
+        let mut store = HostStore::load(&dir.path().join("hosts.json"), key).unwrap();
+        store.save_draft(&json!({"alias":"spaces","host":"localhost","username":"u",
+            "authType":"password","secret":"   "})).unwrap();
+        let host = crate::ssh::find_host_record(&store, "spaces").unwrap();
+        assert_eq!(store.open_secret(&host.secret).unwrap(), "   ");
+    }
+
+    #[test]
     fn sftp_transfer_respects_policy_direction_and_annotations() {
         assert!(tool_names().contains(&"sftp_transfer"));
 
@@ -1955,6 +1554,10 @@ mod tests {
                 &json!({"host": "any", "direction": "upload", "local_path": "a", "remote_path": "/b"})
             )
             .is_err());
+
+        assert!(handler.enforce_mcp_policy("sftp_transfer", &json!({
+            "host": "any", "direction": "download", "overwrite": true
+        })).is_err());
 
         // paused 全面拦截
         settings.lock().unwrap().apply_patch(&json!({"mcpPolicy": "paused"})).unwrap();

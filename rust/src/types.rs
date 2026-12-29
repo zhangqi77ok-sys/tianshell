@@ -221,3 +221,12 @@ impl Default for AppSettings {
         }
     }
 }
+
+/// `stat` 穿过符号链接。没带权限位时无法分辨类型，仍按普通文件读。
+/// 只有类型位是普通文件才打开。管道一读就堵住这条 SFTP，字符设备则没有结束。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReadNode {
+    Regular,
+    Directory,
+    Special,
+}

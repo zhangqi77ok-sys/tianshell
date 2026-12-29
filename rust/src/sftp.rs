@@ -176,14 +176,7 @@ pub fn list_dir(sess: &Session, dir_path: &str) -> Result<Vec<SftpEntry>, SftpEr
     list_dir_resolved(sess, dir_path).map(|(_, entries)| entries)
 }
 
-/// `stat` 穿过符号链接。没带权限位时无法分辨类型，仍按普通文件读。
-/// 只有类型位是普通文件才打开。管道一读就堵住这条 SFTP，字符设备则没有结束。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ReadNode {
-    Regular,
-    Directory,
-    Special,
-}
+pub use crate::types::ReadNode;
 
 pub fn read_node(perm: Option<u32>) -> ReadNode {
     let Some(perm) = perm else {
@@ -369,7 +362,7 @@ pub fn read_text_range(
     max_bytes: usize,
 ) -> Result<RemoteText, SftpError> {
     use std::io::Seek;
-    let limit = max_bytes.clamp(256, 262_144);
+    let limit = max_bytes.clamp(256, MAX_PATCH_BYTES);
     let sftp = sess.sftp()?;
     ensure_regular_file(&sftp, file_path)?;
 
@@ -1501,9 +1494,13 @@ pub fn ensure_remote_dir(sftp: &ssh2::Sftp, dir_path: &str) -> Result<usize, Sft
             Ok(st) if st.is_dir() => {}
             Ok(_) => return Err(SftpError::Rejected(format!("远端路径 {current} 已存在且不是目录"))),
             Err(err) if is_missing(&err) => {
-                sftp.mkdir(Path::new(&current), 0o755)
-                    .map_err(|e| format_sftp_write_error(e, &current))?;
-                created += 1;
+                let path = Path::new(&current);
+                match sftp.mkdir(path, 0o755) {
+                    Ok(()) => created += 1,
+                    // 并发创建只有在重新确认是目录后才算成功。
+                    Err(_) if sftp.stat(path).is_ok_and(|st| st.is_dir()) => {}
+                    Err(err) => return Err(format_sftp_write_error(err, &current)),
+                }
             }
             Err(err) => return Err(err.into()),
         }
@@ -2484,6 +2481,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[ignore = "仅供隔离 Linux CI，测试会创建临时 sshd 和系统用户"]
     fn openssh_plain_rename_leaves_an_existing_file_and_posix_rename_replaces_it() {
         if !std::path::Path::new("/usr/sbin/sshd").is_file() {
             return;
@@ -2515,6 +2513,12 @@ mod tests {
         assert_eq!(sftp_bytes(&sess, &incoming).unwrap(), b"plain-rename-source");
         sess.sftp().unwrap().unlink(Path::new(&incoming)).unwrap();
 
+        // 读取预览限制不能将局部补丁的 512 KiB 上限减半。
+        let patch_file = format!("{dir}/patch.txt");
+        let large = vec![b'x'; MAX_PATCH_BYTES - 1];
+        write_bytes(&sess, &patch_file, &large, |_, _| true).unwrap();
+        patch_text(&sess, &patch_file, "xxx", "yyy", true, None).unwrap();
+        assert!(sftp_bytes(&sess, &patch_file).unwrap().starts_with(b"yyy"));
         let mut replacement = vec![0x5a; 262_144];
         replacement[..4].copy_from_slice(b"NEW!");
         let mut saw_private_temp = false;
@@ -2778,6 +2782,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[ignore = "仅供隔离 Linux CI，测试会创建临时 sshd 和系统用户"]
     fn symlink_permission_value_is_the_target_mode() {
         if !std::path::Path::new("/usr/sbin/sshd").is_file() {
             return;
@@ -2827,6 +2832,7 @@ mod tests {
     /// 管道和字符设备不是普通文件。打开后再读会堵住这条 SFTP，设备则没有结束。
     #[cfg(unix)]
     #[test]
+    #[ignore = "仅供隔离 Linux CI，测试会创建临时 sshd 和系统用户"]
     fn fifo_and_device_are_refused_before_a_read() {
         if !std::path::Path::new("/usr/sbin/sshd").is_file() {
             return;
@@ -2863,6 +2869,7 @@ mod tests {
     /// 目录内部的符号链接仍然只保存链接。
     #[cfg(unix)]
     #[test]
+    #[ignore = "仅供隔离 Linux CI，测试会创建临时 sshd 和系统用户"]
     fn archive_of_a_directory_symlink_contains_the_target_files() {
         if !std::path::Path::new("/usr/sbin/sshd").is_file() || !std::path::Path::new("/usr/bin/tar").is_file() {
             return;
