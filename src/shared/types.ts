@@ -3,7 +3,7 @@ export type AuthType = 'password' | 'privateKey';
 export interface HostGroup {
   id: string;
   name: string;
-  parentId?: string | null;
+  parentId: string | null;
   order: number;
 }
 
@@ -15,15 +15,15 @@ export interface PublicHost {
   username: string;
   authType: AuthType;
   hasPassphrase: boolean;
-  sudoUsername?: string | null;
-  hasSudoPassword?: boolean;
-  autoSudo?: boolean;
-  allowCredentialRead?: boolean;
+  sudoUsername: string | null;
+  hasSudoPassword: boolean;
+  autoSudo: boolean;
+  allowCredentialRead: boolean;
   fingerprint: string | null;
-  groupId?: string | null;
-  jumpHostId?: string | null;
-  tags?: string[];
-  notes?: string;
+  groupId: string | null;
+  jumpHostId: string | null;
+  tags: string[];
+  notes: string | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -61,8 +61,9 @@ export interface ConnectInfo {
   username: string;
   host: string;
   port: number;
-  kind?: 'ssh' | 'local';
-  shell?: 'posix' | 'powershell';
+  kind: 'ssh' | 'local';
+  shell: 'posix' | 'powershell' | 'fish';
+  hostId?: string;
 }
 
 export interface PrivateKeyPick {
@@ -78,7 +79,6 @@ export interface SftpEntry {
   mtimeMs: number;
   mode: number;
   permissions: string;
-  owner?: string;
 }
 
 export interface TransferTask {
@@ -169,6 +169,7 @@ export interface CommandSnippet {
   category: string;
   command: string;
   description?: string;
+  createdAt?: string;
 }
 
 export type McpPolicy = 'full' | 'readonly' | 'paused';
@@ -212,14 +213,14 @@ export interface UpdateState {
 export interface AppSettings {
   theme: 'dark' | 'light';
   fontSize: number;
-  fontFamily?: string;
+  fontFamily: string;
   showHiddenFiles: boolean;
   monitorIntervalMs: number;
-  mcpPolicy?: McpPolicy;
-  mcpBlockDangerous?: boolean;
-  downloadDir?: string;
+  mcpPolicy: McpPolicy;
+  mcpBlockDangerous: boolean;
+  downloadDir: string;
   effectiveDownloadDir?: string;
-  ignoredUpdateVersion?: string;
+  ignoredUpdateVersion: string;
 }
 
 export type IpcResult<T> = { ok: true; data: T } | { ok: false; error: string };
