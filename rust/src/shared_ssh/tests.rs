@@ -267,22 +267,24 @@ fn side_call_unbounded_completes_when_actor_replies() {
 #[test]
 fn side_actor_sends_keepalive_while_idle_and_exits_on_close() {
     let (tx, rx) = mpsc::channel::<ActorMsg<()>>();
-    let ticks = Arc::new(AtomicU64::new(0));
-    let ticks_worker = ticks.clone();
+    // 等待真实的保活回调，避免把工作线程的调度延迟算作空闲时间。
+    let (tick, ticks) = mpsc::channel();
+    const TICK_TIMEOUT: Duration = Duration::from_secs(2);
     let worker = std::thread::spawn(move || {
         side_actor_loop_with_keepalive(
             rx,
             Duration::from_millis(12),
             |_| {},
             move || {
-                ticks_worker.fetch_add(1, Ordering::SeqCst);
+                tick.send(()).expect("heartbeat receiver should stay open");
             },
         );
     });
-    std::thread::sleep(Duration::from_millis(55));
-    let _ = tx.send(ActorMsg::Close);
+    for _ in 0..2 {
+        ticks.recv_timeout(TICK_TIMEOUT).expect("expected keepalive tick during idle");
+    }
+    tx.send(ActorMsg::Close).expect("side actor should accept Close");
     worker.join().expect("side actor must exit cleanly on Close");
-    assert!(ticks.load(Ordering::SeqCst) >= 2, "expected keepalive ticks during idle");
 }
 
 #[test]
