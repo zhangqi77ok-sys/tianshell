@@ -8107,10 +8107,15 @@ WARNING: This link could potentially be dangerous`)) {
         try {
           const res = await webApi.sftpStat(sid, entry.path);
           initialMode = res.mode;
-        } catch {
+        } catch (err) {
+          const reason = err instanceof Error ? err.message : String(err);
+          this.deps.toast("\u65E0\u6CD5\u8BFB\u53D6\u94FE\u63A5\u76EE\u6807\u6743\u9650\uFF0C\u8BF7\u68C0\u67E5\u76EE\u6807\u6216\u91CD\u65B0\u8FDE\u63A5\u540E\u518D\u8BD5\u3002" + reason, "error");
+          return;
         }
       }
+      if (sid !== this.deps.getActiveSshId()) return;
       const raw = await this.deps.promptText(chmodPrompt(entry.kind), initialMode.toString(8));
+      if (sid !== this.deps.getActiveSshId()) return;
       if (!raw) return;
       const mode = parseOctalMode(raw);
       if (mode === null) return this.deps.toast("\u6743\u9650\u683C\u5F0F\u65E0\u6548\uFF0C\u8BF7\u7528\u4E09\u4F4D\u6216\u56DB\u4F4D\u516B\u8FDB\u5236", "error");

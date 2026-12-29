@@ -508,9 +508,10 @@ impl SessionHub {
             }
             "term:resize" => {
                 if let Some(id) = msg.get("sessionId").and_then(|v| v.as_str()) {
-                    let cols = msg.get("cols").and_then(|v| v.as_u64()).unwrap_or(80) as u32;
-                    let rows = msg.get("rows").and_then(|v| v.as_u64()).unwrap_or(24) as u32;
-                    self.resize(id, cols, rows);
+                    match terminal_size(&msg, (80, 24)) {
+                        Ok((cols, rows)) => self.resize(id, cols, rows),
+                        Err(err) => eprintln!("{err}"),
+                    }
                 }
             }
             _ => {}
@@ -897,6 +898,16 @@ struct TabMeta {
     cwd: Option<String>,
 }
 
+/// 统一终端尺寸的入口默认值。
+pub(crate) fn terminal_size(input: &Value, defaults: (u32, u32)) -> Result<(u32, u32), String> {
+    let dimension = |key: &str, default| match input.get(key) {
+        None => Ok(default),
+        Some(value) => value.as_u64().and_then(|n| u32::try_from(n).ok())
+            .ok_or_else(|| "终端行列数无效，请调整窗口大小后重试。".to_string()),
+    };
+    Ok((dimension("cols", defaults.0)?, dimension("rows", defaults.1)?))
+}
+
 pub(crate) fn clamp_cols(value: u32, fallback: u32) -> u32 {
     let fb = fallback.max(20).min(512);
     if value < 20 { fb } else { value.min(512) }
@@ -1022,6 +1033,13 @@ use metrics::{metrics_loop, sample_probe};
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn terminal_size_rejects_wrapping_coordinates() {
+        assert!(terminal_size(&json!({"cols": 4294967380_u64}), (80, 24)).is_err());
+        assert!(terminal_size(&json!({"rows": -1}), (80, 24)).is_err());
+        assert_eq!(terminal_size(&json!({}), (80, 24)).unwrap(), (80, 24));
+    }
 
     #[test]
     fn test_clamp_cols_rejects_tiny_values() {

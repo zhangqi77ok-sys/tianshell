@@ -419,9 +419,9 @@ fn remote_loop(
 
 fn open_direct(session: &Session, host: &str, port: u16) -> Result<Channel, ssh2::Error> {
     session.set_blocking(true);
-    let channel = session.channel_direct_tcpip(host, port, None)?;
+    let channel = session.channel_direct_tcpip(host, port, None);
     session.set_blocking(false);
-    Ok(channel)
+    channel
 }
 
 fn socks_accept(session: &Session, stream: &mut TcpStream) -> Result<Channel, String> {
@@ -597,6 +597,14 @@ mod tests {
         fn flush(&mut self) -> std::io::Result<()> {
             Ok(())
         }
+    }
+
+    #[test]
+    fn failed_direct_open_restores_nonblocking_mode() {
+        let session = Session::new().unwrap();
+        session.set_blocking(false);
+        assert!(open_direct(&session, "localhost", 1).is_err());
+        assert!(!session.is_blocking());
     }
 
     #[test]

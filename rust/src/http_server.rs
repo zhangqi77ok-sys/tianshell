@@ -732,17 +732,17 @@ async fn put_settings(_auth: Authed, State(state): State<AppState>, Json(body): 
 
 async fn open_session(_auth: Authed, State(state): State<AppState>, Json(body): Json<Value>) -> Response {
     let kind = body.get("kind").and_then(|v| v.as_str()).unwrap_or("ssh");
+    let (cols, rows) = match crate::hub::terminal_size(&body, (80, 24)) {
+        Ok(size) => size,
+        Err(err) => return json_err(StatusCode::BAD_REQUEST, err),
+    };
     if kind == "local" {
-        let cols = body.get("cols").and_then(|v| v.as_u64()).unwrap_or(80) as u32;
-        let rows = body.get("rows").and_then(|v| v.as_u64()).unwrap_or(24) as u32;
         return match state.hub.open_local(cols, rows) {
             Ok(info) => json_ok(json!(info)),
             Err(err) => json_err(StatusCode::BAD_REQUEST, err),
         };
     }
     let host_id = body.get("hostId").and_then(|v| v.as_str()).unwrap_or("").to_string();
-    let cols = body.get("cols").and_then(|v| v.as_u64()).unwrap_or(80) as u32;
-    let rows = body.get("rows").and_then(|v| v.as_u64()).unwrap_or(24) as u32;
     let hub = state.hub.clone();
     let hosts = state.hosts.clone();
     match block(move || hub.open_ssh(&hosts, &host_id, cols, rows)).await {

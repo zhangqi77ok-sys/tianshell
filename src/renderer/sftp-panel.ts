@@ -908,11 +908,16 @@ export class SftpController {
       try {
         const res = await webApi.sftpStat(sid, entry.path);
         initialMode = res.mode;
-      } catch {
-        // 若目标不存在（悬空链接）或读取失败，保留链接自身的 mode
+      } catch (err) {
+        // 链接自身通常为 0777，不能把它当成目标的当前权限。
+        const reason = err instanceof Error ? err.message : String(err);
+        this.deps.toast('无法读取链接目标权限，请检查目标或重新连接后再试。' + reason, 'error');
+        return;
       }
     }
+    if (sid !== this.deps.getActiveSshId()) return;
     const raw = await this.deps.promptText(chmodPrompt(entry.kind), initialMode.toString(8));
+    if (sid !== this.deps.getActiveSshId()) return;
     if (!raw) return;
     const mode = parseOctalMode(raw);
     if (mode === null) return this.deps.toast('权限格式无效，请用三位或四位八进制', 'error');

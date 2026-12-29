@@ -164,7 +164,7 @@ pub fn list_dir_resolved(sess: &Session, dir_path: &str) -> Result<(String, Vec<
             path,
             kind: kind.to_string(),
             size: stat.size.unwrap_or(0),
-            mtime_ms: stat.mtime.unwrap_or(0) * 1000,
+            mtime_ms: stat.mtime.unwrap_or(0).saturating_mul(1000),
             mode,
             permissions: format_unix_mode(link_mode),
         });
@@ -2117,7 +2117,7 @@ pub fn stat_entry(sess: &Session, file_path: &str) -> Result<SftpStatInfo, SftpE
         path: file_path.to_string(),
         kind: kind.to_string(),
         size: stat.size.unwrap_or(0),
-        mtime_ms: stat.mtime.unwrap_or(0) * 1000,
+        mtime_ms: stat.mtime.unwrap_or(0).saturating_mul(1000),
         mode,
         mode_octal: format!("{mode:04o}"),
         permissions: format_unix_mode(raw_mode),
@@ -2802,7 +2802,10 @@ mod tests {
         assert_eq!(link.kind, "symlink");
         assert!(link.permissions.starts_with('l'), "{}", link.permissions);
         assert_eq!(link.mode, 0o777, "listed mode {:o}", link.mode);
-        chmod(&sess, &format!("{dir}/alias"), link.mode).unwrap();
+        // 列表展示链接本身，编辑时与工作台一致，单独读取目标权限。
+        let original = stat_target_mode(&sess, &link.path).unwrap();
+        assert_eq!(original, 0o600);
+        chmod(&sess, &link.path, original).unwrap();
         assert_eq!(sftp_mode(&sess, &file).unwrap() & 0o777, 0o600);
         assert!(std::fs::symlink_metadata(format!("{dir}/alias")).unwrap().file_type().is_symlink());
         chmod(&sess, &format!("{dir}/alias"), 0o640).unwrap();
@@ -2816,7 +2819,9 @@ mod tests {
         let dir_link = entries.iter().find(|entry| entry.name == "dir-alias").unwrap();
         assert_eq!(dir_link.kind, "symlink");
         assert_eq!(dir_link.mode, 0o777, "dir listed mode {:o}", dir_link.mode);
-        chmod(&sess, &format!("{dir}/dir-alias"), dir_link.mode).unwrap();
+        let original = stat_target_mode(&sess, &dir_link.path).unwrap();
+        assert_eq!(original, 0o700);
+        chmod(&sess, &dir_link.path, original).unwrap();
         assert_eq!(sftp_mode(&sess, &folder).unwrap() & 0o777, 0o700);
 
         std::os::unix::fs::symlink("missing-target", std::path::Path::new(&dir).join("dangling")).unwrap();
@@ -2825,6 +2830,7 @@ mod tests {
         assert_eq!(dangling.kind, "symlink");
         assert!(dangling.permissions.starts_with('l'), "{}", dangling.permissions);
         assert_eq!(dangling.mode, 0o777, "dangling listed mode {:o}", dangling.mode);
+        assert!(stat_target_mode(&sess, &dangling.path).is_err());
         assert!(chmod(&sess, &format!("{dir}/dangling"), 0o777).is_err());
         assert!(!std::path::Path::new(&format!("{dir}/missing-target")).exists());
     }

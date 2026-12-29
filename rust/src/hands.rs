@@ -79,8 +79,7 @@ impl McpHandler {
     pub(crate) fn tool_open_terminal(&self, args: Value) -> Result<Value, String> {
         let hub = self.hub()?;
         let new_session = args.get("new_session").and_then(|v| v.as_bool()).unwrap_or(false);
-        let cols = args.get("cols").and_then(|v| v.as_u64()).unwrap_or(120) as u32;
-        let rows = args.get("rows").and_then(|v| v.as_u64()).unwrap_or(32) as u32;
+        let (cols, rows) = crate::hub::terminal_size(&args, (120, 32))?;
         let host = text_arg(&args, "host");
         let kind = text_arg(&args, "kind").unwrap_or_default();
         if kind == "local" || is_local_host(host.as_deref()) {

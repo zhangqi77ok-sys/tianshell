@@ -630,7 +630,14 @@ pub fn sanitize_local_filename(name: &str) -> String {
     if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
         "download.bin".to_string()
     } else {
-        trimmed.to_string()
+        // 留出冲突序号和临时文件后缀的空间，不在 UTF-8 字符中间截断。
+        const FILENAME_BUDGET: usize = 240;
+        let stem = trimmed.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
+        let device = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
+            || matches!(stem.as_bytes(), [b'C',b'O',b'M',b'1'..=b'9'] | [b'L',b'P',b'T',b'1'..=b'9']);
+        let prefix = if device { "_" } else { "" };
+        let end = trimmed.floor_char_boundary(FILENAME_BUDGET - prefix.len());
+        format!("{prefix}{}", trimmed[..end].trim_end_matches(['.', ' ']))
     }
 }
 
@@ -1171,6 +1178,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         assert_eq!(sanitize_local_filename("a/b/c:bad*name?.tar.gz"), "c_bad_name_.tar.gz");
         assert_eq!(sanitize_local_filename(".."), "download.bin");
+        assert_eq!(sanitize_local_filename("CON.txt"), "_CON.txt");
+        assert_eq!(sanitize_local_filename("lpt1.log"), "_lpt1.log");
+        assert!(sanitize_local_filename(&"中".repeat(300)).len() <= 240);
 
         let p0 = unique_local_path(dir.path(), "backup.tar.gz");
         assert_eq!(p0.file_name().unwrap(), "backup.tar.gz");

@@ -61,6 +61,29 @@ class FontAndOps(unittest.TestCase):
         self.page.click("#open-settings")
         self.page.wait_for_selector("#settings-dialog")
 
+    def test_unreadable_link_permissions(self):
+        """对不存在的会话发真实 stat 请求，确认失败后不提示提交链接权限。"""
+        self.page.goto(self.url)
+        source = subprocess.check_output([
+            "node", "-e", "process.stdout.write(require('esbuild').buildSync({"
+            "entryPoints:['src/renderer/sftp-panel.ts'], bundle:true, write:false,"
+            "format:'iife',globalName:'FilePanel'}).outputFiles[0].text)"
+        ], cwd=ROOT).decode("utf-8")
+        self.page.add_script_tag(content=source)
+        result = self.page.evaluate("""async () => {
+            const controller = Object.create(FilePanel.SftpController.prototype);
+            const state = {prompted:false, message:''};
+            controller.deps = {
+                getActiveSshId: () => 'missing-session',
+                promptText: () => {state.prompted = true},
+                toast: message => {state.message = message}
+            };
+            await controller.chmodItem({path:'/missing', kind:'symlink', mode:511});
+            return state;
+        }""")
+        self.assertFalse(result["prompted"])
+        self.assertIn("权限", result["message"])
+
     def test_file_view_without_session(self):
         """没有 SSH 会话时，切换视图不能恢复过期的文件操作。"""
         page = self.page
