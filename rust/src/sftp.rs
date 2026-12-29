@@ -2854,15 +2854,15 @@ mod tests {
         let refused = read_text_limited(&sess, &fifo, 4096).unwrap_err();
         assert!(started.elapsed() < std::time::Duration::from_millis(800), "读管道花了 {:?}", started.elapsed());
         assert!(refused.to_string().contains("不是普通文件"), "{refused}");
-        let link_refused = read_bytes_limited(&sess, &format!("{dir}/pipe-link"), 4096).unwrap_err();
+        let link_refused = read_bytes_limited(&sess, &format!("{dir}/pipe-link"), Some(4096)).unwrap_err();
         assert!(link_refused.to_string().contains("不是普通文件"), "{link_refused}");
-        let device = read_bytes_limited(&sess, "/dev/zero", 4096).unwrap_err();
+        let device = read_bytes_limited(&sess, "/dev/zero", Some(4096)).unwrap_err();
         assert!(device.to_string().contains("不是普通文件"), "{device}");
         let file = format!("{dir}/plain.txt");
         write_bytes(&sess, &file, b"plain", |_, _| true).unwrap();
         std::os::unix::fs::symlink("plain.txt", std::path::Path::new(&dir).join("plain-link")).unwrap();
-        assert_eq!(read_bytes_limited(&sess, &file, 4096).unwrap().0, b"plain");
-        assert_eq!(read_bytes_limited(&sess, &format!("{dir}/plain-link"), 4096).unwrap().0, b"plain");
+        assert_eq!(read_bytes_limited(&sess, &file, Some(4096)).unwrap().0, b"plain");
+        assert_eq!(read_bytes_limited(&sess, &format!("{dir}/plain-link"), Some(4096)).unwrap().0, b"plain");
     }
 
     /// 路径本身是指向目录的符号链接时，原来的 tar 命令只收链接。跟到目录后，包里才有文件。
