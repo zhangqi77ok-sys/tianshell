@@ -4,10 +4,9 @@ $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
 Set-Location $root
 
-if ((Test-Path (Join-Path $root "node_modules")) -and (Get-Command npm -ErrorAction SilentlyContinue)) {
-    npm run build
-    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-}
+# 打包必须从当前源码构建，缺少依赖时由 npm 返回错误。
+npm run build
+if ($LASTEXITCODE -ne 0) { throw 'Frontend build failed. Run npm ci before packaging.' }
 
 cargo build --release --locked --bin tianshell --bin tianshell-mcp
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -39,4 +38,6 @@ $zipDir = Join-Path $root "dist\windows"
 $zip = Join-Path $zipDir "TianShell-windows.zip"
 if (Test-Path $zip) { Remove-Item -Force $zip }
 Compress-Archive -Path (Join-Path $stage "*") -DestinationPath $zip
+$hash = (Get-FileHash $zip).Hash.ToLowerInvariant()
+Set-Content "$zip.sha256" "$hash  TianShell-windows.zip" -Encoding ASCII
 Write-Host "Wrote $zip"

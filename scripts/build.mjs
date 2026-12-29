@@ -26,7 +26,7 @@ export async function build(options = { quiet: false }) {
   for (const f of ['icon.ico', 'icon.svg']) {
     const src = path.join(assets, f);
     const dest = path.join(ui, f === 'icon.ico' ? 'favicon.ico' : 'favicon.svg');
-    try { copyFileSync(src, dest); } catch {}
+    copyFileSync(src, dest);
   }
 }
 

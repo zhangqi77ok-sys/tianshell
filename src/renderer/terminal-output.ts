@@ -5,7 +5,7 @@ export function createArrowRepeat(term: Terminal, kind?: 'ssh' | 'local') {
   let pending: { key: string; column: number; row: number } | undefined;
 
   /** 真实的单次按键始终交给 xterm，避免边界处无回显时锁住输入。 */
-  function allow(event: KeyboardEvent): boolean {
+  function allow(event: Pick<KeyboardEvent, 'key' | 'type' | 'repeat' | 'ctrlKey' | 'metaKey' | 'altKey' | 'shiftKey'>): boolean {
     const { key, type, repeat } = event;
     if (kind !== 'ssh' || (key !== 'ArrowLeft' && key !== 'ArrowRight')) return true;
     if (type === 'keyup' && pending?.key === key) pending = undefined;

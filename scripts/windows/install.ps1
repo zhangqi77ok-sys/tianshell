@@ -6,6 +6,7 @@ $dest = Join-Path $env:LOCALAPPDATA "TianShell"
 New-Item -ItemType Directory -Force -Path $dest | Out-Null
 Copy-Item (Join-Path $here "tianshell.exe") $dest -Force
 Copy-Item (Join-Path $here "tianshell-mcp.exe") $dest -Force
+Copy-Item (Join-Path $here "WebView2Loader.dll") $dest -Force
 
 $startMenu = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs"
 New-Item -ItemType Directory -Force -Path $startMenu | Out-Null

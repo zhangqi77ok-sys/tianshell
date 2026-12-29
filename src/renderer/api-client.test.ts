@@ -4,7 +4,7 @@ import { readApiResult } from './api-client.ts';
 
 test('工作台的 JSON 错误原样交给界面', () => {
   assert.throws(() => readApiResult(400, '{"ok":false,"error":"找不到这个会话"}'), /找不到这个会话/);
-  assert.equal(readApiResult(200, '{"ok":true,"data":{"tid":"t1"}}').tid, 't1');
+  assert.equal(readApiResult<{ tid: string }>(200, '{"ok":true,"data":{"tid":"t1"}}').tid, 't1');
 });
 
 test('裸的 413 给出可读提示，而不是 JSON 解析失败', () => {

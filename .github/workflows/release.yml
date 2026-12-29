@@ -9,16 +9,32 @@ on:
       tag:
         description: 'Release tag (e.g. v0.0.3)'
         required: true
-        default: 'v0.0.3'
+      replace:
+        description: 'Replace existing assets for this tag'
+        type: boolean
+        default: false
 
 permissions:
   contents: write
 
 jobs:
   release-windows:
+    timeout-minutes: 45
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ inputs.tag || github.ref_name }}
+
+      - name: Verify release versions
+        env:
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          $rust = (cargo metadata --no-deps --locked --format-version 1 | ConvertFrom-Json).packages[0].version
+          if ($LASTEXITCODE -or $rust -ne $version -or $env:RELEASE_TAG -cne "v$version") {
+            throw 'Release tag, Cargo.toml and package.json must agree.'
+          }
 
       - uses: actions/setup-node@v4
         with:
@@ -32,6 +48,7 @@ jobs:
           npm test
           npm run typecheck
           npm run build
+          git diff --exit-code -- ui/
 
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
@@ -51,14 +68,16 @@ jobs:
         run: |
           ./scripts/build-installer.ps1
           ./scripts/package-windows.ps1
+          ./scripts/test_package.ps1
 
       - name: Create or update GitHub Release
         shell: pwsh
         env:
+          REPLACE: ${{ inputs.replace }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG_INPUT: ${{ inputs.tag }}
+          TAG_INPUT: ${{ inputs.tag || github.ref_name }}
         run: |
-          $tag = if ("${{ github.ref_type }}" -eq "tag") { "${{ github.ref_name }}" } else { $env:TAG_INPUT }
+          $tag = $env:TAG_INPUT
           $version = $tag.TrimStart('v')
           $installer = "target/TianShell-Setup-$version.exe"
           $sha256File = "target/TianShell-Setup-$version.exe.sha256"
@@ -73,25 +92,11 @@ jobs:
             throw "Zip package not found: $zip"
           }
 
-          $notes = @(
-            "## TianShell $tag · SSH 主机与 sudo 提权",
-            '',
-            '- 新增和编辑主机时可指定 sudo 账号和密码。留空默认使用 SSH 登录凭据，私钥口令不会用于提权。编辑时留空保留现有密码，可单独清除。',
-            '- MCP 新增 sudo_run。AI 可通过独立通道自动验证并执行非交互命令，不向当前终端输入密码。已有主机默认允许自动提权，可在主机编辑页关闭。',
-            '- 明文读取默认关闭。仅在桌面端逐台授权后，连接到该工作台的完整权限 MCP 客户端才可通过 read_host_credentials 读取该主机密码。请注意密码可能留在模型上下文或对话记录中。',
-            '- 继续遵守只读、暂停、ai:readonly 和 ai:deny 限制。独立启动的 MCP 请使用 --attach 连接工作台以获取实时授权。',
-            '- 包含 SSH 历史命令编辑、方向键连发与无换行提示符修复。',
-            '',
-            '安装前请保存工作并结束传输，覆盖安装会关闭正在运行的 TianShell。'
-          ) -join "`n"
-
-          $notesFile = Join-Path $env:RUNNER_TEMP "release-notes.md"
-          Set-Content -Path $notesFile -Value $notes -Encoding UTF8
-
+          $assets = @($installer, $sha256File, $zip, "$zip.sha256")
           gh release view $tag *> $null
           if ($LASTEXITCODE -eq 0) {
-            gh release edit $tag --title "TianShell $tag · SSH 主机与 sudo 提权" --notes-file $notesFile
-            gh release upload $tag $installer $sha256File $zip --clobber
+            if ($env:REPLACE -ne 'true') { throw 'Release exists. Confirm replacement via workflow_dispatch.' }
+            gh release upload $tag @assets --clobber
           } else {
-            gh release create $tag $installer $sha256File $zip --title "TianShell $tag · SSH 主机与 sudo 提权" --notes-file $notesFile
+            gh release create $tag @assets --verify-tag --title "TianShell $tag" --generate-notes
           }

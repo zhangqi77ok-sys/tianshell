@@ -11,13 +11,9 @@ Write-Host " Building TianShell Release & Installer " -ForegroundColor Cyan
 Write-Host "=========================================" -ForegroundColor Cyan
 
 # 1. 同步构建前端并编译 Release 二进制文件
-if ((Test-Path (Join-Path $ProjectRoot "node_modules")) -and (Get-Command npm -ErrorAction SilentlyContinue)) {
-    Write-Host "[0/3] Rebuilding frontend UI assets via npm run build..." -ForegroundColor Yellow
-    npm run build
-    if ($LASTEXITCODE -ne 0) {
-        throw "Frontend build failed with exit code $LASTEXITCODE"
-    }
-}
+# 打包必须从当前源码构建，缺少依赖时由 npm 返回错误。
+npm run build
+if ($LASTEXITCODE -ne 0) { throw 'Frontend build failed. Run npm ci before packaging.' }
 
 Write-Host "[1/3] Compiling release binaries via cargo..." -ForegroundColor Yellow
 cargo build --release --locked

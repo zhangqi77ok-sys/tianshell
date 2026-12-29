@@ -7,20 +7,20 @@
   "author": "zq (zhangqi77ok-sys)",
   "license": "MIT",
   "engines": {
-    "node": ">=22"
+    "node": ">=22.13.0"
   },
   "scripts": {
     "build": "node scripts/build.mjs",
     "typecheck": "tsc --noEmit",
-    "test": "node --experimental-strip-types --test src/renderer/session-logic.test.ts src/renderer/sftp-logic.test.ts src/renderer/sftp-panel.test.ts src/renderer/api-client.test.ts src/renderer/sftp-split-logic.test.ts src/renderer/update-logic.test.ts"
+    "test": "node --experimental-strip-types --test \"src/renderer/*.test.ts\""
   },
   "dependencies": {
     "@xterm/addon-fit": "^0.10.0",
-    "@xterm/xterm": "^5.5.0",
-    "esbuild": "^0.25.11"
+    "@xterm/xterm": "^5.5.0"
   },
   "devDependencies": {
     "@types/node": "^22.19.0",
-    "typescript": "^5.9.3"
+    "typescript": "^5.9.3",
+    "esbuild": "^0.25.11"
   }
 }

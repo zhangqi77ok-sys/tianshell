@@ -115,7 +115,7 @@ test('SSH 长按左右键等待光标实际绘制，单击、组合键、本机�
   const term = new xterm.Terminal();
   const ssh = createArrowRepeat(term, 'ssh');
   const local = createArrowRepeat(term, 'local');
-  const press = { type: 'keydown', key: 'ArrowRight', repeat: false };
+  const press = { type: 'keydown', key: 'ArrowRight', repeat: false, ctrlKey: false, altKey: false, shiftKey: false, metaKey: false };
   const repeat = { ...press, repeat: true };
   const write = (data: string) => new Promise<void>(resolve => term.write(data, resolve));
   try {
