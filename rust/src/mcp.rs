@@ -1647,8 +1647,13 @@ mod tests {
             }))
             .unwrap();
         let bindings = Arc::new(BindingStore::open(dir.path().join("bindings.json")).unwrap());
+        let (local, lookup) = if cfg!(windows) {
+            (r"C:\proj\api", "c:/proj/api/")
+        } else {
+            ("/proj/api", "/proj/api/")
+        };
         bindings
-            .save(None, "api", "C:\\proj\\api", &saved_host.id, "prod-api", "/srv/api", None)
+            .save(None, "api", local, &saved_host.id, "prod-api", "/srv/api", None)
             .unwrap();
 
         let mut handler = McpHandler::from_hosts(Arc::new(Mutex::new(store)));
@@ -1663,7 +1668,7 @@ mod tests {
 
         // 通过 localPath 也能命中 binding，并自动拼接相对远端路径
         let resolved_read = handler
-            .apply_binding_context("sftp_read", json!({"binding": "c:/proj/api/", "path": "conf/app.yml"}))
+            .apply_binding_context("sftp_read", json!({"binding": lookup, "path": "conf/app.yml"}))
             .unwrap();
         assert_eq!(resolved_read["host"], saved_host.id);
         assert_eq!(resolved_read["path"], "/srv/api/conf/app.yml");

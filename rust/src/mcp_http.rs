@@ -469,7 +469,7 @@ fn disconnected_bridge_does_not_repeat_call() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let mut info = crate::runtime::RuntimeInfo {
-        pid: 1, port, workbench_url: String::new(), mcp_url: format!("http://127.0.0.1:{port}/mcp"),
+        instance_id: uuid::Uuid::new_v4(), pid: 1, port, workbench_url: String::new(), mcp_url: format!("http://127.0.0.1:{port}/mcp"),
         sse_url: String::new(), token: String::new(), protocol_version: String::new(), started_at: String::new(),
     };
     let dir = tempfile::tempdir().unwrap();

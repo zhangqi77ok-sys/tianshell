@@ -65,7 +65,9 @@ impl McpHandler {
             Some(s) if s.authenticated() => s,
             _ => self.connect_resolved(&chain)?,
         };
+        let previous_timeout = session.timeout();
         let result = execute(&session, Request { command, account: account.as_deref(), password: password.as_deref() })?;
+        session.set_timeout(previous_timeout);
         self.ssh_pool.checkin(key, session);
         Ok(result)
     }
@@ -131,6 +133,8 @@ impl Prompts {
 
 /// 合并两个输出流以避免某一路缓冲区填满造成死锁。
 fn execute(session: &ssh2::Session, req: Request<'_>) -> Result<Value, String> {
+    // 连接阶段的 15 秒超时不能截断没有输出的正常提权命令。
+    session.set_timeout(LIMIT.as_millis() as u32);
     let mut prompts = Prompts::new(req.account.is_some());
     let mut channel = session.channel_session().map_err(ssh_error)?;
     channel.handle_extended_data(ssh2::ExtendedData::Merge).map_err(ssh_error)?;
@@ -176,6 +180,14 @@ fn collect(channel: &mut ssh2::Channel, prompts: &mut Prompts, password: Option<
 /// 连接异常时提示用户核实命令是否已经执行。
 fn ssh_error(error: impl std::fmt::Display) -> String {
     format!("提权通道中断，请检查连接并核对命令是否执行。详情：{error}")
+}
+
+#[test]
+fn sudo_session_timeout_covers_silent_commands() {
+    let session = ssh2::Session::new().unwrap();
+    session.set_timeout(15_000);
+    let _ = execute(&session, Request { command: "true", account: None, password: None });
+    assert_eq!(session.timeout(), LIMIT.as_millis() as u32);
 }
 
 #[test]

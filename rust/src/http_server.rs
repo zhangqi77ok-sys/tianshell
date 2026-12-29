@@ -126,6 +126,7 @@ pub fn start_workbench(options: ServerOptions) -> Result<RunningServer, String> 
     let bindings = Arc::new(BindingStore::open(data_dir.join("bindings.json")).map_err(|err| err.to_string())?);
     let desktop_grant = uuid::Uuid::new_v4().to_string();
     let state = AppState {
+        instance_id: uuid::Uuid::new_v4(),
         desktop_grant: desktop_grant.clone(),
         token: token.clone(),
         data_dir: data_dir.clone(),
@@ -191,7 +192,8 @@ pub fn start_workbench(options: ServerOptions) -> Result<RunningServer, String> 
                     }
                 };
                 thread_state.port.store(actual, Ordering::Relaxed);
-                let info = runtime::describe(actual, &thread_state.token);
+                let mut info = runtime::describe(actual, &thread_state.token);
+                info.instance_id = thread_state.instance_id;
                 if let Err(err) = write_runtime(&thread_state.data_dir, &info) {
                     let _ = ready_tx.send(Err(format!("无法写入 runtime.json: {err}")));
                     return;
@@ -221,7 +223,9 @@ pub fn start_workbench(options: ServerOptions) -> Result<RunningServer, String> 
                 stopping.store(true, Ordering::Relaxed);
                 hub.close_all();
                 tunnels.stop_all();
-                remove_runtime(&data_dir, std::process::id());
+                if let Err(err) = remove_runtime(&data_dir, info.instance_id) {
+                    eprintln!("未能清理工作台运行记录，请检查数据目录权限。{err}");
+                }
             });
         })
         .map_err(|err| err.to_string())?;
@@ -2275,7 +2279,9 @@ fn run_update_install_worker(state: AppState, job: crate::updater::InstallJob) {
             state.stopping.store(true, Ordering::Relaxed);
             state.hub.close_all();
             state.tunnels.stop_all();
-            remove_runtime(&state.data_dir, std::process::id());
+            if let Err(err) = remove_runtime(&state.data_dir, state.instance_id) {
+                eprintln!("更新前未能清理运行记录，请检查数据目录权限。{err}");
+            }
             std::process::exit(0);
         }
         Err(DownloadErr::Cancelled) => {

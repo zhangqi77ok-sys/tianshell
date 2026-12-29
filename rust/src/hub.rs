@@ -449,10 +449,13 @@ impl SessionHub {
         let tab = lock(&self.tabs).remove(session_id);
         let Some(tab) = tab else { return };
         self.broadcast(json!({"type": "session:closed", "sessionId": session_id}));
-        if let Some(mind) = lock(&self.screens).remove(session_id) {
+        let mut unfinished = None;
+        let removed = lock(&self.screens).remove(session_id);
+        if let Some(mind) = removed {
             let mut mind = lock(&mind);
             if let Some(job) = mind.job.as_mut() {
                 if !job.done {
+                    unfinished = job.history_id.clone();
                     job.done = true;
                     job.cancelled = true;
                 }
@@ -460,6 +463,9 @@ impl SessionHub {
             if let Some(view) = snapshot(session_id, &mind) {
                 lock(&self.finished).insert(view.job_id.clone(), view);
             }
+        }
+        if let Some(id) = unfinished {
+            self.apply_finish(Some(HistoryFinish { id, ok: Some(false), exit_code: None, cwd: None }));
         }
         tab.stop.store(true, Ordering::Relaxed);
         match tab.io {
@@ -631,21 +637,6 @@ impl SessionHub {
             .history_handle()
             .map(|history| history.redact_text(command))
             .unwrap_or_else(|| command.to_string());
-        let history_id = self.history_handle().and_then(|history| {
-            let id = history.record(HistoryDraft {
-                host_id: meta.host_id.clone(),
-                alias: meta.alias.clone(),
-                session_kind: meta.kind.clone(),
-                session_id: Some(session_id.to_string()),
-                command: command.to_string(),
-                cwd: meta.cwd.clone(),
-                exit_code: None,
-                ok: None,
-                source: source.to_string(),
-            });
-            self.broadcast(serde_json::json!({"type": "catalog:changed", "kind": "history"}));
-            id
-        });
         {
             let mut mind = lock(&mind);
             if mind.job.as_ref().map(|job| !job.done).unwrap_or(false) {
@@ -654,6 +645,22 @@ impl SessionHub {
             if let Some(view) = snapshot(session_id, &mind) {
                 lock(&self.finished).insert(view.job_id.clone(), view);
             }
+            // 只有抢到当前任务位置的请求才允许写历史。
+            let history_id = self.history_handle().and_then(|history| {
+                let id = history.record(HistoryDraft {
+                    host_id: meta.host_id.clone(),
+                    alias: meta.alias.clone(),
+                    session_kind: meta.kind.clone(),
+                    session_id: Some(session_id.to_string()),
+                    command: command.to_string(),
+                    cwd: meta.cwd.clone(),
+                    exit_code: None,
+                    ok: None,
+                    source: source.to_string(),
+                });
+                self.broadcast(serde_json::json!({"type": "catalog:changed", "kind": "history"}));
+                id
+            });
             let mark = mind.screen.mark();
             mind.job = Some(LiveJob {
                 id: job_id.clone(),
@@ -1180,6 +1187,17 @@ fn multiline_paste_does_not_store_unconfirmed_prompt_responses() {
     hub.write_input(&id, "echo ok\recho second\r", "user").unwrap();
     hub.close_all();
     assert!(history.search(None, None, 10).iter().all(|entry| !entry.command.contains("second")));
+}
+
+#[test]
+fn close_marks_outstanding_history_as_failed() {
+    let history = Arc::new(crate::history::CommandHistory::memory());
+    let hub = SessionHub::new(1000);
+    hub.set_history(history.clone());
+    let id = hub.open_local(80, 24).unwrap().session_id;
+    hub.begin_command(&id, if cfg!(windows) { "Start-Sleep 10" } else { "sleep 10" }, "test").unwrap();
+    hub.close_session(&id);
+    assert_eq!(history.search(None, None, 1)[0].ok, Some(false));
 }
 
 #[test]

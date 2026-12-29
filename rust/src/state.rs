@@ -14,6 +14,7 @@ use crate::updater::UpdateManager;
 
 #[derive(Clone)]
 pub struct AppState {
+    pub instance_id: uuid::Uuid,
     pub token: String,
     pub desktop_grant: String,
     pub data_dir: PathBuf,
