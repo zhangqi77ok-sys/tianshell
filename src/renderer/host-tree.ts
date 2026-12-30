@@ -75,6 +75,8 @@ export class HostTreeController {
   private cleanupMarquee: (() => void) | null = null;
   private submenuTriggerEl: HTMLElement | null = null;
   private filterTimer: number | null = null;
+  // 主机行按内容签名复用，刷新/切换连接状态时只重绘变化的行，避免整树重建节点和监听器。
+  private readonly hostRowCache = new Map<string, { el: HTMLElement; sig: string }>();
 
   constructor(private readonly deps: HostTreeDeps) {
     this.loadCollapsedState();
@@ -205,6 +207,7 @@ export class HostTreeController {
       note.className = 'tree-empty';
       note.textContent = '还没有主机。用「+ 主机」添加，列表会跟着变。';
       tree.appendChild(note);
+      this.hostRowCache.clear();
       this.applySelection([], null);
       return;
     }
@@ -266,7 +269,7 @@ export class HostTreeController {
         childrenWrap.className = 'group-children';
         for (const h of directHosts) {
           this.visibleHostIds.push(h.id);
-          childrenWrap.appendChild(this.renderHostRow(h, activeIds));
+          childrenWrap.appendChild(this.getHostRow(h, activeIds));
         }
         for (const child of node.children) {
           const childEl = renderGroupNode(child);
@@ -309,7 +312,7 @@ export class HostTreeController {
       if (isExpanded) {
         for (const h of ungroupedHosts) {
           this.visibleHostIds.push(h.id);
-          section.appendChild(this.renderHostRow(h, activeIds));
+          section.appendChild(this.getHostRow(h, activeIds));
         }
       }
       tree.appendChild(section);
@@ -338,7 +341,10 @@ export class HostTreeController {
       note.textContent = `没有匹配「${q}」的主机。`;
       tree.appendChild(note);
     }
-    // 筛选、折叠或刷新后，批量连接与删除不可包含已经看不到的主机。
+    // 只清理已删除主机的缓存；折叠/过滤/搜索隐藏的行保留下来，展开或清空搜索时直接复用 DOM 与监听器。
+    for (const id of Array.from(this.hostRowCache.keys())) {
+      if (!validHostIds.has(id)) this.hostRowCache.delete(id);
+    }
     const visible = new Set(this.visibleHostIds);
     const selected = Array.from(this.selectedHostIds).filter((id) => visible.has(id));
     const anchor = this.selectionAnchorId && visible.has(this.selectionAnchorId) ? this.selectionAnchorId : null;
@@ -450,6 +456,35 @@ export class HostTreeController {
       this.openGroupContextMenu(e.clientX, e.clientY, meta);
     });
     return hdr;
+  }
+
+  private hostRowSig(h: PublicHost, activeIds: ReadonlySet<string>, canDrag: boolean): string {
+    const ui = this.deps.getHostUi?.(h.id);
+    return [
+      h.alias,
+      h.host,
+      h.port,
+      h.username,
+      h.jumpHostId ?? '',
+      (h.tags ?? []).join(','),
+      activeIds.has(h.id) ? '1' : '0',
+      canDrag ? '1' : '0',
+      this.draggingHostIds.includes(h.id) ? '1' : '0',
+      ui?.connecting ? '1' : '0',
+      ui?.cancelling ? '1' : '0',
+      ui?.error ?? '',
+    ].join('|');
+  }
+
+  private getHostRow(h: PublicHost, activeIds: ReadonlySet<string>): HTMLElement {
+    const canDrag = this.groups.length > 0;
+    const sig = this.hostRowSig(h, activeIds, canDrag);
+    let cached = this.hostRowCache.get(h.id);
+    if (!cached || cached.sig !== sig) {
+      cached = { el: this.renderHostRow(h, activeIds), sig };
+      this.hostRowCache.set(h.id, cached);
+    }
+    return cached.el;
   }
 
   private renderHostRow(h: PublicHost, activeIds: ReadonlySet<string>): HTMLElement {
@@ -567,7 +602,11 @@ export class HostTreeController {
     editBtn.textContent = '✏️';
     editBtn.title = '编辑主机配置';
     editBtn.setAttribute('aria-label', '编辑主机');
-    editBtn.addEventListener('click', (e) => { e.stopPropagation(); this.openModal(h); });
+    editBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const current = this.hosts.find((item) => item.id === h.id) ?? h;
+      this.openModal(current);
+    });
     const delBtn = document.createElement('button');
     delBtn.type = 'button';
     delBtn.className = 'host-btn-icon';

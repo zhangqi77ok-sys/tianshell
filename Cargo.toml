@@ -1,6 +1,6 @@
 [package]
 name = "tianshell"
-version = "0.0.5"
+version = "0.0.6"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/zhangqi77ok-sys/tianshell"
@@ -66,6 +66,13 @@ tao = { version = "0.30", optional = true }
 [dev-dependencies]
 tempfile = "3.12"
 pkcs1 = { version = "0.7.5", features = ["alloc", "pem"] }
+
+[build-dependencies]
+flate2 = "1"
+brotli = "7"
+
+[profile.release]
+strip = true
 
 [profile.test.package.rsa]
 opt-level = 3

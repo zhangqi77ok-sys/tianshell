@@ -35,8 +35,8 @@ use crate::paths::resolve_data_dir;
 use crate::runtime::{self, remove_runtime, write_runtime};
 use crate::sftp::{
     self, abort_staged_upload, chmod, finalize_staged_upload, list_dir_resolved, mkdir,
-    open_staged_upload, read_text_limited, remove_path, rename, write_staged_chunk,
-    write_stream_with_options,
+    open_staged_upload, page_list_entries, read_text_limited, remove_path, rename,
+    write_staged_chunk, write_stream_with_options, WebListQuery,
 };
 use crate::ssh::resolve_targets;
 use crate::state::{lock, AppState, SseHub};
@@ -478,49 +478,131 @@ fn ui_etag_matches(headers: &HeaderMap, etag: &str) -> bool {
         })
 }
 
-fn ui_not_modified(etag: String) -> Response {
-    (
-        StatusCode::NOT_MODIFIED,
-        [
-            (axum::http::header::ETAG, etag),
-            (axum::http::header::CACHE_CONTROL, "no-cache".to_string()),
-        ],
-    )
-        .into_response()
+fn ui_not_modified(etag: String, vary: bool, cache_control: &'static str) -> Response {
+    let mut builder = Response::builder()
+        .status(StatusCode::NOT_MODIFIED)
+        .header(axum::http::header::ETAG, etag)
+        .header(axum::http::header::CACHE_CONTROL, cache_control);
+    if vary {
+        builder = builder.header(axum::http::header::VARY, "Accept-Encoding");
+    }
+    builder.body(Body::empty()).unwrap()
 }
 
-/// 静态资源带 ETag 重新验证，未变化时返回 304；先比对 ETag 再构造响应正文，避免 304 也复制整份脚本。
+/// 解析 Accept-Encoding，支持 q 权重与 `*` 通配；q=0 视为拒绝。
+fn accepts_encoding(headers: &HeaderMap, wanted: &str) -> bool {
+    let Some(value) = headers
+        .get(axum::http::header::ACCEPT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+    else {
+        return false;
+    };
+    let mut wildcard: Option<bool> = None;
+    for part in value.split(',') {
+        let mut segments = part.split(';');
+        let name = segments.next().unwrap_or("").trim().to_ascii_lowercase();
+        let mut quality = 1.0f32;
+        for param in segments {
+            let param = param.trim();
+            if let Some(raw) = param.strip_prefix("q=").or_else(|| param.strip_prefix("Q=")) {
+                quality = raw.trim().parse::<f32>().unwrap_or(0.0);
+            }
+        }
+        if name == wanted {
+            return quality > 0.0;
+        }
+        if name == "*" {
+            wildcard = Some(quality > 0.0);
+        }
+    }
+    wildcard.unwrap_or(false)
+}
+
+/// 构建期由 build.rs 预压缩好的静态资源（开发覆盖目录模式下不启用，便于即时调试）。
+fn ui_compressed(name: &str, encoding: &str) -> Option<&'static [u8]> {
+    if ui_override().is_some() {
+        return None;
+    }
+    match (name, encoding) {
+        ("renderer.js", "br") => Some(include_bytes!(concat!(env!("OUT_DIR"), "/renderer.js.br"))),
+        ("renderer.js", "gzip") => Some(include_bytes!(concat!(env!("OUT_DIR"), "/renderer.js.gz"))),
+        ("renderer.css", "br") => Some(include_bytes!(concat!(env!("OUT_DIR"), "/renderer.css.br"))),
+        ("renderer.css", "gzip") => Some(include_bytes!(concat!(env!("OUT_DIR"), "/renderer.css.gz"))),
+        ("favicon.svg", "br") => Some(include_bytes!(concat!(env!("OUT_DIR"), "/favicon.svg.br"))),
+        ("favicon.svg", "gzip") => Some(include_bytes!(concat!(env!("OUT_DIR"), "/favicon.svg.gz"))),
+        _ => None,
+    }
+}
+
+/// 静态资源支持 brotli/gzip 预压缩、按编码区分 ETag、ETag 304，以及带内容哈希版本号的长期缓存。
 fn ui_asset_response(headers: &HeaderMap, name: &str, content_type: &'static str) -> Response {
+    let compressible = matches!(name, "renderer.js" | "renderer.css" | "favicon.svg");
+    let immutable = matches!(name, "renderer.js" | "renderer.css");
+    let cache_control = if immutable {
+        "public, max-age=31536000, immutable"
+    } else {
+        "no-cache"
+    };
     if name.ends_with(".ico") {
         let body = read_ui_bytes(name);
         let etag = ui_etag(name, &body);
         if ui_etag_matches(headers, &etag) {
-            return ui_not_modified(etag);
+            return ui_not_modified(etag, false, cache_control);
         }
         return (
             [
                 (axum::http::header::CONTENT_TYPE, content_type.to_string()),
-                (axum::http::header::CACHE_CONTROL, "no-cache".to_string()),
+                (axum::http::header::CACHE_CONTROL, cache_control.to_string()),
                 (axum::http::header::ETAG, etag),
             ],
             body,
         )
             .into_response();
     }
+
     let text = read_ui(name);
-    let etag = ui_etag(name, text.as_bytes());
+    let base_etag = ui_etag(name, text.as_bytes());
+    let encoding = if compressible && ui_override().is_none() {
+        if accepts_encoding(headers, "br") {
+            Some("br")
+        } else if accepts_encoding(headers, "gzip") {
+            Some("gzip")
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let etag = match encoding {
+        Some(enc) if ui_compressed(name, enc).is_some() => {
+            format!("{}-{enc}\"", base_etag.trim_end_matches('"'))
+        }
+        _ => base_etag,
+    };
     if ui_etag_matches(headers, &etag) {
-        return ui_not_modified(etag);
+        return ui_not_modified(etag, compressible, cache_control);
     }
-    (
-        [
-            (axum::http::header::CONTENT_TYPE, content_type.to_string()),
-            (axum::http::header::CACHE_CONTROL, "no-cache".to_string()),
-            (axum::http::header::ETAG, etag),
-        ],
-        text.into_owned(),
-    )
-        .into_response()
+    let mut builder = Response::builder()
+        .status(StatusCode::OK)
+        .header(axum::http::header::CONTENT_TYPE, content_type)
+        .header(axum::http::header::CACHE_CONTROL, cache_control)
+        .header(axum::http::header::ETAG, etag);
+    if compressible {
+        builder = builder.header(axum::http::header::VARY, "Accept-Encoding");
+    }
+    if let Some(enc) = encoding {
+        if let Some(bytes) = ui_compressed(name, enc) {
+            builder = builder.header(axum::http::header::CONTENT_ENCODING, enc);
+            return builder
+                .body(Body::from(Bytes::from_static(bytes)))
+                .expect("static asset response");
+        }
+    }
+    let body = match name {
+        "favicon.ico" => Bytes::new(),
+        _ => Bytes::from(text.into_owned()),
+    };
+    builder.body(Body::from(body)).expect("static asset response")
 }
 
 async fn fallback(State(state): State<AppState>, request: axum::extract::Request) -> Response {
@@ -1105,8 +1187,23 @@ async fn session_metrics(_auth: Authed, State(state): State<AppState>, IdPath(id
 }
 
 async fn sftp_list(_auth: Authed, State(state): State<AppState>, IdPath(id): IdPath<String>, Query(query): Query<PathQuery>) -> Response {
-    let path = query.path.unwrap_or_else(|| "/".into());
+    let path = query.path.clone().unwrap_or_else(|| "/".into());
     let include_dir = query.include_dir.unwrap_or(false);
+    let paged = query.paged == Some(true)
+        || query.limit.is_some()
+        || query.offset.is_some()
+        || query.sort.is_some()
+        || query.order.is_some()
+        || query.glob.is_some()
+        || query.show_hidden.is_some();
+    let page_query = WebListQuery {
+        offset: query.offset.unwrap_or(0),
+        limit: query.limit.unwrap_or(200),
+        sort_by: query.sort.clone().unwrap_or_else(|| "name".into()),
+        desc: query.order.as_deref().is_some_and(|order| order.eq_ignore_ascii_case("desc")),
+        glob: query.glob.clone(),
+        show_hidden: query.show_hidden.unwrap_or(true),
+    };
     match block(move || {
         with_ssh(&state, &id, move |session| {
             list_dir_resolved(session, &path).map_err(|err| err.to_string())
@@ -1115,7 +1212,18 @@ async fn sftp_list(_auth: Authed, State(state): State<AppState>, IdPath(id): IdP
     .await
     {
         Ok((resolved, entries)) => {
-            if include_dir {
+            if paged {
+                let page = page_list_entries(&resolved, entries, &page_query);
+                json_ok(json!({
+                    "dir": resolved,
+                    "path": page.path,
+                    "total": page.total,
+                    "returned": page.returned,
+                    "offset": page.offset,
+                    "hasMore": page.has_more,
+                    "entries": page.entries,
+                }))
+            } else if include_dir {
                 json_ok(json!({ "dir": resolved, "entries": entries }))
             } else {
                 json_ok(json!(entries))
@@ -2004,6 +2112,14 @@ struct PathQuery {
     compress: Option<bool>,
     /// 为 true 时在 `sftp_list` 返回对象中附带解析后的真实目录路径 `dir`（用于展开 `~` 家目录）。
     include_dir: Option<bool>,
+    /// 以下为可选分页参数；任一出现时 `sftp_list` 返回分页对象而不是完整数组。
+    limit: Option<usize>,
+    offset: Option<usize>,
+    sort: Option<String>,
+    order: Option<String>,
+    glob: Option<String>,
+    show_hidden: Option<bool>,
+    paged: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -2670,13 +2786,24 @@ async fn cancel_update(_auth: Authed, State(state): State<AppState>) -> Response
 
 fn render_index(token: &str) -> String {
     let raw = read_ui("index.html");
+    let css_version = ui_etag("renderer.css", read_ui("renderer.css").as_bytes());
+    let js_version = ui_etag("renderer.js", read_ui("renderer.js").as_bytes());
+    let versioned = raw
+        .replace(
+            "href=\"./renderer.css\"",
+            &format!("href=\"./renderer.css?v={}\"", css_version.trim_matches('"')),
+        )
+        .replace(
+            "src=\"./renderer.js\"",
+            &format!("src=\"./renderer.js?v={}\"", js_version.trim_matches('"')),
+        );
     let inject = format!(
         "<script>window.__TIANSHELL_TOKEN__={};</script>",
         serde_json::to_string(token).unwrap_or_else(|_| "\"\"".into())
     );
-    match raw.rfind("</head>") {
-        Some(pos) => format!("{}{}{}", &raw[..pos], inject, &raw[pos..]),
-        None => raw.into_owned(),
+    match versioned.rfind("</head>") {
+        Some(pos) => format!("{}{}{}", &versioned[..pos], inject, &versioned[pos..]),
+        None => versioned,
     }
 }
 
@@ -2938,6 +3065,62 @@ mod tests {
         assert!(!ui_etag_matches(&headers, &first));
         headers.insert(axum::http::header::IF_NONE_MATCH, "*".parse().unwrap());
         assert!(ui_etag_matches(&headers, &first));
+    }
+
+    #[test]
+    fn accept_encoding_parses_q_values_and_wildcard() {
+        let mut headers = HeaderMap::new();
+        headers.insert(axum::http::header::ACCEPT_ENCODING, "gzip, br;q=0.8".parse().unwrap());
+        assert!(accepts_encoding(&headers, "br"));
+        assert!(accepts_encoding(&headers, "gzip"));
+        assert!(!accepts_encoding(&headers, "deflate"));
+        headers.insert(axum::http::header::ACCEPT_ENCODING, "br;q=0, gzip;q=0.5".parse().unwrap());
+        assert!(!accepts_encoding(&headers, "br"));
+        assert!(accepts_encoding(&headers, "gzip"));
+        headers.insert(axum::http::header::ACCEPT_ENCODING, "*;q=0.5".parse().unwrap());
+        assert!(accepts_encoding(&headers, "gzip"));
+    }
+
+    #[tokio::test]
+    async fn compressed_ui_assets_are_negotiated_and_revalidated() {
+        let raw_js = read_ui("renderer.js").len();
+        let raw_css = read_ui("renderer.css").len();
+        assert!(ui_compressed("renderer.js", "br").is_some_and(|b| b.len() < raw_js / 2));
+        assert!(ui_compressed("renderer.css", "gzip").is_some_and(|b| b.len() < raw_css / 2));
+
+        let mut headers = HeaderMap::new();
+        headers.insert(axum::http::header::ACCEPT_ENCODING, "gzip, br;q=0.8".parse().unwrap());
+        let resp = ui_asset_response(&headers, "renderer.js", "application/javascript; charset=utf-8");
+        assert_eq!(resp.headers().get(axum::http::header::CONTENT_ENCODING).unwrap(), "br");
+        assert_eq!(resp.headers().get(axum::http::header::VARY).unwrap(), "Accept-Encoding");
+        assert!(resp.headers().get(axum::http::header::CACHE_CONTROL).unwrap().to_str().unwrap().contains("immutable"));
+        let etag = resp.headers().get(axum::http::header::ETAG).unwrap().to_str().unwrap().to_string();
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        assert!(body.len() < raw_js / 2);
+
+        let mut gzip_headers = HeaderMap::new();
+        gzip_headers.insert(axum::http::header::ACCEPT_ENCODING, "gzip".parse().unwrap());
+        let gzip_resp = ui_asset_response(&gzip_headers, "renderer.js", "application/javascript; charset=utf-8");
+        assert_eq!(gzip_resp.headers().get(axum::http::header::CONTENT_ENCODING).unwrap(), "gzip");
+        assert_ne!(gzip_resp.headers().get(axum::http::header::ETAG).unwrap().to_str().unwrap(), etag);
+
+        let mut cached_headers = HeaderMap::new();
+        cached_headers.insert(axum::http::header::ACCEPT_ENCODING, "br".parse().unwrap());
+        cached_headers.insert(axum::http::header::IF_NONE_MATCH, etag.parse().unwrap());
+        let cached = ui_asset_response(&cached_headers, "renderer.js", "application/javascript; charset=utf-8");
+        assert_eq!(cached.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(cached.headers().get(axum::http::header::VARY).unwrap(), "Accept-Encoding");
+
+        let identity = ui_asset_response(&HeaderMap::new(), "renderer.js", "application/javascript; charset=utf-8");
+        assert!(identity.headers().get(axum::http::header::CONTENT_ENCODING).is_none());
+    }
+
+    #[test]
+    fn index_versions_renderer_asset_urls() {
+        let html = render_index("token-value");
+        assert!(html.contains("renderer.js?v="));
+        assert!(html.contains("renderer.css?v="));
+        assert!(html.contains("window.__TIANSHELL_TOKEN__"));
     }
 
     #[test]

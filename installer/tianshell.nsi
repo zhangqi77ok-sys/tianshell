@@ -11,7 +11,7 @@ SetCompressor /SOLID lzma
 !define PRODUCT_NAME "TianShell"
 !define PRODUCT_DISPLAY_NAME "TianShell · 全功能终端工作台"
 !ifndef PRODUCT_VERSION
-  !define PRODUCT_VERSION "0.0.5"
+  !define PRODUCT_VERSION "0.0.6"
 !endif
 !define PRODUCT_PUBLISHER "TianShell"
 !define PRODUCT_WEB_SITE "https://github.com/zhangqi77ok-sys/tianshell"

@@ -1159,6 +1159,10 @@ button.danger:hover:not(:disabled) { background: rgba(244, 63, 94, 0.1); border-
 .sftp-table td { padding: 4px 10px; border-bottom: 1px solid var(--subtle-bg); white-space: nowrap; color: var(--muted); }
 .sftp-table td:first-child { white-space: normal; color: var(--ink); }
 .sftp-table tr:hover td { background: var(--hover-bg-soft); color: var(--ink); }
+.sftp-table tbody tr.sftp-row { height: 30px; }
+.sftp-table tbody tr.sftp-row td { height: 30px; padding-top: 0; padding-bottom: 0; vertical-align: middle; }
+.sftp-table tbody tr.sftp-spacer-row td { padding: 0; border: 0; background: transparent; pointer-events: none; }
+.sftp-table tbody tr.sftp-spacer-row:hover td { background: transparent; }
 .sftp-item-name { transition: color 0.15s ease; cursor: pointer; user-select: none; }
 .sftp-item-name:hover { color: var(--accent); text-decoration: underline; }
 .sftp-item-name.file-dir { color: #f59e0b; font-weight: 500; }

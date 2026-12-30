@@ -465,3 +465,53 @@ async function refreshLive(kind: string): Promise<void> {
 - **目录监视回声**：恢复对 `command-history.json` 的外部变更监视，并通过 `catalog_event_recent()` 抑制本进程刚广播过的同类变更，保存后不再二次刷新。
 - **其他**：静态资源先匹配 ETag 再构造正文，304 零正文复制；`Screen::text()` 直接引用裁剪后的字符切片，去掉每行双份字符串分配；主机搜索防抖期间先刷新可见列表；NSIS 默认版本同步为 `0.0.5`。
 - **验证**：前端 `npm test` 55/55、`typecheck`、`build` 通过；Rust `cargo test --locked --lib` 169 通过、4 个为本机无 ConPTY 环境限制（与基线一致）；新增历史双实例合并、EventBus 回放截断、多连接监控水位、ETag 匹配与 `TerminalOutputWriter.reset()` 测试。
+
+---
+
+## 11. v0.0.6 用户可见性能优化与端到端实测（2026-12-30）
+
+### 11.1 本轮改动
+
+- **SFTP 万项目录虚拟列表**：`SftpController.renderEntries` 改为只渲染视口附近约 30–40 行，上下用占位行撑起滚动条；滚动按 `requestAnimationFrame` 节流，容器尺寸变化由 `ResizeObserver` 重算。筛选、排序、全选、上传冲突检查仍基于完整目录列表，不改变原有语义。后端 `/api/sessions/:id/sftp/list` 新增可选 `limit/offset/sort/order/glob/showHidden` 分页参数（省略时保持旧响应格式），`sftp::page_list_entries` 与前端一致地按目录优先排序。
+- **传输中心增量 DOM**：浮层卡片按任务 ID 缓存，仅进度/大小/状态文字变化时原地更新；状态、操作按钮等结构变化才重建单张卡片；顺序不变时不移动 DOM。底部 4 个传输药丸与顶栏徽章/摘要也复用节点。8 并发上传期间新建元素从 12,693 降到 543（约 −95.7%），卡片子树 childList 变更从 963 降到 466。
+- **监控页增量 DOM**：磁盘与进程槽位行复用，后续采样只更新变化的文本/宽度/显示状态；6.2 秒采样窗口内新建元素 96 → 0，DOM 变更 52 → 22。
+- **主机树行缓存**：主机行按显示/交互相关字段签名缓存；刷新、折叠展开、搜索过滤清空时复用未变化的行节点和事件监听器，只处理删除的主机。450 台主机下折叠/展开/清空搜索新建元素 3,623 → 23（−99.4%），过滤输入新建元素 92 → 12。
+- **静态资源预压缩与长期缓存**：`build.rs` 在编译期用 `flate2`/`brotli` 生成 `renderer.js/css` 与 `favicon.svg` 的 `.br/.gz`，不写入 `ui/`，不影响 CI 的 `git diff -- ui/`；运行期按 `Accept-Encoding`（含 q 值）选择 brotli → gzip → 原文，ETag 带编码后缀并保留 304；`index.html` 注入带内容哈希的 `?v=` 资源地址，JS/CSS 使用 `public, max-age=31536000, immutable`。冷启动 `renderer.js` 486,314 B → 114,357 B（br，−76.5%），`renderer.css` 83,698 B → 15,028 B（gzip 约 −82%）；二次加载 JS/CSS 命中本地缓存 `transferSize=0`。
+- **发布包**：`[profile.release] strip = true` 去掉符号表，减小安装包体积。
+
+### 11.2 端到端测试方法（真实安装版 + 真实 SSH/SFTP 协议）
+
+- 基线：本机安装的 **v0.0.5**（Release 安装包）；优化后：本机静默安装的 **v0.0.6**。两版均用安装目录的 `tianshell.exe serve --no-open --port ...` 在隔离 `TIANSHELL_HOME` 下启动真实后端与内嵌前端。
+- 客户端：无头 Chrome（全新用户数据目录）通过 DevTools Protocol 驱动真实界面：点击主机连接、SFTP 路径跳转、传输中心、监控页和 450 台主机树；页面内用 `performance.now()`、`PerformanceObserver('longtask')`、`MutationObserver` 与 `document.createElement` 计数采样。
+- 服务端：本地 Node `ssh2` 实现的真实 SSH/SFTP 服务（真实协议、真实文件读写），根目录含 10,020 项目录 `bigdir`；测试前预热目录项缓存以排除测试服务器自身 1 万次 `stat` 耗时，两版使用同一服务缓存状态对比。并发上传使用 8 个 8 MiB 文件，SFTP `WRITE` 固定 1 ms 延迟模拟中等速率链路；终端测试由 shell 一次输出约 10 MiB 文本后打印 `BURST_DONE`。
+- 限制：无头 Chrome 的 rAF 在该环境约 31 ms/帧（30 fps 节流），因此传输/滚动帧间隔不作为主要结论；本地回环带宽高于真实公网，终端与传输绝对耗时不代表广域网表现，重点看同一环境下的前后对比与 DOM/长任务差异。
+
+### 11.3 前后对比结果
+
+| 场景 | 指标 | v0.0.5 基线 | v0.0.6 | 变化 |
+|---|---|---:|---:|---:|
+| 首屏冷加载 | `renderer.js` 传输字节 | 486,614 B | 114,657 B | −76.4% |
+| 首屏冷加载 | `renderer.css` 传输字节 | 83,998 B | 15,328 B | −81.8% |
+| 首屏冷加载 | JS+CSS+favicon 合计 | 625,590 B | 184,963 B | −70.4% |
+| 首屏冷加载 | DOMContentLoaded / load | 442 / 448 ms | 405 / 412 ms | −8.4% / −8.0% |
+| 二次加载 | JS/CSS 传输字节 | 304 重验证 | 0（immutable 缓存命中） | 无网络正文 |
+| SFTP 10,020 项打开 | 点击跳转到表格可交互 | 4,664 ms | 551 ms | **8.5×** |
+| SFTP 10,020 项打开 | tbody DOM 节点 | 140,260 | 444 | −99.7% |
+| SFTP 10,020 项打开 | 按钮 / 复选框 | 50,080 / 10,020 | 145 / 33 | 仅渲染视口行 |
+| SFTP 10,020 项打开 | 主线程长任务 | 404 ms + 3,773 ms | 78 ms | 长任务总时长 −98.1% |
+| SFTP 10,020 项全选 | 点击到下一帧 | 3,103 ms | 82 ms | **37.8×** |
+| SFTP 10,020 项滚动 | 平均帧间隔 / 最大 | 45.3 / 64.9 ms | 16.6 / 18.6 ms | 接近 60 fps |
+| 终端约 10 MiB 输出 | 首帧到 `BURST_DONE` | 1,360 ms | 1,278 ms | 无回退（−6.0%） |
+| 终端约 10 MiB 输出 | 最大帧间隔 / 长任务 | 50.1 ms / 0 | 33.3 ms / 0 | 更平稳 |
+| 8×8 MiB 并发上传 | 新建 DOM 元素数 | 12,693 | 543 | **−95.7%** |
+| 8×8 MiB 并发上传 | 卡片子树 childList 变更 | 963 | 466 | −51.6% |
+| 8×8 MiB 并发上传 | 完成 8 个文件（校验 8 MiB） | 9,303 ms | 9,485 ms | 链路耗时持平 |
+| 监控页 6.2 s 采样 | 新建 DOM 元素 / DOM 变更 | 96 / 52 | 0 / 22 | 新建 −100% |
+| 主机树 450 台折叠+展开 | 新建 DOM 元素 | 1,222 + 3,623 | 22 + 23 | −99.1% |
+| 主机树 450 台清空搜索 | 新建 DOM 元素 | 3,623 | 23 | −99.4% |
+
+### 11.4 验证
+
+- 前端：`npm run typecheck`、`npm test` 55/55（新增万项虚拟列表滚动窗口断言）、`npm run build` 通过。
+- Rust：`cargo test --locked --lib` 173 通过、4 个依赖 ConPTY 的本机终端测试受当前自动化会话 `HRESULT -2147024890` 环境限制（与基线一致）；新增 `page_list_entries` 目录优先分页、`Accept-Encoding` 解析、brotli/gzip 协商与 304/immutable 缓存响应测试。
+- 真实安装版 0.0.6 端到端覆盖：真实 SSH 会话、10 MiB 终端输出、8×8 MiB 并发上传、10,020 项 SFTP 目录打开/滚动/全选、监控采样与 450 台主机树；上传文件逐个校验为 8,388,608 B。

@@ -33,6 +33,11 @@ export class MonitorAndToolsController {
   private historyQuery = '';
   private historyTicket = 0;
   private historyReady = false;
+  // 监控刷新按槽位复用 DOM，避免每次采样重建磁盘/进程列表导致整页重排。
+  private diskRows: Array<{ row: HTMLDivElement; name: HTMLSpanElement; num: HTMLSpanElement }> = [];
+  private procRows: Array<{ row: HTMLDivElement; name: HTMLSpanElement; cpu: HTMLSpanElement; mem: HTMLSpanElement }> = [];
+  private procHeadEl: HTMLDivElement | null = null;
+  private procEmptyEl: HTMLDivElement | null = null;
 
   constructor(private readonly deps: MonitorPanelDeps) {
     this.bindDialogs();
@@ -64,6 +69,10 @@ export class MonitorAndToolsController {
       if (this.loadDetailEl) this.loadDetailEl.textContent = '1m / 5m / 15m';
       this.disksEl.textContent = '';
       this.procsEl.textContent = '';
+      this.diskRows = [];
+      this.procRows = [];
+      this.procHeadEl = null;
+      this.procEmptyEl = null;
       return;
     }
     this.hostEl.textContent = metrics.hostname;
@@ -95,58 +104,97 @@ export class MonitorAndToolsController {
       this.loadDetailEl.textContent = `5m: ${metrics.loadAvg[1].toFixed(2)}  15m: ${metrics.loadAvg[2].toFixed(2)}`;
     }
 
-    this.disksEl.textContent = '';
-    for (const d of metrics.disks.slice(0, 4)) {
-      const row = document.createElement('div');
-      row.className = 'metric-line';
-      const name = document.createElement('span');
-      name.className = 'metric-name';
-      name.textContent = d.mount;
-      name.title = `${d.mount} · ${formatBytes(d.usedKb * 1024)}`;
-      const num = document.createElement('span');
-      num.className = 'metric-num mono';
-      num.textContent = `${Math.round(d.usePercent)}%`;
-      row.append(name, num);
-      this.disksEl.appendChild(row);
-    }
+    this.renderDisks(metrics.disks.slice(0, 4));
+    this.renderProcs(metrics.processes.slice(0, 8));
+  }
 
-    this.procsEl.textContent = '';
-    const head = document.createElement('div');
-    head.className = 'proc-line proc-head';
-    const headName = document.createElement('span');
-    headName.className = 'metric-name';
-    headName.textContent = '进程';
-    const headCpu = document.createElement('span');
-    headCpu.className = 'metric-num';
-    headCpu.textContent = 'CPU';
-    const headMem = document.createElement('span');
-    headMem.className = 'metric-num';
-    headMem.textContent = '内存';
-    head.append(headName, headCpu, headMem);
-    this.procsEl.appendChild(head);
-    const processes = metrics.processes.slice(0, 8);
+  private setText(el: HTMLElement, text: string): void {
+    if (el.textContent !== text) el.textContent = text;
+  }
+
+  private renderDisks(disks: ServerMetrics['disks']): void {
+    for (let i = 0; i < disks.length; i += 1) {
+      let view = this.diskRows[i];
+      if (!view) {
+        const row = document.createElement('div');
+        row.className = 'metric-line';
+        const name = document.createElement('span');
+        name.className = 'metric-name';
+        const num = document.createElement('span');
+        num.className = 'metric-num mono';
+        row.append(name, num);
+        this.disksEl.appendChild(row);
+        view = { row, name, num };
+        this.diskRows[i] = view;
+      }
+      const d = disks[i];
+      view.row.style.display = '';
+      const title = `${d.mount} · ${formatBytes(d.usedKb * 1024)}`;
+      if (view.name.textContent !== d.mount) view.name.textContent = d.mount;
+      if (view.name.title !== title) view.name.title = title;
+      this.setText(view.num, `${Math.round(d.usePercent)}%`);
+    }
+    for (let i = disks.length; i < this.diskRows.length; i += 1) {
+      if (this.diskRows[i].row.style.display !== 'none') this.diskRows[i].row.style.display = 'none';
+    }
+  }
+
+  private renderProcs(processes: ServerMetrics['processes']): void {
+    if (!this.procHeadEl) {
+      const head = document.createElement('div');
+      head.className = 'proc-line proc-head';
+      const headName = document.createElement('span');
+      headName.className = 'metric-name';
+      headName.textContent = '进程';
+      const headCpu = document.createElement('span');
+      headCpu.className = 'metric-num';
+      headCpu.textContent = 'CPU';
+      const headMem = document.createElement('span');
+      headMem.className = 'metric-num';
+      headMem.textContent = '内存';
+      head.append(headName, headCpu, headMem);
+      this.procHeadEl = head;
+      this.procsEl.appendChild(head);
+    }
+    this.procHeadEl.style.display = processes.length ? '' : 'none';
     if (!processes.length) {
-      const empty = document.createElement('div');
-      empty.className = 'empty-muted';
-      empty.textContent = '这一拍没有进程数据。';
-      this.procsEl.appendChild(empty);
+      if (!this.procEmptyEl) {
+        const empty = document.createElement('div');
+        empty.className = 'empty-muted';
+        empty.textContent = '这一拍没有进程数据。';
+        this.procEmptyEl = empty;
+        this.procsEl.appendChild(empty);
+      }
+      this.procEmptyEl.style.display = '';
+      for (const view of this.procRows) view.row.style.display = 'none';
       return;
     }
-    for (const p of processes) {
-      const row = document.createElement('div');
-      row.className = 'proc-line';
-      const name = document.createElement('span');
-      name.className = 'metric-name';
-      name.textContent = p.command;
-      name.title = p.command;
-      const cpu = document.createElement('span');
-      cpu.className = 'metric-num mono';
-      cpu.textContent = `${p.cpuPercent.toFixed(1)}%`;
-      const mem = document.createElement('span');
-      mem.className = 'metric-num mono';
-      mem.textContent = `${p.memPercent.toFixed(1)}%`;
-      row.append(name, cpu, mem);
-      this.procsEl.appendChild(row);
+    if (this.procEmptyEl) this.procEmptyEl.style.display = 'none';
+    for (let i = 0; i < processes.length; i += 1) {
+      let view = this.procRows[i];
+      if (!view) {
+        const row = document.createElement('div');
+        row.className = 'proc-line';
+        const name = document.createElement('span');
+        name.className = 'metric-name';
+        const cpu = document.createElement('span');
+        cpu.className = 'metric-num mono';
+        const mem = document.createElement('span');
+        mem.className = 'metric-num mono';
+        row.append(name, cpu, mem);
+        this.procsEl.appendChild(row);
+        view = { row, name, cpu, mem };
+        this.procRows[i] = view;
+      }
+      const p = processes[i];
+      view.row.style.display = '';
+      if (view.name.textContent !== p.command) view.name.textContent = p.command;
+      if (view.name.title !== p.command) view.name.title = p.command;
+      this.setText(view.cpu, `${p.cpuPercent.toFixed(1)}%`);
+      this.setText(view.mem, `${p.memPercent.toFixed(1)}%`);
+    }
+    for (let i = processes.length; i < this.procRows.length; i += 1) {
+      if (this.procRows[i].row.style.display !== 'none') this.procRows[i].row.style.display = 'none';
     }
   }
 

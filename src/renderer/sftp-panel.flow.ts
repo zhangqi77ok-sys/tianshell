@@ -41,6 +41,10 @@ class FakeEl {
   shown = false;
   parent: FakeEl | null = null;
   children: FakeEl[] = [];
+  dataset: Record<string, string> = {};
+  scrollTop = 0;
+  clientHeight = 480;
+  colSpan = 1;
   classList = new ClassList();
   style: Record<string, string> = {};
   tag: string;
@@ -64,6 +68,22 @@ class FakeEl {
     child.parent = this;
     this.children.push(child);
     return child;
+  }
+
+  replaceChildren(...nodes: FakeEl[]): void {
+    this.children = [];
+    for (const node of nodes) {
+      if (node.tag === '#fragment') {
+        for (const child of node.children) {
+          child.parent = this;
+          this.children.push(child);
+        }
+        node.children = [];
+      } else {
+        node.parent = this;
+        this.children.push(node);
+      }
+    }
   }
 
   addEventListener(type: string, fn: (event: FakeEvent) => void): void {
@@ -148,6 +168,9 @@ function installDocument(): Map<string, FakeEl> {
     },
     createElement(tag: string) {
       return new FakeEl(tag);
+    },
+    createDocumentFragment() {
+      return new FakeEl('#fragment');
     },
   };
   Object.assign(globalThis, { document: documentShim, requestAnimationFrame: (fn: () => void) => fn() });
@@ -311,6 +334,25 @@ export async function runSymlinkOpenFlow(): Promise<void> {
     assert.equal(ctrl.currentPath(), '/');
     assert.deepEqual(toasts, ['读取文件失败']);
     assert.ok(namesIn(body).some((node) => node.textContent.includes('file-link')));
+
+    // 万项目录只渲染视口附近的行，滚动后窗口跟随移动
+    const bigEntries: SftpEntry[] = Array.from({ length: 10000 }, (_, i) => {
+      const name = `f-${String(i).padStart(5, '0')}`;
+      return { ...entry(name, 'file'), path: `/big/${name}` };
+    });
+    webApi.sftpList = async (_sid, path) => {
+      if (path === '/big') return bigEntries;
+      throw new Error(`unexpected path ${path}`);
+    };
+    const bigShown = await ctrl.load('/big', 'defer', true);
+    assert.equal(bigShown, 'shown');
+    assert.ok(namesIn(body).length <= 40, `虚拟列表初始渲染行数过多: ${namesIn(body).length}`);
+    assert.ok(namesIn(body).some((node) => node.textContent.includes('f-00000')));
+    const wrap = byId.get('sftp-table-wrap') as FakeEl;
+    wrap.scrollTop = 15000;
+    wrap.dispatch('scroll');
+    await waitFor('滚动后应渲染中间行', () => namesIn(body).some((node) => node.textContent.includes('f-00500')));
+    assert.ok(namesIn(body).length <= 40, `虚拟列表滚动后渲染行数过多: ${namesIn(body).length}`);
   } finally {
     webApi.sftpList = originalList;
     webApi.sftpReadText = originalRead;

@@ -2126,6 +2126,71 @@ pub fn filter_list_entries(path: &str, mut entries: Vec<SftpEntry>, query: &List
     }
 }
 
+/// Web 文件面板的分页查询：与前端一致，目录始终优先，再按字段与方向排序。
+#[derive(Debug, Clone)]
+pub struct WebListQuery {
+    pub offset: usize,
+    pub limit: usize,
+    pub sort_by: String,
+    pub desc: bool,
+    pub glob: Option<String>,
+    pub show_hidden: bool,
+}
+
+impl Default for WebListQuery {
+    fn default() -> Self {
+        Self {
+            offset: 0,
+            limit: 200,
+            sort_by: "name".into(),
+            desc: false,
+            glob: None,
+            show_hidden: true,
+        }
+    }
+}
+
+/// 对 Web 目录列表执行隐藏项/通配符过滤、目录优先排序和偏移分页。
+pub fn page_list_entries(path: &str, mut entries: Vec<SftpEntry>, query: &WebListQuery) -> ListPage {
+    if !query.show_hidden {
+        entries.retain(|e| !e.name.starts_with('.'));
+    }
+    if let Some(glob) = query.glob.as_deref().map(str::trim).filter(|g| !g.is_empty()) {
+        entries.retain(|e| glob_match(glob, &e.name));
+    }
+    let (mut dirs, mut files): (Vec<SftpEntry>, Vec<SftpEntry>) =
+        entries.into_iter().partition(|e| e.kind == "dir");
+    let sort_group = |group: &mut Vec<SftpEntry>| match query.sort_by.as_str() {
+        "size" => group.sort_by_key(|e| e.size),
+        "mtime" => group.sort_by_key(|e| e.mtime_ms),
+        _ => group.sort_by_cached_key(|e| e.name.to_lowercase()),
+    };
+    sort_group(&mut dirs);
+    sort_group(&mut files);
+    if query.desc {
+        dirs.reverse();
+        files.reverse();
+    }
+    dirs.extend(files);
+    let total = dirs.len();
+    let offset = query.offset.min(total);
+    let limit = if query.limit == 0 {
+        MAX_LIST_PAGE_LIMIT
+    } else {
+        query.limit.clamp(1, MAX_LIST_PAGE_LIMIT)
+    };
+    let page: Vec<SftpEntry> = dirs.into_iter().skip(offset).take(limit).collect();
+    let returned = page.len();
+    ListPage {
+        path: path.to_string(),
+        total,
+        returned,
+        offset,
+        has_more: offset + returned < total,
+        entries: page,
+    }
+}
+
 /// 读取远端路径元数据（lstat，符号链接同时解析指向目标）。
 pub fn stat_entry(sess: &Session, file_path: &str) -> Result<SftpStatInfo, SftpError> {
     if file_path.is_empty() || file_path.contains('\0') {
@@ -3245,6 +3310,55 @@ mod tests {
         assert_eq!(page.returned, 1);
         assert!(page.has_more);
         assert_eq!(page.entries[0].name, "c.log");
+    }
+
+    #[test]
+    fn page_list_entries_keeps_directories_first_and_paginates() {
+        let mk = |name: &str, kind: &str, size: u64| SftpEntry {
+            name: name.into(),
+            path: format!("/data/{name}"),
+            kind: kind.into(),
+            size,
+            mtime_ms: 0,
+            mode: 0o644,
+            permissions: String::new(),
+        };
+        let rows = vec![
+            mk(".hidden", "file", 1),
+            mk("zeta.txt", "file", 10),
+            mk("b-dir", "dir", 0),
+            mk("Alpha.txt", "file", 30),
+            mk("a-dir", "dir", 0),
+        ];
+        let first = page_list_entries(
+            "/data",
+            rows.clone(),
+            &WebListQuery { offset: 0, limit: 2, sort_by: "name".into(), desc: false, glob: None, show_hidden: false },
+        );
+        assert_eq!(first.total, 4);
+        assert!(first.has_more);
+        assert_eq!(first.entries.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), vec!["a-dir", "b-dir"]);
+        let second = page_list_entries(
+            "/data",
+            rows.clone(),
+            &WebListQuery { offset: 2, limit: 10, sort_by: "size".into(), desc: true, glob: None, show_hidden: false },
+        );
+        assert_eq!(second.total, 4);
+        assert!(!second.has_more);
+        assert_eq!(second.entries.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), vec!["Alpha.txt", "zeta.txt"]);
+        let dirs_first = page_list_entries(
+            "/data",
+            rows.clone(),
+            &WebListQuery { offset: 0, limit: 2, sort_by: "size".into(), desc: true, glob: None, show_hidden: false },
+        );
+        assert!(dirs_first.entries.iter().all(|e| e.kind == "dir"));
+
+        let globbed = page_list_entries(
+            "/data",
+            rows,
+            &WebListQuery { offset: 0, limit: 10, sort_by: "name".into(), desc: false, glob: Some("*.txt".into()), show_hidden: true },
+        );
+        assert_eq!(globbed.total, 2);
     }
 
     #[test]
