@@ -12,7 +12,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use bytes::Bytes;
-use futures_util::StreamExt;
+use futures_util::{SinkExt, StreamExt};
 use rand::RngCore;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -39,6 +39,7 @@ use crate::sftp::{
 };
 use crate::ssh::resolve_targets;
 use crate::state::{lock, AppState, SseHub};
+use crate::shared_ssh::HubEvent;
 use crate::store::{HostStore, SettingsStore, SnippetStore, TunnelStore};
 use crate::transfer::{
     choose_worker_count, download_archive_to_disk, download_sftp_file_to_disk,
@@ -444,20 +445,53 @@ async fn index(State(state): State<AppState>, headers: HeaderMap, RawQuery(query
         .into_response()
 }
 
-async fn script() -> Response {
-    ([(axum::http::header::CONTENT_TYPE, "application/javascript; charset=utf-8")], read_ui("renderer.js")).into_response()
+async fn script(headers: HeaderMap) -> Response {
+    ui_asset_response(&headers, "renderer.js", "application/javascript; charset=utf-8")
 }
 
-async fn style() -> Response {
-    ([("content-type", "text/css; charset=utf-8")], read_ui("renderer.css")).into_response()
+async fn style(headers: HeaderMap) -> Response {
+    ui_asset_response(&headers, "renderer.css", "text/css; charset=utf-8")
 }
 
-async fn favicon_ico() -> Response {
-    ([(axum::http::header::CONTENT_TYPE, "image/x-icon")], read_ui_bytes("favicon.ico")).into_response()
+async fn favicon_ico(headers: HeaderMap) -> Response {
+    ui_asset_response(&headers, "favicon.ico", "image/x-icon")
 }
 
-async fn favicon_svg() -> Response {
-    ([(axum::http::header::CONTENT_TYPE, "image/svg+xml")], read_ui("favicon.svg")).into_response()
+async fn favicon_svg(headers: HeaderMap) -> Response {
+    ui_asset_response(&headers, "favicon.svg", "image/svg+xml")
+}
+
+/// 静态资源带 ETag 重新验证，未变化时返回 304，避免每次启动重新下载数百 KB 文本资源。
+fn ui_asset_response(headers: &HeaderMap, name: &str, content_type: &'static str) -> Response {
+    let body: Bytes = if name.ends_with(".ico") {
+        read_ui_bytes(name)
+    } else {
+        Bytes::from(read_ui(name).into_owned())
+    };
+    let etag = ui_etag(name, &body);
+    let not_modified = headers
+        .get(axum::http::header::IF_NONE_MATCH)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.split(',').any(|item| item.trim() == etag));
+    if not_modified {
+        return (
+            StatusCode::NOT_MODIFIED,
+            [
+                (axum::http::header::ETAG, etag),
+                (axum::http::header::CACHE_CONTROL, "no-cache".to_string()),
+            ],
+        )
+            .into_response();
+    }
+    (
+        [
+            (axum::http::header::CONTENT_TYPE, content_type.to_string()),
+            (axum::http::header::CACHE_CONTROL, "no-cache".to_string()),
+            (axum::http::header::ETAG, etag),
+        ],
+        body,
+    )
+        .into_response()
 }
 
 async fn fallback(State(state): State<AppState>, request: axum::extract::Request) -> Response {
@@ -478,9 +512,35 @@ async fn ws_upgrade(State(state): State<AppState>, headers: HeaderMap, Query(que
     ws.on_upgrade(move |socket| async move { ws_loop(socket, state).await })
 }
 
+/// 单个终端二进制帧：`[1][idLen u8][sessionId][payloadLen u32be][payload]`。
+fn append_term_frame(buf: &mut Vec<u8>, session_id: &str, data: &[u8]) {
+    let id = session_id.as_bytes();
+    let id_len = id.len().min(255);
+    let data_len = data.len().min(u32::MAX as usize);
+    buf.push(1);
+    buf.push(id_len as u8);
+    buf.extend_from_slice(&id[..id_len]);
+    buf.extend_from_slice(&(data_len as u32).to_be_bytes());
+    buf.extend_from_slice(&data[..data_len]);
+}
+
 async fn ws_loop(socket: axum::extract::ws::WebSocket, state: AppState) {
     use axum::extract::ws::Message;
-    use futures_util::{SinkExt, StreamExt};
+    use tokio::sync::broadcast::error::RecvError;
+    const FLUSH_INTERVAL: Duration = Duration::from_millis(8);
+    const MAX_BATCH_BYTES: usize = 256 * 1024;
+
+    async fn flush_pending<S>(writer: &mut S, pending: &mut Vec<u8>) -> bool
+    where
+        S: futures_util::Sink<Message> + Unpin,
+    {
+        if pending.is_empty() {
+            return true;
+        }
+        let frame = std::mem::take(pending);
+        writer.send(Message::Binary(frame)).await.is_ok()
+    }
+
     let mut events = state.hub.subscribe();
     let (mut writer, mut reader) = socket.split();
     for info in state.hub.list_sessions() {
@@ -490,31 +550,76 @@ async fn ws_loop(socket: axum::extract::ws::WebSocket, state: AppState) {
         }
     }
     let outbound = tokio::spawn(async move {
+        // 同一连接内把 8ms 内的终端块合并为一个二进制帧，控制事件仍按顺序排在终端数据前后。
+        let mut pending: Vec<u8> = Vec::with_capacity(16 * 1024);
         loop {
-            match events.recv().await {
-                Ok(text) => {
+            let next = if pending.is_empty() {
+                events.recv().await
+            } else {
+                match tokio::time::timeout(FLUSH_INTERVAL, events.recv()).await {
+                    Ok(event) => event,
+                    Err(_) => {
+                        if !flush_pending(&mut writer, &mut pending).await {
+                            break;
+                        }
+                        continue;
+                    }
+                }
+            };
+            match next {
+                Ok(HubEvent::Text(text)) => {
+                    if !flush_pending(&mut writer, &mut pending).await {
+                        break;
+                    }
                     if writer.send(Message::Text(text)).await.is_err() {
                         break;
                     }
                 }
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                Ok(HubEvent::Term { session_id, data }) => {
+                    append_term_frame(&mut pending, &session_id, &data);
+                    if pending.len() >= MAX_BATCH_BYTES && !flush_pending(&mut writer, &mut pending).await {
+                        break;
+                    }
+                }
+                Err(RecvError::Lagged(skipped)) => {
+                    // 丢字节时明确告知并断开，让前端重连/提示，而不是静默保留损坏的终端画面。
+                    if !flush_pending(&mut writer, &mut pending).await {
+                        break;
+                    }
+                    let notice = json!({"type": "term:lagged", "dropped": skipped}).to_string();
+                    let _ = writer.send(Message::Text(notice)).await;
+                    let _ = writer.send(Message::Close(None)).await;
+                    break;
+                }
+                Err(RecvError::Closed) => break,
             }
         }
     });
+    // 每条连接的输入按顺序由独立线程执行，历史落盘/关闭会话等同步磁盘操作不再阻塞网络和回放。
+    let hub = state.hub.clone();
+    let (input_tx, input_rx) = std::sync::mpsc::sync_channel::<String>(256);
+    let input_thread = std::thread::Builder::new()
+        .name("ws-input".into())
+        .spawn(move || {
+            while let Ok(text) = input_rx.recv() {
+                hub.dispatch(&text);
+            }
+        })
+        .ok();
     while let Some(Ok(message)) = reader.next().await {
         match message {
             Message::Text(text) => {
-                // 输入和历史写入保持顺序，同时避免磁盘操作阻塞异步网络线程。
-                let hub = state.hub.clone();
-                if let Err(err) = tokio::task::spawn_blocking(move || hub.dispatch(&text)).await {
-                    eprintln!("终端输入处理异常，请重新连接工作台。{err}");
+                if input_tx.send(text.to_string()).is_err() {
                     break;
                 }
             }
             Message::Close(_) => break,
             _ => {}
         }
+    }
+    drop(input_tx);
+    if let Some(handle) = input_thread {
+        let _ = handle.join();
     }
     outbound.abort();
 }
@@ -1665,23 +1770,33 @@ fn notify_catalog(state: &AppState, kind: &str) {
 }
 
 fn spawn_catalog_watch(state: AppState) {
+    const FILES: [(&str, &str); 5] = [
+        ("hosts.json", "hosts"),
+        ("snippets.json", "snippets"),
+        ("tunnels.json", "tunnels"),
+        ("settings.json", "settings"),
+        ("bindings.json", "bindings"),
+    ];
     std::thread::spawn(move || {
-        let mut seen = catalog_stamp(&state.data_dir);
+        let mut seen = catalog_stamp(&state.data_dir, &FILES);
         while !state.stopping.load(Ordering::Relaxed) {
             std::thread::sleep(std::time::Duration::from_millis(400));
-            let now = catalog_stamp(&state.data_dir);
-            if now != seen {
-                seen = now;
-                state.hub.broadcast(json!({"type": "catalog:changed", "kind": "disk"}));
+            let now = catalog_stamp(&state.data_dir, &FILES);
+            for (index, (_, kind)) in FILES.iter().enumerate() {
+                if now[index] != seen[index] {
+                    state.hub.broadcast(json!({"type": "catalog:changed", "kind": kind}));
+                }
             }
+            seen = now;
         }
     });
 }
 
-fn catalog_stamp(dir: &Path) -> String {
-    ["hosts.json", "snippets.json", "tunnels.json", "settings.json", "command-history.json", "bindings.json"]
+/// 历史文件由终端回放和 MCP 在内存内主动通知，不再逐条命令触发磁盘轮询风暴。
+fn catalog_stamp(dir: &Path, files: &[(&str, &str)]) -> Vec<String> {
+    files
         .iter()
-        .map(|name| {
+        .map(|(name, _)| {
             let meta = std::fs::metadata(dir.join(name)).ok();
             let mtime = meta
                 .as_ref()
@@ -1692,8 +1807,7 @@ fn catalog_stamp(dir: &Path) -> String {
             let len = meta.map(|item| item.len()).unwrap_or(0);
             format!("{name}:{mtime}:{len}")
         })
-        .collect::<Vec<_>>()
-        .join("|")
+        .collect()
 }
 
 fn json_ok(data: Value) -> Response {
@@ -2503,8 +2617,39 @@ fn ui_override_dir(env_value: Option<&str>) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+fn ui_override() -> &'static Option<PathBuf> {
+    static OVERRIDE: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    OVERRIDE.get_or_init(|| ui_override_dir(std::env::var("TIANSHELL_UI").ok().as_deref()))
+}
+
+fn ui_etag(name: &str, body: &[u8]) -> String {
+    static SCRIPT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    static STYLE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    static ICON: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    static SVG: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let hash = || {
+        // FNV-1a：对内容做稳定短摘要，不需要额外依赖，也不会随进程重启变化。
+        let mut value: u64 = 0xcbf29ce484222325;
+        for &byte in body {
+            value ^= u64::from(byte);
+            value = value.wrapping_mul(0x100000001b3);
+        }
+        format!("\"{value:016x}\"")
+    };
+    if ui_override().is_some() {
+        return hash();
+    }
+    match name {
+        "renderer.js" => SCRIPT.get_or_init(hash).clone(),
+        "renderer.css" => STYLE.get_or_init(hash).clone(),
+        "favicon.ico" => ICON.get_or_init(hash).clone(),
+        "favicon.svg" => SVG.get_or_init(hash).clone(),
+        _ => hash(),
+    }
+}
+
 fn read_ui(name: &str) -> std::borrow::Cow<'static, str> {
-    if let Some(dir) = ui_override_dir(std::env::var("TIANSHELL_UI").ok().as_deref()) {
+    if let Some(dir) = ui_override() {
         if let Ok(text) = std::fs::read_to_string(dir.join(name)) {
             if !text.is_empty() {
                 return text.into();
@@ -2521,7 +2666,7 @@ fn read_ui(name: &str) -> std::borrow::Cow<'static, str> {
 }
 
 fn read_ui_bytes(name: &str) -> Bytes {
-    if let Some(dir) = ui_override_dir(std::env::var("TIANSHELL_UI").ok().as_deref()) {
+    if let Some(dir) = ui_override() {
         if let Ok(bytes) = std::fs::read(dir.join(name)) {
             if !bytes.is_empty() {
                 return bytes.into();
@@ -2661,6 +2806,23 @@ mod tests {
         let a = read_ui("renderer.js");
         let b = read_ui("renderer.js");
         assert_eq!(a.as_ptr(), b.as_ptr());
+    }
+
+    #[test]
+    fn terminal_binary_frame_encodes_session_and_length() {
+        let mut buf = Vec::new();
+        append_term_frame(&mut buf, "abc", b"hi");
+        assert_eq!(buf, [1, 3, b'a', b'b', b'c', 0, 0, 0, 2, b'h', b'i']);
+        append_term_frame(&mut buf, "abc", b"!");
+        assert_eq!(buf.len(), 11 + 2 + 3 + 4 + 1);
+    }
+
+    #[test]
+    fn static_etag_changes_with_content() {
+        let first = ui_etag("test", b"alpha");
+        assert_eq!(first, ui_etag("test", b"alpha"));
+        assert_ne!(first, ui_etag("test", b"beta"));
+        assert!(first.starts_with('"') && first.ends_with('"'));
     }
 
     #[test]

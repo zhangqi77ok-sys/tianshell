@@ -8,8 +8,7 @@
 //! login, not a second tab — and a separate actor. A probe, a directory
 //! listing, or a transfer can occupy only that second actor.
 
-use base64::Engine;
-use serde_json::json;
+use bytes::Bytes;
 use ssh2::Session;
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -25,6 +24,20 @@ enum PtyMsg {
     Write(Vec<u8>),
     Resize(u32, u32),
     Close,
+}
+
+/// 终端输出直接携带原始字节，控制消息保留已经序列化好的 JSON 文本。
+/// 这样热路径不再为每个 PTY 分块做 Base64 + JSON 编解码，也避免前端逐块 JSON.parse。
+#[derive(Debug, Clone)]
+pub enum HubEvent {
+    Text(String),
+    Term { session_id: Arc<str>, data: Bytes },
+}
+
+impl HubEvent {
+    pub fn text(value: impl Into<String>) -> Self {
+        Self::Text(value.into())
+    }
 }
 
 enum ActorMsg<J> {
@@ -119,7 +132,7 @@ pub(crate) fn bus_is_congested(queued: usize, capacity: usize) -> bool {
     queued >= limit
 }
 
-fn send_when_room(events: &broadcast::Sender<String>, payload: String, capacity: usize) {
+fn send_when_room(events: &broadcast::Sender<HubEvent>, payload: HubEvent, capacity: usize) {
     let mut spins = 0;
     while bus_is_congested(events.len(), capacity) {
         if events.receiver_count() == 0 || spins >= EVENT_BUS_WAIT_SPINS {
@@ -131,13 +144,15 @@ fn send_when_room(events: &broadcast::Sender<String>, payload: String, capacity:
     let _ = events.send(payload);
 }
 
-pub(crate) fn emit_data(events: &broadcast::Sender<String>, session_id: &str, bytes: &[u8]) {
-    let data = base64::engine::general_purpose::STANDARD.encode(bytes);
-    send_when_room(
-        events,
-        json!({"type": "term:data", "sessionId": session_id, "data": data}).to_string(),
-        EVENT_BUS_CAPACITY,
-    );
+pub(crate) fn emit_data(events: &broadcast::Sender<HubEvent>, session_id: &str, bytes: &[u8]) {
+    if bytes.is_empty() {
+        return;
+    }
+    let payload = HubEvent::Term {
+        session_id: Arc::from(session_id),
+        data: Bytes::copy_from_slice(bytes),
+    };
+    send_when_room(events, payload, EVENT_BUS_CAPACITY);
 }
 
 trait ShellIo {

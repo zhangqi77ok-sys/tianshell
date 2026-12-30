@@ -11,6 +11,7 @@ export async function build(options = { quiet: false }) {
 
   await esbuild.build({
     bundle: true,
+    minify: true,
     sourcemap: false,
     logLevel: options.quiet ? 'warning' : 'info',
     entryPoints: [path.join(root, 'src/renderer/renderer.ts')],

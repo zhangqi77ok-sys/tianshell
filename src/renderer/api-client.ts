@@ -295,22 +295,55 @@ export interface LiveSocket {
   readonly readyState: number;
 }
 
-export function connectWs(onEvent: (msg: Record<string, unknown>) => void, onOpen?: () => void): LiveSocket {
+/** 解析服务端合并后的二进制终端帧：[1][idLen][id][payloadLen u32be][payload]。 */
+export function parseTerminalFrames(buffer: ArrayBuffer, onChunk: (sessionId: string, data: Uint8Array) => void): void {
+  const bytes = new Uint8Array(buffer);
+  const decoder = new TextDecoder();
+  let pos = 0;
+  while (pos + 2 <= bytes.length) {
+    if (bytes[pos] !== 1) return;
+    const idLen = bytes[pos + 1];
+    const idStart = pos + 2;
+    const lenPos = idStart + idLen;
+    if (lenPos + 4 > bytes.length) return;
+    const dataLen =
+      ((bytes[lenPos] << 24) | (bytes[lenPos + 1] << 16) | (bytes[lenPos + 2] << 8) | bytes[lenPos + 3]) >>> 0;
+    const dataStart = lenPos + 4;
+    const end = dataStart + dataLen;
+    if (end > bytes.length) return;
+    const sessionId = decoder.decode(bytes.subarray(idStart, lenPos));
+    onChunk(sessionId, bytes.subarray(dataStart, end));
+    pos = end;
+  }
+}
+
+export function connectWs(
+  onEvent: (msg: Record<string, unknown>) => void,
+  onOpen?: () => void,
+  onTerminal?: (sessionId: string, data: Uint8Array) => void,
+): LiveSocket {
   let socket: WebSocket | null = null;
   let attempt = 0;
   const open = () => {
     const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
     const ws = new WebSocket(`${proto}//${location.host}/ws?token=${encodeURIComponent(resolveClientToken())}`);
+    ws.binaryType = 'arraybuffer';
     socket = ws;
     ws.addEventListener('open', () => {
       attempt = 0;
       onOpen?.();
     });
     ws.addEventListener('message', (ev) => {
-      try {
-        onEvent(JSON.parse(String(ev.data)) as Record<string, unknown>);
-      } catch {
-        // Ignore malformed server events.
+      if (typeof ev.data === 'string') {
+        try {
+          onEvent(JSON.parse(ev.data) as Record<string, unknown>);
+        } catch {
+          // Ignore malformed server events.
+        }
+        return;
+      }
+      if (onTerminal && ev.data instanceof ArrayBuffer) {
+        parseTerminalFrames(ev.data, onTerminal);
       }
     });
     ws.addEventListener('close', () => {

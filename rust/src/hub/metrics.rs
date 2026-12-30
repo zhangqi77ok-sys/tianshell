@@ -36,29 +36,35 @@ pub(super) fn sample_probe(ssh: &SideSsh, probes: &Mutex<Option<ProbeHistory>>) 
 pub(super) fn metrics_loop(
     ssh: SideSsh,
     probes: Arc<Mutex<Option<ProbeHistory>>>,
-    events: broadcast::Sender<String>,
+    events: broadcast::Sender<HubEvent>,
     stop: Arc<AtomicBool>,
     interval: Arc<AtomicU64>,
     session_id: String,
+    watch: Arc<Mutex<Option<String>>>,
 ) {
-    // These 200ms steps only notice tab close. They are not a second probe
-    // and they do not run on the PTY thread.
+    let mut was_watched = false;
+    let mut next_due = Instant::now();
+    // 100ms 步进既能快速响应标签关闭，也能在用户切到监控页时立即开始采样；
+    // 未在监控页查看的 SSH 标签完全不做远端 exec 探测。
     while !stop.load(Ordering::Relaxed) {
-        let sample = sample_probe(&ssh, &probes);
-        if let Ok(metrics) = sample {
-            if let Ok(value) = serde_json::to_value(&metrics) {
-                let _ = events.send(
-                    json!({"type": "metrics:update", "sessionId": session_id, "metrics": value}).to_string(),
-                );
+        let watched = lock(&watch).as_deref() == Some(session_id.as_str());
+        if watched {
+            if !was_watched {
+                next_due = Instant::now();
+            }
+            if Instant::now() >= next_due {
+                if let Ok(metrics) = sample_probe(&ssh, &probes) {
+                    if let Ok(value) = serde_json::to_value(&metrics) {
+                        let _ = events.send(HubEvent::text(
+                            json!({"type": "metrics:update", "sessionId": session_id, "metrics": value}).to_string(),
+                        ));
+                    }
+                }
+                let wait = interval.load(Ordering::Relaxed).max(1000);
+                next_due = Instant::now() + Duration::from_millis(wait);
             }
         }
-        let wait = interval.load(Ordering::Relaxed).max(1000);
-        let steps = (wait / 200).max(1);
-        for _ in 0..steps {
-            if stop.load(Ordering::Relaxed) {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(200));
-        }
+        was_watched = watched;
+        std::thread::sleep(Duration::from_millis(100));
     }
 }

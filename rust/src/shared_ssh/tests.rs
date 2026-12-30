@@ -212,13 +212,14 @@ fn slow_subscriber_still_receives_every_terminal_chunk() {
     std::thread::scope(|scope| {
         scope.spawn(|| {
             for index in 0..24 {
-                send_when_room(&tx, format!("c{index}"), 8);
+                send_when_room(&tx, HubEvent::text(format!("c{index}")), 8);
             }
         });
         let mut got = Vec::new();
         for _ in 0..24 {
             match rx.blocking_recv() {
-                Ok(value) => got.push(value),
+                Ok(HubEvent::Text(value)) => got.push(value),
+                Ok(HubEvent::Term { .. }) => panic!("测试只发送控制文本事件"),
                 Err(err) => panic!("终端字节被丢掉了: {err}"),
             }
             std::thread::sleep(Duration::from_millis(2));
@@ -231,10 +232,10 @@ fn slow_subscriber_still_receives_every_terminal_chunk() {
 
 #[test]
 fn publish_does_not_wait_when_nobody_is_listening() {
-    let (tx, rx) = broadcast::channel::<String>(4);
+    let (tx, rx) = broadcast::channel::<HubEvent>(4);
     drop(rx);
     let started = Instant::now();
-    send_when_room(&tx, "gone".into(), 4);
+    send_when_room(&tx, HubEvent::text("gone"), 4);
     assert!(started.elapsed() < Duration::from_millis(80));
 }
 

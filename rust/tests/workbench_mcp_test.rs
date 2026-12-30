@@ -524,7 +524,19 @@ fn hands_use_the_open_tab_and_leave_secrets_out_of_memory() {
     );
     let secret_text = secret.to_string();
     assert!(!secret_text.contains("supersecretvalue"), "{secret_text}");
-    let raw = std::fs::read_to_string(dir.path().join("command-history.json")).unwrap();
+    let history_path = dir.path().join("command-history.json");
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let raw = loop {
+        if let Ok(raw) = std::fs::read_to_string(&history_path) {
+            if raw.contains("tianshell-hands-ok") {
+                break raw;
+            }
+        }
+        if Instant::now() >= deadline {
+            break std::fs::read_to_string(&history_path).unwrap_or_default();
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    };
     assert!(raw.contains("tianshell-hands-ok"), "{raw}");
     assert!(!raw.contains("supersecretvalue"), "{raw}");
     assert!(!raw.contains(&server.token), "{raw}");

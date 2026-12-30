@@ -2,7 +2,10 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use crate::redact::redact_secrets;
@@ -11,6 +14,19 @@ use crate::util::iso_now;
 use crate::snapshot::Snapshot;
 
 const MAX_ENTRIES: usize = 2000;
+/// 连续命令在极短间隔内到达时合并写盘，同时给脏数据设置 80ms 的最大延迟。
+const WRITE_DEBOUNCE: Duration = Duration::from_millis(80);
+
+enum WriterMsg {
+    Dirty,
+    Flush(mpsc::Sender<()>),
+    Shutdown,
+}
+
+struct HistoryWriter {
+    tx: SyncSender<WriterMsg>,
+    join: Mutex<Option<JoinHandle<()>>>,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HistoryEntry {
@@ -48,25 +64,32 @@ pub struct HistoryDraft {
 }
 
 pub struct CommandHistory {
-    file: Option<Mutex<Snapshot>>,
-    entries: Mutex<Vec<HistoryEntry>>,
+    writer: Option<HistoryWriter>,
+    entries: Arc<Mutex<Vec<HistoryEntry>>>,
     token: Mutex<String>,
 }
 
 impl CommandHistory {
     pub fn memory() -> Self {
         Self {
-            file: None,
-            entries: Mutex::new(Vec::new()),
+            writer: None,
+            entries: Arc::new(Mutex::new(Vec::new())),
             token: Mutex::new(String::new()),
         }
     }
 
     pub fn open(path: impl Into<PathBuf>) -> Result<Self, String> {
-        let (file, entries) = Snapshot::load(path.into(), true).map_err(|err| err.to_string())?;
+        let (snapshot, entries) = Snapshot::load(path.into(), true).map_err(|err| err.to_string())?;
+        let entries = Arc::new(Mutex::new(entries));
+        let (tx, rx) = mpsc::sync_channel::<WriterMsg>(64);
+        let writer_entries = Arc::clone(&entries);
+        let join = std::thread::Builder::new()
+            .name("command-history-writer".into())
+            .spawn(move || history_writer_loop(rx, snapshot, writer_entries))
+            .map_err(|err| format!("无法启动命令历史写入线程: {err}"))?;
         Ok(Self {
-            file: Some(Mutex::new(file)),
-            entries: Mutex::new(entries),
+            writer: Some(HistoryWriter { tx, join: Mutex::new(Some(join)) }),
+            entries,
             token: Mutex::new(String::new()),
         })
     }
@@ -103,7 +126,8 @@ impl CommandHistory {
                 entries.drain(..extra);
             }
         }
-        self.persist().then_some(id)
+        self.notify_dirty();
+        Some(id)
     }
 
     pub fn redact_text(&self, text: &str) -> String {
@@ -125,7 +149,16 @@ impl CommandHistory {
             }
         }
         if changed {
-            self.persist();
+            self.notify_dirty();
+        }
+    }
+
+    /// 等待后台线程把当前内存状态提交到磁盘（测试、退出前与显式保存接口使用）。
+    pub fn flush(&self) {
+        let Some(writer) = &self.writer else { return };
+        let (ack_tx, ack_rx) = mpsc::channel();
+        if writer.tx.send(WriterMsg::Flush(ack_tx)).is_ok() {
+            let _ = ack_rx.recv_timeout(Duration::from_secs(5));
         }
     }
 
@@ -163,15 +196,79 @@ impl CommandHistory {
         redact_secrets(text, &extra)
     }
 
-    /// 写盘冲突必须可见，不能把未保存的记录作为成功结果。
-    fn persist(&self) -> bool {
-        let Some(file) = &self.file else { return true };
-        let mut entries = lock(&self.entries);
-        if let Err(err) = lock(file).persist(&mut *entries) {
-            eprintln!("命令历史未保存，请检查数据目录。{err}");
-            return false;
+    fn notify_dirty(&self) {
+        if let Some(writer) = &self.writer {
+            // 通道满说明已经有一条待写通知，写入线程会合并本次变化；绝不能阻塞输入线程。
+            let _ = writer.tx.try_send(WriterMsg::Dirty);
         }
-        true
+    }
+}
+
+impl Drop for CommandHistory {
+    fn drop(&mut self) {
+        let Some(writer) = &self.writer else { return };
+        let _ = writer.tx.send(WriterMsg::Shutdown);
+        if let Some(handle) = lock(&writer.join).take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn history_writer_loop(
+    rx: Receiver<WriterMsg>,
+    mut snapshot: Snapshot,
+    entries: Arc<Mutex<Vec<HistoryEntry>>>,
+) {
+    let flush = |snapshot: &mut Snapshot, entries: &Arc<Mutex<Vec<HistoryEntry>>>| {
+        let copy = lock(entries).clone();
+        if let Err(err) = snapshot.commit(&copy) {
+            eprintln!("命令历史未保存，请检查数据目录。{err}");
+        }
+    };
+    let mut deadline: Option<Instant> = None;
+    loop {
+        let msg = match deadline {
+            Some(at) => {
+                let wait = at.saturating_duration_since(Instant::now());
+                match rx.recv_timeout(wait) {
+                    Ok(msg) => Some(msg),
+                    Err(RecvTimeoutError::Timeout) => {
+                        flush(&mut snapshot, &entries);
+                        deadline = None;
+                        continue;
+                    }
+                    Err(RecvTimeoutError::Disconnected) => {
+                        flush(&mut snapshot, &entries);
+                        break;
+                    }
+                }
+            }
+            None => match rx.recv() {
+                Ok(msg) => Some(msg),
+                Err(_) => break,
+            },
+        };
+        match msg {
+            Some(WriterMsg::Dirty) => {
+                if deadline.is_none() {
+                    deadline = Some(Instant::now() + WRITE_DEBOUNCE);
+                }
+            }
+            Some(WriterMsg::Flush(ack)) => {
+                if deadline.is_some() {
+                    flush(&mut snapshot, &entries);
+                    deadline = None;
+                }
+                let _ = ack.send(());
+            }
+            Some(WriterMsg::Shutdown) => {
+                if deadline.is_some() {
+                    flush(&mut snapshot, &entries);
+                }
+                break;
+            }
+            None => break,
+        }
     }
 }
 
@@ -240,5 +337,34 @@ mod tests {
         let raw = fs::read_to_string(&path).unwrap();
         assert!(!raw.contains("supersecretvalue"));
         assert!(!raw.contains("abcdef0123456789abcdef0123456789"));
+    }
+
+    #[test]
+    fn batched_writes_can_be_flushed_explicitly_or_on_drop() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("command-history.json");
+        let history = CommandHistory::open(&path).unwrap();
+        for index in 0..100 {
+            history.record(HistoryDraft {
+                host_id: None,
+                alias: None,
+                session_kind: "local".into(),
+                session_id: None,
+                command: format!("echo batch-{index}"),
+                cwd: None,
+                exit_code: Some(0),
+                ok: Some(true),
+                source: "interactive".into(),
+            });
+        }
+        history.flush();
+        let raw = fs::read_to_string(&path).unwrap();
+        assert!(raw.contains("echo batch-99"), "后台线程应在 flush 后提交全部记录");
+        drop(history);
+        let reloaded = CommandHistory::open(&path).unwrap();
+        assert_eq!(reloaded.search(None, None, 200).len(), 100);
+        let recent = reloaded.search(Some("batch-99"), None, 5);
+        assert_eq!(recent.len(), 1);
+        assert_eq!(recent[0].exit_code, Some(0));
     }
 }

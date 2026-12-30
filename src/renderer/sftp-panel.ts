@@ -86,6 +86,7 @@ export class SftpController {
   private loadTicket = 0;
   private editorTicket = 0;
   private readonly transfers = new Map<string, TransferTask>();
+  private transferRenderScheduled = false;
   private editingPath: string | null = null;
   private editingSession: string | null = null;
   private editorSaving = false;
@@ -162,6 +163,7 @@ export class SftpController {
   }
 
   setShowHidden(flag: boolean): void {
+    if (this.showHidden === flag) return;
     this.showHidden = flag;
     if (this.deps.getActiveSshId()) void this.load(this.currentDir);
   }
@@ -444,10 +446,25 @@ export class SftpController {
       this.retryableUploads.delete(task.id);
       this.retryableDownloads.delete(task.id);
     }
-    this.renderTransfers();
+    this.scheduleTransferRender();
     // 仅在当前活跃会话且目标位于当前目录（或子目录）时防抖刷新，防止后台标签误刷或百文件风暴。
     if (shouldRefreshOnUploadDone(task, this.boundSession, this.currentDir)) {
       this.scheduleCurrentDirRefresh();
+    }
+  }
+
+  /** 传输进度最多每帧合并一次，避免并发任务时几十次/秒全量重绘浮层。 */
+  private scheduleTransferRender(): void {
+    if (this.transferRenderScheduled) return;
+    this.transferRenderScheduled = true;
+    const flush = () => {
+      this.transferRenderScheduled = false;
+      this.renderTransfers();
+    };
+    if (typeof window.requestAnimationFrame === 'function') {
+      window.requestAnimationFrame(flush);
+    } else {
+      window.setTimeout(flush, 16);
     }
   }
 
@@ -1342,7 +1359,8 @@ export class SftpController {
       }
       this.txListEl.appendChild(pill);
     }
-    this.renderTransferPopoverList(all);
+    // 传输中心浮层关闭时只更新徽章/摘要，不重建至多 100 张卡片。
+    if (this.transferPanelOpen) this.renderTransferPopoverList(all);
   }
 
   private renderTransferPopoverList(all: TransferTask[]): void {

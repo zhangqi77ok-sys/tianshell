@@ -1,6 +1,6 @@
 //! 交互终端独占 SSH 通道，只有 PTY 线程可以读写。
 
-use super::{emit_data, pty_actor_loop, PtyMsg, ShellIo};
+use super::{emit_data, pty_actor_loop, HubEvent, PtyMsg, ShellIo};
 use serde_json::json;
 use ssh2::{Channel, Session};
 use std::io::{Read, Write};
@@ -18,7 +18,7 @@ impl PtySsh {
     pub fn spawn(
         session: Session,
         channel: Channel,
-        events: broadcast::Sender<String>,
+        events: broadcast::Sender<HubEvent>,
         id: String,
         stop: Arc<AtomicBool>,
     ) -> Self {
@@ -56,7 +56,7 @@ impl PtySsh {
 struct SshShell {
     session: Session,
     channel: Channel,
-    events: broadcast::Sender<String>,
+    events: broadcast::Sender<HubEvent>,
     id: String,
     buf: [u8; 8192],
 }
@@ -96,14 +96,14 @@ impl ShellIo for SshShell {
         let _ = self.channel.wait_close();
         let _ = self
             .events
-            .send(json!({"type": "term:closed", "sessionId": self.id}).to_string());
+            .send(HubEvent::text(json!({"type": "term:closed", "sessionId": self.id}).to_string()));
     }
 }
 
 fn drain_shell(
     channel: &mut Channel,
     buf: &mut [u8],
-    events: &broadcast::Sender<String>,
+    events: &broadcast::Sender<HubEvent>,
     id: &str,
 ) -> bool {
     // 每轮最多读取 128 KiB，持续输出时也要处理输入和关闭。

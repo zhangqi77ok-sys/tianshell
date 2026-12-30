@@ -74,6 +74,7 @@ export class HostTreeController {
   private suppressNextClick = false;
   private cleanupMarquee: (() => void) | null = null;
   private submenuTriggerEl: HTMLElement | null = null;
+  private filterTimer: number | null = null;
 
   constructor(private readonly deps: HostTreeDeps) {
     this.loadCollapsedState();
@@ -1554,7 +1555,13 @@ export class HostTreeController {
         this.applySelection(this.visibleHostIds, this.visibleHostIds[this.visibleHostIds.length - 1]);
       }
     });
-    document.getElementById('filter')?.addEventListener('input', () => this.render());
+    document.getElementById('filter')?.addEventListener('input', () => {
+      if (this.filterTimer !== null) window.clearTimeout(this.filterTimer);
+      this.filterTimer = window.setTimeout(() => {
+        this.filterTimer = null;
+        this.render();
+      }, 90);
+    });
     document.getElementById('add-host')?.addEventListener('click', () => this.openModal(null));
     sudoInput('clear-sudo').addEventListener('change', () => {
       sudoInput('sudo-password').disabled = sudoInput('clear-sudo').checked;

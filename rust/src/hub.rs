@@ -13,7 +13,7 @@ use crate::history::{CommandHistory, HistoryDraft};
 use crate::monitor::{poll_probe, ProbeHistory, PROBE_COMMAND};
 use crate::pty::LocalShellSession;
 use crate::screen::{note_cd, parse_end_marker, transcript_before_marker, LineAssembler, Screen, ShellKind};
-use crate::shared_ssh::{emit_data, PtySsh, SideSsh};
+use crate::shared_ssh::{emit_data, HubEvent, PtySsh, SideSsh};
 use crate::ssh::{connect_chain, exec_command, truncate_output};
 use crate::util::lock;
 use crate::store::HostStore;
@@ -71,6 +71,9 @@ struct LiveJob {
     nonce: String,
     history_id: Option<String>,
     log_mark: u64,
+    /// 已增量扫描到的日志偏移，避免每个输出分块都复制整段命令输出。
+    scan_cursor: u64,
+    scan_buffer: String,
     command: String,
     done: bool,
     cancelled: bool,
@@ -243,13 +246,15 @@ pub struct SessionHub {
     job_index: Arc<Mutex<BoundedMap<String>>>,
     finished: Arc<Mutex<BoundedMap<JobView>>>,
     history: Arc<Mutex<Option<Arc<CommandHistory>>>>,
-    events: broadcast::Sender<String>,
+    events: broadcast::Sender<HubEvent>,
     interval: Arc<AtomicU64>,
+    /// 当前正在监控页查看的 SSH 会话；只有该会话的指标线程才会发起远端探测。
+    metrics_watch: Arc<Mutex<Option<String>>>,
 }
 
 impl SessionHub {
     pub fn new(interval_ms: u64) -> Arc<Self> {
-        let (events, _) = broadcast::channel::<String>(crate::shared_ssh::EVENT_BUS_CAPACITY);
+        let (events, _) = broadcast::channel::<HubEvent>(crate::shared_ssh::EVENT_BUS_CAPACITY);
         let screens = Arc::new(Mutex::new(HashMap::new()));
         let history = Arc::new(Mutex::new(None));
         let finished = Arc::new(Mutex::new(BoundedMap::new(MAX_FINISHED_JOBS)));
@@ -262,6 +267,7 @@ impl SessionHub {
             history,
             events,
             interval: Arc::new(AtomicU64::new(interval_ms.clamp(1000, 10_000))),
+            metrics_watch: Arc::new(Mutex::new(None)),
         });
         // 回放线程不能持有永久发送端，否则最后一个工作台关闭后仍会阻塞。
         let weak = Arc::downgrade(&hub);
@@ -272,6 +278,7 @@ impl SessionHub {
                     Ok(raw) => raw,
                     Err(broadcast::error::RecvError::Lagged(n)) => {
                         eprintln!("终端回放积压，已遗漏 {n} 条事件，请核对终端状态。");
+                        hub_notify_lagged(&weak, n);
                         continue;
                     }
                     Err(broadcast::error::RecvError::Closed) => break,
@@ -291,12 +298,12 @@ impl SessionHub {
         self.interval.store(ms.clamp(1000, 10_000), Ordering::Relaxed);
     }
 
-    pub fn subscribe(&self) -> broadcast::Receiver<String> {
+    pub fn subscribe(&self) -> broadcast::Receiver<HubEvent> {
         self.events.subscribe()
     }
 
     pub fn broadcast(&self, event: Value) {
-        let _ = self.events.send(event.to_string());
+        let _ = self.events.send(HubEvent::text(event.to_string()));
     }
 
     pub fn list_sessions(&self) -> Vec<ConnectInfo> {
@@ -335,7 +342,7 @@ impl SessionHub {
                     Err(_) => break,
                 }
             }
-            let _ = events.send(json!({"type": "term:closed", "sessionId": id_reader}).to_string());
+            let _ = events.send(HubEvent::text(json!({"type": "term:closed", "sessionId": id_reader}).to_string()));
         });
         let info = ConnectInfo {
             session_id: id.clone(),
@@ -423,7 +430,8 @@ impl SessionHub {
         let metrics_stop = stop.clone();
         let metrics_events = self.events.clone();
         let interval = self.interval.clone();
-        std::thread::spawn(move || metrics_loop(side, probes, metrics_events, metrics_stop, interval, metrics_id));
+        let watch = Arc::clone(&self.metrics_watch);
+        std::thread::spawn(move || metrics_loop(side, probes, metrics_events, metrics_stop, interval, metrics_id, watch));
 
         let info = ConnectInfo {
             session_id: id.clone(),
@@ -517,6 +525,10 @@ impl SessionHub {
                         Err(err) => eprintln!("{err}"),
                     }
                 }
+            }
+            "metrics:watch" => {
+                let next = msg.get("sessionId").and_then(|v| v.as_str()).map(str::to_string);
+                *lock(&self.metrics_watch) = next;
             }
             _ => {}
         }
@@ -672,6 +684,8 @@ impl SessionHub {
                 nonce: nonce.clone(),
                 history_id,
                 log_mark: mark,
+                scan_cursor: mark,
+                scan_buffer: String::new(),
                 command: redacted,
                 done: false,
                 cancelled: false,
@@ -941,30 +955,71 @@ fn command_nonce() -> String {
 }
 
 fn observe_job(mind: &mut TabMind) -> Option<HistoryFinish> {
-    let (log_mark, nonce, already_done) = {
-        let job = mind.job.as_ref()?;
-        (job.log_mark, job.nonce.clone(), job.done)
-    };
-    if already_done {
+    let TabMind { job, screen, cwd, last_exit, .. } = mind;
+    let job = job.as_mut()?;
+    if job.done {
         return None;
     }
-    let (raw, _) = mind.screen.since(log_mark);
-    let (code, cwd) = parse_end_marker(&raw, &nonce)?;
-    let history_id = {
-        let job = mind.job.as_mut()?;
-        job.done = true;
-        job.exit_code = Some(code);
-        job.cwd = Some(cwd.clone());
-        job.history_id.clone()
-    };
-    mind.cwd = Some(cwd.clone());
-    mind.last_exit = Some(code);
-    history_id.map(|id| HistoryFinish {
+    let now_mark = screen.mark();
+    if now_mark < job.scan_cursor {
+        job.scan_cursor = job.log_mark;
+        job.scan_buffer.clear();
+    }
+    let (chunk, wrapped) = screen.since(job.scan_cursor);
+    job.scan_cursor = now_mark;
+    if wrapped {
+        job.scan_buffer.clear();
+    }
+    job.scan_buffer.push_str(&chunk);
+    let (code, new_cwd) = scan_end_marker(&mut job.scan_buffer, &job.nonce)?;
+    job.done = true;
+    job.exit_code = Some(code);
+    job.cwd = Some(new_cwd.clone());
+    *cwd = Some(new_cwd.clone());
+    *last_exit = Some(code);
+    job.history_id.clone().map(|id| HistoryFinish {
         id,
         exit_code: Some(code),
-        cwd: Some(cwd),
+        cwd: Some(new_cwd),
         ok: Some(code == 0),
     })
+}
+
+/// 增量查找命令结束标记。只保留可能是标记前缀的尾部，跨分块拼接时不会漏判。
+fn scan_end_marker(buffer: &mut String, nonce: &str) -> Option<(i32, String)> {
+    const MAX_PENDING_MARKER: usize = 4096;
+    let key = format!("__TS_END_{nonce}__ ec=");
+    if let Some(idx) = buffer.rfind(&key) {
+        if !buffer[idx..].contains('\n') {
+            if idx > 0 {
+                buffer.drain(..idx);
+            }
+            if buffer.len() > MAX_PENDING_MARKER {
+                let mut cut = buffer.len() - MAX_PENDING_MARKER;
+                while cut < buffer.len() && !buffer.is_char_boundary(cut) {
+                    cut += 1;
+                }
+                buffer.drain(..cut);
+            }
+            return None;
+        }
+        let candidate = buffer[idx..].to_string();
+        let found = parse_end_marker(&candidate, nonce);
+        buffer.clear();
+        return found;
+    }
+    let keep = (0..key.len()).rev().find(|&len| buffer.ends_with(&key[..len])).unwrap_or(0);
+    if keep == 0 {
+        buffer.clear();
+    } else if buffer.len() > keep {
+        let cut = buffer.len() - keep;
+        if buffer.is_char_boundary(cut) {
+            buffer.drain(..cut);
+        } else {
+            buffer.clear();
+        }
+    }
+    None
 }
 
 fn snapshot(session_id: &str, mind: &TabMind) -> Option<JobView> {
@@ -994,20 +1049,39 @@ fn snapshot(session_id: &str, mind: &TabMind) -> Option<JobView> {
     })
 }
 
-fn apply_terminal_output(raw: &str, hub: &SessionHub) {
-    let Ok(msg) = serde_json::from_str::<Value>(raw) else { return };
-    let Some(session_id) = msg.get("sessionId").and_then(Value::as_str) else { return };
-    match msg["type"].as_str() {
-        Some("term:closed") => { hub.close_session(session_id); return; }
-        Some("term:data") => {}
-        _ => return,
+fn hub_notify_lagged(weak: &std::sync::Weak<SessionHub>, dropped: u64) {
+    if let Some(hub) = weak.upgrade() {
+        let _ = hub
+            .events
+            .send(HubEvent::text(json!({"type": "term:lagged", "dropped": dropped}).to_string()));
     }
-    let Some(data) = msg.get("data").and_then(|value| value.as_str()) else { return };
-    let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(data) else { return };
+}
+
+fn apply_terminal_output(event: &HubEvent, hub: &SessionHub) {
+    match event {
+        HubEvent::Term { session_id, data } => ingest_terminal_bytes(session_id, data, hub),
+        HubEvent::Text(raw) => {
+            let Ok(msg) = serde_json::from_str::<Value>(raw) else { return };
+            let Some(session_id) = msg.get("sessionId").and_then(Value::as_str) else { return };
+            match msg["type"].as_str() {
+                Some("term:closed") => { hub.close_session(session_id); }
+                Some("term:data") => {
+                    // 兼容旧事件格式；新 PTY 输出直接走 HubEvent::Term，不再做 Base64/JSON 往返。
+                    let Some(data) = msg.get("data").and_then(Value::as_str) else { return };
+                    let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(data) else { return };
+                    ingest_terminal_bytes(session_id, &bytes, hub);
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+fn ingest_terminal_bytes(session_id: &str, bytes: &[u8], hub: &SessionHub) {
     let Some(mind) = lock(&hub.screens).get(session_id).cloned() else { return };
     let (finish, view) = {
         let mut mind = lock(&mind);
-        mind.screen.ingest(&bytes);
+        mind.screen.ingest(bytes);
         // 没有新完成事件时不要为每帧复制整个终端记录。
         if mind.job.as_ref().is_none_or(|job| job.done) { return; }
         let finish = observe_job(&mut mind);
@@ -1021,7 +1095,7 @@ fn apply_terminal_output(raw: &str, hub: &SessionHub) {
     if let Some(finish) = finish {
         if let Some(history) = lock(&hub.history).clone() {
             history.finish(&finish.id, finish.exit_code, finish.cwd, finish.ok);
-            let _ = hub.events.send(serde_json::json!({"type": "catalog:changed", "kind": "history"}).to_string());
+            let _ = hub.events.send(HubEvent::text(json!({"type": "catalog:changed", "kind": "history"}).to_string()));
         }
     }
 }
@@ -1216,6 +1290,7 @@ fn cancel_requires_delivery_and_stays_pending_until_completion() {
     let mind = hub.mind(&id).unwrap();
     lock(&mind).job = Some(LiveJob {
         id: "live".into(), nonce: "test".into(), history_id: None, log_mark: 0,
+        scan_cursor: 0, scan_buffer: String::new(),
         command: "pwd".into(), done: false, cancelled: false, exit_code: None, cwd: None,
     });
     lock(&hub.job_index).insert("live".into(), id.clone());
@@ -1264,4 +1339,84 @@ fn terminal_pump_releases_bus_and_closed_tab() {
         std::thread::sleep(Duration::from_millis(10));
     }
     assert!(removed && events.is_closed());
+}
+
+#[test]
+fn observe_job_scans_marker_incrementally_across_single_byte_chunks() {
+    let screen = Screen::new();
+    let mark = screen.mark();
+    let mut mind = TabMind {
+        shell: ShellKind::Posix,
+        cwd: None,
+        last_exit: None,
+        screen,
+        assembler: LineAssembler::new(),
+        job: Some(LiveJob {
+            id: "job-1".into(),
+            nonce: "abcd1234".into(),
+            history_id: Some("history-1".into()),
+            log_mark: mark,
+            scan_cursor: mark,
+            scan_buffer: String::new(),
+            command: "echo hi".into(),
+            done: false,
+            cancelled: false,
+            exit_code: None,
+            cwd: None,
+        }),
+        alias: "test".into(),
+        kind: "ssh".into(),
+        host_id: None,
+    };
+    let output = b"old output line\n__TS_END_abcd1234__ ec=0 cwd=/srv/app\n";
+    let split = output.len() / 2;
+    for chunk in [&output[..split], &output[split..]] {
+        mind.screen.ingest(chunk);
+        let _ = observe_job(&mut mind);
+    }
+    let job = mind.job.as_ref().unwrap();
+    assert!(job.done);
+    assert_eq!(job.exit_code, Some(0));
+    assert_eq!(mind.cwd.as_deref(), Some("/srv/app"));
+    assert!(!mind.screen.since(job.log_mark).1);
+}
+
+#[test]
+fn metrics_watch_only_tracks_last_requested_session() {
+    let hub = SessionHub::new(1000);
+    assert!(lock(&hub.metrics_watch).is_none());
+    hub.dispatch(r#"{"type":"metrics:watch","sessionId":"s1"}"#);
+    assert_eq!(lock(&hub.metrics_watch).as_deref(), Some("s1"));
+    hub.dispatch(r#"{"type":"metrics:watch","sessionId":null}"#);
+    assert!(lock(&hub.metrics_watch).is_none());
+}
+
+#[test]
+fn scan_end_marker_ignores_echoed_format_string_in_same_chunk() {
+    let mut buffer = String::from(
+        "printf '\\n__TS_END_abcd1234__ ec=%s cwd=%s\\n' \"$?\" \"$PWD\"\r\nhello\r\n__TS_END_abcd1234__ ec=0 cwd=/srv\r\n",
+    );
+    assert_eq!(scan_end_marker(&mut buffer, "abcd1234"), Some((0, "/srv".to_string())));
+    let mut only_echo = String::from("printf '__TS_END_abcd1234__ ec=%s cwd=%s' \\n\r\n");
+    assert!(scan_end_marker(&mut only_echo, "abcd1234").is_none());
+}
+
+#[test]
+fn scan_end_marker_handles_byte_by_byte_and_ignores_absent_marker() {
+    let mut buffer = String::new();
+    let output = "prefix\n__TS_END_abcd1234__ ec=7 cwd=/tmp/x\n";
+    let mut found = None;
+    for ch in output.chars() {
+        buffer.push(ch);
+        if let Some(value) = scan_end_marker(&mut buffer, "abcd1234") {
+            found = Some(value);
+            break;
+        }
+    }
+    assert_eq!(found, Some((7, "/tmp/x".to_string())));
+    let mut noise = String::from("some ordinary output without the marker");
+    for _ in 0..100 {
+        assert!(scan_end_marker(&mut noise, "abcd1234").is_none());
+    }
+    assert!(noise.len() <= 32);
 }

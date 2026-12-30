@@ -78,7 +78,8 @@ impl ShellKind {
 
 #[derive(Debug)]
 pub struct Screen {
-    lines: VecDeque<String>,
+    /// 每个单元格固定为一个 Unicode 标量，避免每写一个字符都做 String ↔ Vec<char> 全行转换。
+    lines: VecDeque<Vec<char>>,
     row: usize,
     col: usize,
     log: String,
@@ -103,7 +104,7 @@ enum EscMode {
 impl Screen {
     pub fn new() -> Self {
         let mut lines = VecDeque::new();
-        lines.push_back(String::new());
+        lines.push_back(Vec::new());
         Self {
             lines,
             row: 0,
@@ -133,23 +134,27 @@ impl Screen {
     }
 
     pub fn text(&self, max_chars: usize) -> (String, bool) {
+        let line_text = |line: &[char]| -> String {
+            let raw: String = line.iter().collect();
+            raw.trim_end().to_string()
+        };
         if max_chars == 0 {
             let joined = self
                 .lines
                 .iter()
-                .map(|line| line.trim_end())
+                .map(|line| line_text(line))
                 .collect::<Vec<_>>()
                 .join("\n");
             return (joined, false);
         }
 
         // 逆序检查：从最后一行往前累加，在读取近期屏幕时避免将 400 行全部拼装后再丢弃
-        let mut needed_lines: Vec<&str> = Vec::new();
+        let mut needed_lines: Vec<String> = Vec::new();
         let mut char_count = 0;
         let mut hit_limit = false;
 
         for line in self.lines.iter().rev() {
-            let trimmed = line.trim_end();
+            let trimmed = line_text(line);
             let len = trimmed.chars().count();
             let extra = if needed_lines.is_empty() { len } else { len + 1 };
             if char_count + extra > max_chars {
@@ -169,7 +174,7 @@ impl Screen {
         let joined = self
             .lines
             .iter()
-            .map(|line| line.trim_end())
+            .map(|line| line_text(line))
             .collect::<Vec<_>>()
             .join("\n");
         let count = joined.chars().count();
@@ -182,7 +187,15 @@ impl Screen {
 
     pub fn ingest(&mut self, bytes: &[u8]) {
         for &byte in bytes {
-            self.push_byte(byte);
+            // 绝大多数终端输出是可打印 ASCII，先走不经过转义/UTF-8 状态机的快速路径。
+            if self.mode == EscMode::Normal
+                && self.utf8_pending.is_empty()
+                && (0x20..=0x7e).contains(&byte)
+            {
+                self.put_char(byte as char);
+            } else {
+                self.push_byte(byte);
+            }
         }
     }
 
@@ -271,7 +284,7 @@ impl Screen {
             b'J' => {
                 if numbers.first().copied().unwrap_or(0) == 2 {
                     self.lines.clear();
-                    self.lines.push_back(String::new());
+                    self.lines.push_back(Vec::new());
                     self.row = 0;
                     self.col = 0;
                 }
@@ -288,7 +301,7 @@ impl Screen {
         } else {
             self.row = next as usize;
             while self.row >= self.lines.len() {
-                self.lines.push_back(String::new());
+                self.lines.push_back(Vec::new());
             }
             self.trim_lines();
         }
@@ -296,14 +309,15 @@ impl Screen {
 
     fn erase_line(&mut self, mode: i64) {
         let col = self.col;
-        let chars: Vec<char> = self.current().chars().collect();
-        let col = col.min(chars.len());
-        let next = match mode {
-            1 => chars.into_iter().skip(col).collect(),
-            2 => String::new(),
-            _ => chars.into_iter().take(col).collect(),
-        };
-        *self.current() = next;
+        let line = self.current();
+        let col = col.min(line.len());
+        match mode {
+            1 => {
+                line.drain(..col);
+            }
+            2 => line.clear(),
+            _ => line.truncate(col),
+        }
     }
 
     fn flush_incomplete_utf8(&mut self) {
@@ -350,7 +364,7 @@ impl Screen {
                 self.push_log_char('\n');
                 self.row += 1;
                 while self.row >= self.lines.len() {
-                    self.lines.push_back(String::new());
+                    self.lines.push_back(Vec::new());
                 }
                 self.col = 0;
                 self.trim_lines();
@@ -360,10 +374,9 @@ impl Screen {
                 if self.col > 0 {
                     self.col -= 1;
                     let col = self.col;
-                    let mut chars: Vec<char> = self.current().chars().collect();
-                    if col < chars.len() {
-                        chars.remove(col);
-                        *self.current() = chars.into_iter().collect();
+                    let line = self.current();
+                    if col < line.len() {
+                        line.remove(col);
                     }
                     self.pop_log_char();
                 }
@@ -386,20 +399,19 @@ impl Screen {
             return;
         }
         let col = self.col;
-        let mut chars: Vec<char> = self.current().chars().collect();
-        while chars.len() < col {
-            chars.push(' ');
+        let line = self.current();
+        while line.len() < col {
+            line.push(' ');
         }
-        if col < chars.len() {
-            chars[col] = ch;
+        if col < line.len() {
+            line[col] = ch;
         } else {
-            chars.push(ch);
+            line.push(ch);
         }
-        *self.current() = chars.into_iter().collect();
         self.col += 1;
     }
 
-    fn current(&mut self) -> &mut String {
+    fn current(&mut self) -> &mut Vec<char> {
         let row = self.row.min(self.lines.len().saturating_sub(1));
         self.row = row;
         &mut self.lines[row]
@@ -453,13 +465,14 @@ fn parse_params(bytes: &[u8]) -> Vec<i64> {
 #[derive(Debug)]
 pub struct LineAssembler {
     buf: String,
+    buf_chars: usize,
     /// 刚看到 Ctrl+Home 或 Ctrl+End。两个连着出现才表示整行都删了。
     saw_input_edge_delete: bool,
 }
 
 impl LineAssembler {
     pub fn new() -> Self {
-        Self { buf: String::new(), saw_input_edge_delete: false }
+        Self { buf: String::new(), buf_chars: 0, saw_input_edge_delete: false }
     }
 
     pub fn feed(&mut self, data: &str) -> Vec<String> {
@@ -480,6 +493,7 @@ impl LineAssembler {
                     let edge = csi == "1;5H" || csi == "1;5F";
                     if edge && self.saw_input_edge_delete {
                         self.buf.clear();
+                        self.buf_chars = 0;
                     }
                     self.saw_input_edge_delete = edge;
                 } else if chars.peek() == Some(&']') {
@@ -499,19 +513,26 @@ impl LineAssembler {
             match ch {
                 '\r' | '\n' => {
                     let line = std::mem::take(&mut self.buf);
+                    self.buf_chars = 0;
                     let trimmed = line.trim();
                     if !trimmed.is_empty() && !is_trailer_line(trimmed) {
                         submitted.push(trimmed.to_string());
                     }
                 }
                 '\u{7f}' | '\u{8}' => {
-                    self.buf.pop();
+                    if self.buf.pop().is_some() {
+                        self.buf_chars = self.buf_chars.saturating_sub(1);
+                    }
                 }
-                '\u{3}' | '\u{15}' => self.buf.clear(),
+                '\u{3}' | '\u{15}' => {
+                    self.buf.clear();
+                    self.buf_chars = 0;
+                }
                 c if c.is_control() => {}
                 c => {
-                    if self.buf.chars().count() < 8000 {
+                    if self.buf_chars < 8000 {
                         self.buf.push(c);
+                        self.buf_chars += 1;
                     }
                 }
             }

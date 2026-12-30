@@ -494,13 +494,77 @@ const monCtrl = new MonitorAndToolsController({
   getActiveSnippetCategory: () => activeQuickOpsCategory,
 });
 
+const pendingTermChunks = new Map<string, Uint8Array[]>();
+const pendingTermBytes = new Map<string, number>();
+let pendingTermTimer: number | null = null;
+
+/** 按会话合并同一帧内到达的终端字节，最多延迟 12ms 再一次性交给 xterm。 */
+function flushPendingTerminal(sessionId?: string): void {
+  const ids = sessionId !== undefined ? [sessionId] : Array.from(pendingTermChunks.keys());
+  for (const id of ids) {
+    const chunks = pendingTermChunks.get(id);
+    pendingTermChunks.delete(id);
+    pendingTermBytes.delete(id);
+    if (!chunks || chunks.length === 0) continue;
+    const tab = tabs.get(id);
+    if (!tab || tab.closed) continue;
+    if (chunks.length === 1) {
+      void tab.output(chunks[0]);
+      continue;
+    }
+    let total = 0;
+    for (const chunk of chunks) total += chunk.length;
+    const merged = new Uint8Array(total);
+    let offset = 0;
+    for (const chunk of chunks) {
+      merged.set(chunk, offset);
+      offset += chunk.length;
+    }
+    void tab.output(merged);
+  }
+  if (pendingTermChunks.size === 0 && pendingTermTimer !== null) {
+    window.clearTimeout(pendingTermTimer);
+    pendingTermTimer = null;
+  }
+}
+
+function queueTerminalBytes(sessionId: string, data: Uint8Array): void {
+  if (!data.length) return;
+  const chunks = pendingTermChunks.get(sessionId);
+  if (chunks) chunks.push(data);
+  else pendingTermChunks.set(sessionId, [data]);
+  const total = (pendingTermBytes.get(sessionId) ?? 0) + data.length;
+  pendingTermBytes.set(sessionId, total);
+  if (total >= 512 * 1024) {
+    flushPendingTerminal(sessionId);
+    return;
+  }
+  if (pendingTermTimer === null) {
+    pendingTermTimer = window.setTimeout(() => {
+      pendingTermTimer = null;
+      flushPendingTerminal();
+    }, 12);
+  }
+}
+
 function handleWsEvent(msg: Record<string, unknown>): void {
   const type = String(msg.type || '');
   if (type === 'term:data' && typeof msg.sessionId === 'string' && typeof msg.data === 'string') {
+    // 兼容旧版文本事件；新版终端字节走上面的二进制帧并直接合并写入。
+    flushPendingTerminal(msg.sessionId);
     const tab = tabs.get(msg.sessionId);
     if (tab && !tab.closed) void tab.output(decodeTerminalBytes(msg.data));
   } else if ((type === 'term:closed' || type === 'session:closed') && typeof msg.sessionId === 'string') {
+    flushPendingTerminal(msg.sessionId);
     markClosed(msg.sessionId);
+  } else if (type === 'term:lagged') {
+    flushPendingTerminal();
+    const dropped = Number(msg.dropped ?? 0);
+    showToast(`终端输出积压，已重置连接（可能丢失 ${dropped} 个分块），请核对当前画面`, 'error');
+    const warning = new TextEncoder().encode('\r\n\x1b[31m[终端输出积压，连接已重置，部分输出可能丢失]\x1b[0m\r\n');
+    for (const tab of tabs.values()) {
+      if (!tab.closed) void tab.output(warning);
+    }
   } else if (type === 'session:opened' && msg.session && typeof msg.session === 'object') {
     const info = msg.session as ConnectInfo & { hostId?: string };
     if (info.hostId && cancelledHostIds.has(info.hostId)) {
@@ -517,7 +581,7 @@ function handleWsEvent(msg: Record<string, unknown>): void {
     const tab = tabs.get(msg.sessionId);
     if (!tab || tab.closed) return;
     tab.metrics = msg.metrics as ServerMetrics;
-    if (acceptLiveMetrics(msg.sessionId, activeId, tab.closed)) showMetricsFor(tab);
+    if (currentView === 'monitor' && acceptLiveMetrics(msg.sessionId, activeId, tab.closed)) showMetricsFor(tab);
   } else if (type === 'catalog:changed') {
     void refreshLive(String(msg.kind || 'disk'));
   } else if (type === 'transfer:progress') {
@@ -742,13 +806,34 @@ async function refreshLive(kind: string): Promise<void> {
   if (kind === 'snippets' || kind === 'disk') {
     void renderQuickOpsBar();
   }
-  if (kind === 'history' || kind === 'disk') await monCtrl.refreshHistory();
+  if (kind === 'history' || kind === 'disk') {
+    const opsMenu = document.getElementById('nav-ops-menu');
+    if (kind === 'disk' || (opsMenu && !opsMenu.classList.contains('hidden'))) {
+      await monCtrl.refreshHistory();
+    }
+  }
   if (kind === 'settings' || kind === 'disk') await applySettings();
   if (kind === 'tunnels' || kind === 'disk') monCtrl.refreshTunnelsIfOpen();
   if (kind === 'hosts' || kind === 'disk' || kind === '') await treeCtrl.refresh();
 }
 
-const ws = connectWs(handleWsEvent, () => { void refreshLive('disk'); });
+const ws = connectWs(
+  handleWsEvent,
+  () => {
+    void refreshLive('disk');
+    syncMetricsWatch();
+  },
+  queueTerminalBytes,
+);
+
+/** 只有当前停留在监控页且选中的是 SSH 标签时，才让后端开始远端采样。 */
+function syncMetricsWatch(): void {
+  const tab = activeId ? tabs.get(activeId) : undefined;
+  const shouldWatch = currentView === 'monitor' && tab && !tab.closed && tab.info.kind === 'ssh' ? activeId : null;
+  if (ws.readyState === WebSocket.OPEN) {
+    ws.send(JSON.stringify({ type: 'metrics:watch', sessionId: shouldWatch }));
+  }
+}
 
 function tabModels(): BroadcastTab[] {
   return Array.from(tabs.entries()).map(([id, tab]) => ({
@@ -1173,6 +1258,7 @@ function switchView(view: ViewMode): void {
     showMetricsFor(tab);
   }
   updateSessionContext();
+  syncMetricsWatch();
 }
 
 function showMetricsFor(tab: TabState | undefined): void {
@@ -1194,6 +1280,7 @@ function markClosed(sessionId: string): void {
     showMetricsFor(tab);
     sftpCtrl.syncSession();
     updateSessionContext();
+    syncMetricsWatch();
   }
   renderTabs();
 }
@@ -1284,6 +1371,7 @@ function selectTab(sessionId: string | null): void {
     renderTabs();
     sftpCtrl.syncSession();
     updateSessionContext();
+    syncMetricsWatch();
     return;
   }
 
@@ -1324,6 +1412,7 @@ function selectTab(sessionId: string | null): void {
     sftpCtrl.syncSession();
   }
   updateSessionContext();
+  syncMetricsWatch();
 }
 
 function cycleTab(direction: 'next' | 'prev'): void {
@@ -1454,6 +1543,8 @@ async function disposeTab(sessionId: string, selectFallback: boolean): Promise<v
     // 会话可能已经在服务端断开。
   }
   tab.dataSub.dispose();
+  pendingTermChunks.delete(sessionId);
+  pendingTermBytes.delete(sessionId);
   tab.term.dispose();
   tab.slot.remove();
   tabs.delete(sessionId);
@@ -1478,6 +1569,7 @@ async function disposeTab(sessionId: string, selectFallback: boolean): Promise<v
   } else {
     renderTabs();
   }
+  syncMetricsWatch();
 }
 
 async function closeTab(sessionId: string): Promise<void> {
@@ -2281,8 +2373,10 @@ async function cycleMcpPolicy(): Promise<void> {
 
 async function applySettings(): Promise<void> {
   const s = await webApi.getSettings();
+  const nextFontFamily = s.fontFamily || '';
+  const fontChanged = s.fontSize !== fontSize || nextFontFamily !== fontFamily;
   fontSize = s.fontSize;
-  fontFamily = s.fontFamily || '';
+  fontFamily = nextFontFamily;
   document.documentElement.setAttribute('data-theme', s.theme);
   syncThemeToggle();
   applyTermTheme();
@@ -2311,13 +2405,16 @@ async function applySettings(): Promise<void> {
   }
   if (policySel) policySel.value = currentMcpPolicy;
   if (dangerChk) dangerChk.checked = s.mcpBlockDangerous !== false;
-  const resolvedFont = currentTermFont();
-  for (const tab of tabs.values()) {
-    tab.term.options.fontSize = fontSize;
-    tab.term.options.fontFamily = resolvedFont;
+  // 只有字体相关设置真正变化才重设所有终端尺寸，避免主题/下载目录等变更触发无意义 resize 风暴。
+  if (fontChanged) {
+    const resolvedFont = currentTermFont();
+    for (const tab of tabs.values()) {
+      tab.term.options.fontSize = fontSize;
+      tab.term.options.fontFamily = resolvedFont;
+      tab.lastResize = null;
+    }
+    fitVisibleTabs();
   }
-  for (const tab of tabs.values()) tab.lastResize = null;
-  fitVisibleTabs();
 }
 
 function mcpConfigs(url: string, token: string): { cursor: string; claude: string; codex: string } {
