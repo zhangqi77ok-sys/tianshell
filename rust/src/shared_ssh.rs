@@ -10,12 +10,14 @@
 
 use bytes::Bytes;
 use ssh2::Session;
+use std::collections::{HashMap, VecDeque};
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::broadcast;
+use crate::util::lock;
 
 mod shell;
 pub use shell::PtySsh;
@@ -31,12 +33,105 @@ enum PtyMsg {
 #[derive(Debug, Clone)]
 pub enum HubEvent {
     Text(String),
-    Term { session_id: Arc<str>, data: Bytes },
+    Term { seq: u64, session_id: Arc<str>, data: Bytes },
 }
 
 impl HubEvent {
     pub fn text(value: impl Into<String>) -> Self {
         Self::Text(value.into())
+    }
+}
+
+/// 每个会话保留的有界原始输出，用于新连接回放和 WebSocket 积压后的精确重同步。
+pub(crate) struct ReplaySnapshot {
+    pub bytes: Vec<u8>,
+    pub last_seq: u64,
+    pub truncated: bool,
+}
+
+#[derive(Default)]
+struct ReplayBuffer {
+    chunks: VecDeque<Bytes>,
+    len: usize,
+    last_seq: u64,
+    truncated: bool,
+}
+
+#[derive(Default)]
+struct ReplayStore {
+    next_seq: u64,
+    sessions: HashMap<String, ReplayBuffer>,
+}
+
+/// 统一的事件总线：给每条终端输出分配递增序号、同步更新回放缓冲，再广播给订阅者。
+/// 回放缓冲在广播之前更新，因此任何已广播事件都能在回放中精确找到对应字节。
+pub struct EventBus {
+    tx: broadcast::Sender<HubEvent>,
+    replay: Mutex<ReplayStore>,
+}
+
+impl EventBus {
+    pub fn new(capacity: usize) -> Arc<Self> {
+        let (tx, _) = broadcast::channel(capacity);
+        Arc::new(Self { tx, replay: Mutex::new(ReplayStore::default()) })
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<HubEvent> {
+        self.tx.subscribe()
+    }
+
+    pub fn send_text(&self, text: String) {
+        let _ = self.tx.send(HubEvent::Text(text));
+    }
+
+    pub fn send_term(&self, session_id: &str, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        let data = Bytes::copy_from_slice(bytes);
+        let seq = {
+            let mut store = lock(&self.replay);
+            store.next_seq = store.next_seq.wrapping_add(1);
+            let seq = store.next_seq;
+            let entry = store.sessions.entry(session_id.to_string()).or_default();
+            let mut chunk = data.clone();
+            if chunk.len() > MAX_REPLAY_BYTES {
+                chunk = chunk.slice(chunk.len() - MAX_REPLAY_BYTES..);
+                entry.truncated = true;
+            }
+            entry.len += chunk.len();
+            entry.chunks.push_back(chunk);
+            while entry.len > MAX_REPLAY_BYTES {
+                let Some(front) = entry.chunks.pop_front() else { break };
+                entry.len = entry.len.saturating_sub(front.len());
+                entry.truncated = true;
+            }
+            entry.last_seq = seq;
+            seq
+        };
+        send_when_room(
+            &self.tx,
+            HubEvent::Term { seq, session_id: Arc::from(session_id), data },
+            EVENT_BUS_CAPACITY,
+        );
+    }
+
+    pub(crate) fn replay_session(&self, session_id: &str) -> Option<ReplaySnapshot> {
+        let store = lock(&self.replay);
+        let buffer = store.sessions.get(session_id)?;
+        let mut bytes = Vec::with_capacity(buffer.len);
+        for chunk in &buffer.chunks {
+            bytes.extend_from_slice(chunk);
+        }
+        Some(ReplaySnapshot {
+            bytes,
+            last_seq: buffer.last_seq,
+            truncated: buffer.truncated,
+        })
+    }
+
+    pub(crate) fn forget_session(&self, session_id: &str) {
+        lock(&self.replay).sessions.remove(session_id);
     }
 }
 
@@ -132,6 +227,8 @@ pub(crate) fn bus_is_congested(queued: usize, capacity: usize) -> bool {
     queued >= limit
 }
 
+const MAX_REPLAY_BYTES: usize = 2 * 1024 * 1024;
+
 fn send_when_room(events: &broadcast::Sender<HubEvent>, payload: HubEvent, capacity: usize) {
     let mut spins = 0;
     while bus_is_congested(events.len(), capacity) {
@@ -144,15 +241,8 @@ fn send_when_room(events: &broadcast::Sender<HubEvent>, payload: HubEvent, capac
     let _ = events.send(payload);
 }
 
-pub(crate) fn emit_data(events: &broadcast::Sender<HubEvent>, session_id: &str, bytes: &[u8]) {
-    if bytes.is_empty() {
-        return;
-    }
-    let payload = HubEvent::Term {
-        session_id: Arc::from(session_id),
-        data: Bytes::copy_from_slice(bytes),
-    };
-    send_when_room(events, payload, EVENT_BUS_CAPACITY);
+pub(crate) fn emit_data(events: &EventBus, session_id: &str, bytes: &[u8]) {
+    events.send_term(session_id, bytes);
 }
 
 trait ShellIo {

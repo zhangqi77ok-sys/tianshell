@@ -1542,6 +1542,11 @@ export class HostTreeController {
       this.applySelection([], null);
     });
     tree?.addEventListener('keydown', (e: KeyboardEvent) => {
+      if (this.filterTimer !== null) {
+        window.clearTimeout(this.filterTimer);
+        this.filterTimer = null;
+        this.render();
+      }
       if (e.key === 'Escape') {
         if (this.selectedHostIds.size > 0) {
           e.preventDefault();

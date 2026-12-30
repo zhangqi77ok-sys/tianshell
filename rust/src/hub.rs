@@ -13,7 +13,7 @@ use crate::history::{CommandHistory, HistoryDraft};
 use crate::monitor::{poll_probe, ProbeHistory, PROBE_COMMAND};
 use crate::pty::LocalShellSession;
 use crate::screen::{note_cd, parse_end_marker, transcript_before_marker, LineAssembler, Screen, ShellKind};
-use crate::shared_ssh::{emit_data, HubEvent, PtySsh, SideSsh};
+use crate::shared_ssh::{emit_data, EventBus, HubEvent, PtySsh, SideSsh};
 use crate::ssh::{connect_chain, exec_command, truncate_output};
 use crate::util::lock;
 use crate::store::HostStore;
@@ -240,21 +240,67 @@ pub struct JobView {
     pub waiting_for_input: Option<String>,
 }
 
+pub(crate) struct MetricsWatch {
+    inner: Mutex<HashMap<String, String>>,
+    changed: std::sync::Condvar,
+}
+
+impl MetricsWatch {
+    fn new() -> Self {
+        Self { inner: Mutex::new(HashMap::new()), changed: std::sync::Condvar::new() }
+    }
+
+    fn is_watched(&self, session_id: &str) -> bool {
+        lock(&self.inner).values().any(|watched| watched == session_id)
+    }
+
+    fn set(&self, connection_id: &str, session_id: Option<&str>) {
+        let mut inner = lock(&self.inner);
+        match session_id {
+            Some(session_id) => {
+                inner.insert(connection_id.to_string(), session_id.to_string());
+            }
+            None => {
+                inner.remove(connection_id);
+            }
+        }
+        self.changed.notify_all();
+    }
+
+    fn clear(&self, connection_id: &str) {
+        if lock(&self.inner).remove(connection_id).is_some() {
+            self.changed.notify_all();
+        }
+    }
+
+    fn notify_all(&self) {
+        self.changed.notify_all();
+    }
+
+    /// 最多等待 `timeout`，期间任何 watch 变更都会提前唤醒。
+    fn wait_timeout(&self, timeout: Duration) {
+        let guard = lock(&self.inner);
+        let _ = self.changed.wait_timeout(guard, timeout);
+    }
+}
+
 pub struct SessionHub {
     tabs: Mutex<HashMap<String, Tab>>,
     screens: Arc<Mutex<HashMap<String, Arc<Mutex<TabMind>>>>>,
     job_index: Arc<Mutex<BoundedMap<String>>>,
     finished: Arc<Mutex<BoundedMap<JobView>>>,
     history: Arc<Mutex<Option<Arc<CommandHistory>>>>,
-    events: broadcast::Sender<HubEvent>,
+    events: Arc<EventBus>,
     interval: Arc<AtomicU64>,
-    /// 当前正在监控页查看的 SSH 会话；只有该会话的指标线程才会发起远端探测。
-    metrics_watch: Arc<Mutex<Option<String>>>,
+    /// 按 WebSocket 连接记录当前正在监控页查看的 SSH 会话，支持多窗口同时采样。
+    metrics_watch: Arc<MetricsWatch>,
+    /// 最近一次通过本进程广播的 catalog 类别时间，用于抑制文件监视器对自身写盘的回声。
+    catalog_events: Mutex<HashMap<String, Instant>>,
 }
 
 impl SessionHub {
     pub fn new(interval_ms: u64) -> Arc<Self> {
-        let (events, _) = broadcast::channel::<HubEvent>(crate::shared_ssh::EVENT_BUS_CAPACITY);
+        let events = EventBus::new(crate::shared_ssh::EVENT_BUS_CAPACITY);
         let screens = Arc::new(Mutex::new(HashMap::new()));
         let history = Arc::new(Mutex::new(None));
         let finished = Arc::new(Mutex::new(BoundedMap::new(MAX_FINISHED_JOBS)));
@@ -267,7 +313,8 @@ impl SessionHub {
             history,
             events,
             interval: Arc::new(AtomicU64::new(interval_ms.clamp(1000, 10_000))),
-            metrics_watch: Arc::new(Mutex::new(None)),
+            metrics_watch: Arc::new(MetricsWatch::new()),
+            catalog_events: Mutex::new(HashMap::new()),
         });
         // 回放线程不能持有永久发送端，否则最后一个工作台关闭后仍会阻塞。
         let weak = Arc::downgrade(&hub);
@@ -302,8 +349,31 @@ impl SessionHub {
         self.events.subscribe()
     }
 
+    pub(crate) fn replay_session(&self, session_id: &str) -> Option<crate::shared_ssh::ReplaySnapshot> {
+        self.events.replay_session(session_id)
+    }
+
     pub fn broadcast(&self, event: Value) {
-        let _ = self.events.send(HubEvent::text(event.to_string()));
+        if event.get("type").and_then(Value::as_str) == Some("catalog:changed") {
+            if let Some(kind) = event.get("kind").and_then(Value::as_str) {
+                lock(&self.catalog_events).insert(kind.to_string(), Instant::now());
+            }
+        }
+        self.events.send_text(event.to_string());
+    }
+
+    pub fn catalog_event_recent(&self, kind: &str, window: Duration) -> bool {
+        lock(&self.catalog_events)
+            .get(kind)
+            .is_some_and(|at| at.elapsed() < window)
+    }
+
+    pub(crate) fn set_metrics_watch(&self, connection_id: &str, session_id: Option<&str>) {
+        self.metrics_watch.set(connection_id, session_id);
+    }
+
+    pub(crate) fn clear_metrics_watch(&self, connection_id: &str) {
+        self.metrics_watch.clear(connection_id);
     }
 
     pub fn list_sessions(&self) -> Vec<ConnectInfo> {
@@ -342,7 +412,7 @@ impl SessionHub {
                     Err(_) => break,
                 }
             }
-            let _ = events.send(HubEvent::text(json!({"type": "term:closed", "sessionId": id_reader}).to_string()));
+            events.send_text(json!({"type": "term:closed", "sessionId": id_reader}).to_string());
         });
         let info = ConnectInfo {
             session_id: id.clone(),
@@ -460,6 +530,8 @@ impl SessionHub {
         let tab = lock(&self.tabs).remove(session_id);
         let Some(tab) = tab else { return false };
         self.broadcast(json!({"type": "session:closed", "sessionId": session_id}));
+        self.events.forget_session(session_id);
+        self.metrics_watch.notify_all();
         let mut unfinished = None;
         let removed = lock(&self.screens).remove(session_id);
         if let Some(mind) = removed {
@@ -500,6 +572,21 @@ impl SessionHub {
 
     pub fn dispatch(&self, raw: &str) {
         let Ok(msg) = serde_json::from_str::<Value>(raw) else { return };
+        self.dispatch_value(msg);
+    }
+
+    /// 带连接标识的入口：metrics:watch 按连接记录，避免多个窗口互相覆盖。
+    pub(crate) fn dispatch_connection(&self, connection_id: &str, raw: &str) {
+        let Ok(msg) = serde_json::from_str::<Value>(raw) else { return };
+        if msg.get("type").and_then(Value::as_str) == Some("metrics:watch") {
+            let next = msg.get("sessionId").and_then(Value::as_str);
+            self.set_metrics_watch(connection_id, next);
+            return;
+        }
+        self.dispatch_value(msg);
+    }
+
+    fn dispatch_value(&self, msg: Value) {
         let kind = msg.get("type").and_then(|v| v.as_str()).unwrap_or("");
         match kind {
             "term:input" => {
@@ -525,10 +612,6 @@ impl SessionHub {
                         Err(err) => eprintln!("{err}"),
                     }
                 }
-            }
-            "metrics:watch" => {
-                let next = msg.get("sessionId").and_then(|v| v.as_str()).map(str::to_string);
-                *lock(&self.metrics_watch) = next;
             }
             _ => {}
         }
@@ -1051,15 +1134,13 @@ fn snapshot(session_id: &str, mind: &TabMind) -> Option<JobView> {
 
 fn hub_notify_lagged(weak: &std::sync::Weak<SessionHub>, dropped: u64) {
     if let Some(hub) = weak.upgrade() {
-        let _ = hub
-            .events
-            .send(HubEvent::text(json!({"type": "term:lagged", "dropped": dropped}).to_string()));
+        hub.events.send_text(json!({"type": "term:lagged", "dropped": dropped}).to_string());
     }
 }
 
 fn apply_terminal_output(event: &HubEvent, hub: &SessionHub) {
     match event {
-        HubEvent::Term { session_id, data } => ingest_terminal_bytes(session_id, data, hub),
+        HubEvent::Term { session_id, data, .. } => ingest_terminal_bytes(session_id, data, hub),
         HubEvent::Text(raw) => {
             let Ok(msg) = serde_json::from_str::<Value>(raw) else { return };
             let Some(session_id) = msg.get("sessionId").and_then(Value::as_str) else { return };
@@ -1095,7 +1176,7 @@ fn ingest_terminal_bytes(session_id: &str, bytes: &[u8], hub: &SessionHub) {
     if let Some(finish) = finish {
         if let Some(history) = lock(&hub.history).clone() {
             history.finish(&finish.id, finish.exit_code, finish.cwd, finish.ok);
-            let _ = hub.events.send(HubEvent::text(json!({"type": "catalog:changed", "kind": "history"}).to_string()));
+            hub.broadcast(json!({"type": "catalog:changed", "kind": "history"}));
         }
     }
 }
@@ -1382,13 +1463,18 @@ fn observe_job_scans_marker_incrementally_across_single_byte_chunks() {
 }
 
 #[test]
-fn metrics_watch_only_tracks_last_requested_session() {
+fn metrics_watch_is_tracked_per_connection_for_multiple_windows() {
     let hub = SessionHub::new(1000);
-    assert!(lock(&hub.metrics_watch).is_none());
-    hub.dispatch(r#"{"type":"metrics:watch","sessionId":"s1"}"#);
-    assert_eq!(lock(&hub.metrics_watch).as_deref(), Some("s1"));
-    hub.dispatch(r#"{"type":"metrics:watch","sessionId":null}"#);
-    assert!(lock(&hub.metrics_watch).is_none());
+    assert!(!hub.metrics_watch.is_watched("s1"));
+    hub.dispatch_connection("conn-a", r#"{"type":"metrics:watch","sessionId":"s1"}"#);
+    hub.dispatch_connection("conn-b", r#"{"type":"metrics:watch","sessionId":"s2"}"#);
+    assert!(hub.metrics_watch.is_watched("s1"));
+    assert!(hub.metrics_watch.is_watched("s2"));
+    hub.dispatch_connection("conn-a", r#"{"type":"metrics:watch","sessionId":null}"#);
+    assert!(!hub.metrics_watch.is_watched("s1"));
+    assert!(hub.metrics_watch.is_watched("s2"), "窗口 A 离开监控页不能停掉窗口 B 的采样");
+    hub.clear_metrics_watch("conn-b");
+    assert!(!hub.metrics_watch.is_watched("s2"));
 }
 
 #[test]

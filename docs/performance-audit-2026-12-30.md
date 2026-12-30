@@ -451,3 +451,17 @@ async function refreshLive(kind: string): Promise<void> {
 
 - 本机：`npm test`（54/54）、`npm run typecheck`、`npm run build`、`cargo check --locked --lib --bins --tests` 通过；`cargo test --locked --lib` 除 4 个依赖 ConPTY 的 hub 本地终端测试受当前自动化会话 `HRESULT -2147024890` 环境限制外全部通过（含新增 Screen 增量扫描/历史批量落盘/二进制帧/ETag 测试）。
 - 发布前由 GitHub Actions Windows 运行器执行完整 `npm ci → npm test → typecheck → build → git diff ui/ → cargo test --locked → NSIS 打包 → 便携包校验`。
+
+---
+
+## 10. v0.0.5 二次复审修复（2026-12-30）
+
+针对 v0.0.4 复查发现的显性缺陷完成修复：
+
+- **历史多实例冲突**：写入线程遇到 `Snapshot` 冲突时重新加载磁盘记录并按 `id` 合并后重试，不再永久失败；`flush()` 返回 `Result` 并在退出前调用；运行期写盘错误通过 `history:error` WebSocket 事件提示界面；写入线程失败后按 500ms 退避自动重试。
+- **终端积压/重连精确恢复**：新增 `EventBus`，在广播前为每个会话保存最多 2MB 原始输出及全连接序号水位；WebSocket 建连或 `Lagged` 时发送 `term:sync` + `term:reset` + 原始字节回放，客户端用 `TerminalOutputWriter.reset()` 清空 xterm 与跨包解析状态后重放，并按序号水位去重，不再依赖断开重连或留下缺字节画面。
+- **多窗口监控**：监控观看状态从全局单值改为按 WebSocket 连接记录（`MetricsWatch` + `Condvar`），多个窗口同时查看不同 SSH 会话互不覆盖；未查看时阻塞等待，不再每 100ms 唤醒探测。
+- **WebSocket 合并与输入**：终端帧合并改为自首块起固定 8ms 截止时间；连接输入交回 `spawn_blocking`，断开时由输入任务自行清理监控订阅，不再同步 `join` 阻塞网络任务。
+- **目录监视回声**：恢复对 `command-history.json` 的外部变更监视，并通过 `catalog_event_recent()` 抑制本进程刚广播过的同类变更，保存后不再二次刷新。
+- **其他**：静态资源先匹配 ETag 再构造正文，304 零正文复制；`Screen::text()` 直接引用裁剪后的字符切片，去掉每行双份字符串分配；主机搜索防抖期间先刷新可见列表；NSIS 默认版本同步为 `0.0.5`。
+- **验证**：前端 `npm test` 55/55、`typecheck`、`build` 通过；Rust `cargo test --locked --lib` 169 通过、4 个为本机无 ConPTY 环境限制（与基线一致）；新增历史双实例合并、EventBus 回放截断、多连接监控水位、ETag 匹配与 `TerminalOutputWriter.reset()` 测试。

@@ -560,10 +560,31 @@ function handleWsEvent(msg: Record<string, unknown>): void {
   } else if (type === 'term:lagged') {
     flushPendingTerminal();
     const dropped = Number(msg.dropped ?? 0);
-    showToast(`终端输出积压，已重置连接（可能丢失 ${dropped} 个分块），请核对当前画面`, 'error');
-    const warning = new TextEncoder().encode('\r\n\x1b[31m[终端输出积压，连接已重置，部分输出可能丢失]\x1b[0m\r\n');
-    for (const tab of tabs.values()) {
-      if (!tab.closed) void tab.output(warning);
+    if (msg.resynced === true) {
+      showToast(`终端输出积压，已自动重同步（跳过 ${dropped} 个分块）`);
+    } else {
+      showToast(`终端输出积压，已重置连接（可能丢失 ${dropped} 个分块），请核对当前画面`, 'error');
+      const warning = new TextEncoder().encode('\r\n\x1b[31m[终端输出积压，连接已重置，部分输出可能丢失]\x1b[0m\r\n');
+      for (const tab of tabs.values()) {
+        if (!tab.closed) void tab.output(warning);
+      }
+    }
+  } else if (type === 'term:reset' && typeof msg.sessionId === 'string') {
+    flushPendingTerminal(msg.sessionId);
+    const tab = tabs.get(msg.sessionId);
+    if (tab && !tab.closed) {
+      void tab.output.reset();
+      if (msg.truncated === true) {
+        void tab.output(new TextEncoder().encode('\r\n\x1b[33m[输出历史超过 2MB，以下为最近部分]\x1b[0m\r\n'));
+      }
+    }
+  } else if (type === 'term:sync' && Array.isArray(msg.activeSessionIds)) {
+    const active = new Set(msg.activeSessionIds.filter((id): id is string => typeof id === 'string'));
+    for (const [id, tab] of Array.from(tabs.entries())) {
+      if (!tab.closed && !active.has(id)) {
+        flushPendingTerminal(id);
+        markClosed(id);
+      }
     }
   } else if (type === 'session:opened' && msg.session && typeof msg.session === 'object') {
     const info = msg.session as ConnectInfo & { hostId?: string };
@@ -584,6 +605,8 @@ function handleWsEvent(msg: Record<string, unknown>): void {
     if (currentView === 'monitor' && acceptLiveMetrics(msg.sessionId, activeId, tab.closed)) showMetricsFor(tab);
   } else if (type === 'catalog:changed') {
     void refreshLive(String(msg.kind || 'disk'));
+  } else if (type === 'history:error' && typeof msg.message === 'string') {
+    showToast(`命令历史保存失败：${msg.message}`, 'error');
   } else if (type === 'transfer:progress') {
     sftpCtrl.onTransferProgress(msg.task as TransferTask);
   } else if (type === 'update:state' && msg.state && typeof msg.state === 'object') {
@@ -1545,6 +1568,10 @@ async function disposeTab(sessionId: string, selectFallback: boolean): Promise<v
   tab.dataSub.dispose();
   pendingTermChunks.delete(sessionId);
   pendingTermBytes.delete(sessionId);
+  if (pendingTermChunks.size === 0 && pendingTermTimer !== null) {
+    window.clearTimeout(pendingTermTimer);
+    pendingTermTimer = null;
+  }
   tab.term.dispose();
   tab.slot.remove();
   tabs.delete(sessionId);

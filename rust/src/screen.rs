@@ -134,49 +134,59 @@ impl Screen {
     }
 
     pub fn text(&self, max_chars: usize) -> (String, bool) {
-        let line_text = |line: &[char]| -> String {
-            let raw: String = line.iter().collect();
-            raw.trim_end().to_string()
+        let trimmed_len = |line: &[char]| -> usize {
+            line.iter().rposition(|ch| !ch.is_whitespace()).map_or(0, |index| index + 1)
+        };
+        let push_line = |out: &mut String, line: &[char]| {
+            let end = trimmed_len(line);
+            out.extend(line[..end].iter().copied());
         };
         if max_chars == 0 {
-            let joined = self
-                .lines
-                .iter()
-                .map(|line| line_text(line))
-                .collect::<Vec<_>>()
-                .join("\n");
+            let mut joined = String::new();
+            for (index, line) in self.lines.iter().enumerate() {
+                if index > 0 {
+                    joined.push('\n');
+                }
+                push_line(&mut joined, line);
+            }
             return (joined, false);
         }
 
-        // 逆序检查：从最后一行往前累加，在读取近期屏幕时避免将 400 行全部拼装后再丢弃
-        let mut needed_lines: Vec<String> = Vec::new();
+        // 逆序检查：直接引用每行裁剪后的字符切片，读取近期屏幕时不复制整行字符串。
+        let mut needed_lines: Vec<&[char]> = Vec::new();
         let mut char_count = 0;
         let mut hit_limit = false;
 
         for line in self.lines.iter().rev() {
-            let trimmed = line_text(line);
-            let len = trimmed.chars().count();
+            let len = trimmed_len(line);
             let extra = if needed_lines.is_empty() { len } else { len + 1 };
             if char_count + extra > max_chars {
                 hit_limit = true;
                 break;
             }
             char_count += extra;
-            needed_lines.push(trimmed);
+            needed_lines.push(&line[..len]);
         }
 
         if !hit_limit {
-            needed_lines.reverse();
-            return (needed_lines.join("\n"), false);
+            let mut joined = String::with_capacity(char_count);
+            for (index, line) in needed_lines.iter().rev().enumerate() {
+                if index > 0 {
+                    joined.push('\n');
+                }
+                joined.extend(line.iter().copied());
+            }
+            return (joined, false);
         }
 
         // 超过上限时，做精确到字符的尾部截取
-        let joined = self
-            .lines
-            .iter()
-            .map(|line| line_text(line))
-            .collect::<Vec<_>>()
-            .join("\n");
+        let mut joined = String::new();
+        for (index, line) in self.lines.iter().enumerate() {
+            if index > 0 {
+                joined.push('\n');
+            }
+            push_line(&mut joined, line);
+        }
         let count = joined.chars().count();
         if count <= max_chars {
             return (joined, false);

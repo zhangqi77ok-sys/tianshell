@@ -36,35 +36,39 @@ pub(super) fn sample_probe(ssh: &SideSsh, probes: &Mutex<Option<ProbeHistory>>) 
 pub(super) fn metrics_loop(
     ssh: SideSsh,
     probes: Arc<Mutex<Option<ProbeHistory>>>,
-    events: broadcast::Sender<HubEvent>,
+    events: Arc<EventBus>,
     stop: Arc<AtomicBool>,
     interval: Arc<AtomicU64>,
     session_id: String,
-    watch: Arc<Mutex<Option<String>>>,
+    watch: Arc<MetricsWatch>,
 ) {
-    let mut was_watched = false;
-    let mut next_due = Instant::now();
-    // 100ms 步进既能快速响应标签关闭，也能在用户切到监控页时立即开始采样；
-    // 未在监控页查看的 SSH 标签完全不做远端 exec 探测。
+    let mut next_due: Option<Instant> = None;
+    // 未被监控页查看时阻塞等待 watch 变化，不产生定时唤醒或远端探测；被查看时也只在采样间隔到期后执行。
     while !stop.load(Ordering::Relaxed) {
-        let watched = lock(&watch).as_deref() == Some(session_id.as_str());
-        if watched {
-            if !was_watched {
-                next_due = Instant::now();
-            }
-            if Instant::now() >= next_due {
+        if watch.is_watched(&session_id) {
+            let now = Instant::now();
+            if next_due.is_none_or(|due| now >= due) {
                 if let Ok(metrics) = sample_probe(&ssh, &probes) {
                     if let Ok(value) = serde_json::to_value(&metrics) {
-                        let _ = events.send(HubEvent::text(
+                        events.send_text(
                             json!({"type": "metrics:update", "sessionId": session_id, "metrics": value}).to_string(),
-                        ));
+                        );
                     }
                 }
                 let wait = interval.load(Ordering::Relaxed).max(1000);
-                next_due = Instant::now() + Duration::from_millis(wait);
+                next_due = Some(Instant::now() + Duration::from_millis(wait));
             }
+            let wait = next_due
+                .map(|due| due.saturating_duration_since(Instant::now()))
+                .unwrap_or_else(|| Duration::from_millis(100));
+            if wait.is_zero() {
+                continue;
+            }
+            watch.wait_timeout(wait);
+        } else {
+            next_due = None;
+            // 2 秒上限只用于会话关闭等无法唤醒 Condvar 的异常路径，正常情况由 watch 变更立即唤醒。
+            watch.wait_timeout(Duration::from_secs(2));
         }
-        was_watched = watched;
-        std::thread::sleep(Duration::from_millis(100));
     }
 }

@@ -240,6 +240,35 @@ fn publish_does_not_wait_when_nobody_is_listening() {
 }
 
 #[test]
+fn event_bus_replay_tracks_sequence_and_bounds_memory() {
+    let bus = EventBus::new(8);
+    let mut rx = bus.subscribe();
+    bus.send_term("s1", b"hello");
+    bus.send_term("s2", b"world");
+    match rx.blocking_recv().unwrap() {
+        HubEvent::Term { seq, session_id, data } => {
+            assert_eq!(seq, 1);
+            assert_eq!(&*session_id, "s1");
+            assert_eq!(&*data, b"hello");
+        }
+        HubEvent::Text(_) => panic!("expected terminal event"),
+    }
+    let snapshot = bus.replay_session("s1").unwrap();
+    assert_eq!(snapshot.bytes, b"hello");
+    assert_eq!(snapshot.last_seq, 1);
+    assert!(!snapshot.truncated);
+
+    let big = vec![b'x'; MAX_REPLAY_BYTES + 16];
+    bus.send_term("s1", &big);
+    let snapshot = bus.replay_session("s1").unwrap();
+    assert_eq!(snapshot.bytes.len(), MAX_REPLAY_BYTES);
+    assert!(snapshot.truncated, "超过上限后应标记回放已截断");
+    assert!(snapshot.bytes.ends_with(&big[big.len() - 16..]));
+    bus.forget_session("s1");
+    assert!(bus.replay_session("s1").is_none());
+}
+
+#[test]
 fn side_call_with_timeout_fails_instead_of_hanging() {
     let (tx, _rx) = mpsc::sync_channel::<ActorMsg<SideJob>>(1);
     let side = SideSsh { tx };

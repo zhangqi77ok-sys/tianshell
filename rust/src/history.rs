@@ -19,7 +19,7 @@ const WRITE_DEBOUNCE: Duration = Duration::from_millis(80);
 
 enum WriterMsg {
     Dirty,
-    Flush(mpsc::Sender<()>),
+    Flush(mpsc::Sender<Result<(), String>>),
     Shutdown,
 }
 
@@ -67,6 +67,7 @@ pub struct CommandHistory {
     writer: Option<HistoryWriter>,
     entries: Arc<Mutex<Vec<HistoryEntry>>>,
     token: Mutex<String>,
+    error: Arc<Mutex<Option<String>>>,
 }
 
 impl CommandHistory {
@@ -75,22 +76,27 @@ impl CommandHistory {
             writer: None,
             entries: Arc::new(Mutex::new(Vec::new())),
             token: Mutex::new(String::new()),
+            error: Arc::new(Mutex::new(None)),
         }
     }
 
     pub fn open(path: impl Into<PathBuf>) -> Result<Self, String> {
-        let (snapshot, entries) = Snapshot::load(path.into(), true).map_err(|err| err.to_string())?;
+        let path = path.into();
+        let (snapshot, entries) = Snapshot::load(path.clone(), true).map_err(|err| err.to_string())?;
         let entries = Arc::new(Mutex::new(entries));
+        let error = Arc::new(Mutex::new(None));
         let (tx, rx) = mpsc::sync_channel::<WriterMsg>(64);
         let writer_entries = Arc::clone(&entries);
+        let writer_error = Arc::clone(&error);
         let join = std::thread::Builder::new()
             .name("command-history-writer".into())
-            .spawn(move || history_writer_loop(rx, snapshot, writer_entries))
+            .spawn(move || history_writer_loop(rx, snapshot, writer_entries, path, writer_error))
             .map_err(|err| format!("无法启动命令历史写入线程: {err}"))?;
         Ok(Self {
             writer: Some(HistoryWriter { tx, join: Mutex::new(Some(join)) }),
             entries,
             token: Mutex::new(String::new()),
+            error,
         })
     }
 
@@ -154,12 +160,21 @@ impl CommandHistory {
     }
 
     /// 等待后台线程把当前内存状态提交到磁盘（测试、退出前与显式保存接口使用）。
-    pub fn flush(&self) {
-        let Some(writer) = &self.writer else { return };
+    pub fn flush(&self) -> Result<(), String> {
+        let Some(writer) = &self.writer else { return Ok(()) };
         let (ack_tx, ack_rx) = mpsc::channel();
-        if writer.tx.send(WriterMsg::Flush(ack_tx)).is_ok() {
-            let _ = ack_rx.recv_timeout(Duration::from_secs(5));
-        }
+        writer
+            .tx
+            .send(WriterMsg::Flush(ack_tx))
+            .map_err(|_| "命令历史写入线程已结束".to_string())?;
+        ack_rx
+            .recv_timeout(Duration::from_secs(5))
+            .map_err(|_| "等待命令历史写入超时".to_string())?
+    }
+
+    /// 最近一次后台写盘失败原因；成功提交后自动清空。
+    pub fn persistence_error(&self) -> Option<String> {
+        lock(&self.error).clone()
     }
 
     pub fn search(&self, query: Option<&str>, host: Option<&str>, limit: usize) -> Vec<HistoryEntry> {
@@ -218,31 +233,49 @@ fn history_writer_loop(
     rx: Receiver<WriterMsg>,
     mut snapshot: Snapshot,
     entries: Arc<Mutex<Vec<HistoryEntry>>>,
+    path: PathBuf,
+    error_state: Arc<Mutex<Option<String>>>,
 ) {
-    let flush = |snapshot: &mut Snapshot, entries: &Arc<Mutex<Vec<HistoryEntry>>>| {
-        let copy = lock(entries).clone();
-        if let Err(err) = snapshot.commit(&copy) {
-            eprintln!("命令历史未保存，请检查数据目录。{err}");
-        }
-    };
+    let retry_delay = Duration::from_millis(500);
+    let mut dirty = false;
     let mut deadline: Option<Instant> = None;
+    let mut retry_at: Option<Instant> = None;
     loop {
-        let msg = match deadline {
-            Some(at) => {
-                let wait = at.saturating_duration_since(Instant::now());
-                match rx.recv_timeout(wait) {
-                    Ok(msg) => Some(msg),
-                    Err(RecvTimeoutError::Timeout) => {
-                        flush(&mut snapshot, &entries);
+        let wait_until = match (deadline, retry_at) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        let msg = match wait_until {
+            Some(at) => match rx.recv_timeout(at.saturating_duration_since(Instant::now())) {
+                Ok(msg) => Some(msg),
+                Err(RecvTimeoutError::Timeout) => {
+                    if dirty {
+                        match commit_history(&mut snapshot, &path, &entries) {
+                            Ok(()) => {
+                                dirty = false;
+                                deadline = None;
+                                retry_at = None;
+                                set_writer_error(&error_state, None);
+                            }
+                            Err(err) => {
+                                set_writer_error(&error_state, Some(err));
+                                deadline = None;
+                                retry_at = Some(Instant::now() + retry_delay);
+                            }
+                        }
+                    } else if retry_at.is_some() {
+                        retry_at = None;
                         deadline = None;
-                        continue;
                     }
-                    Err(RecvTimeoutError::Disconnected) => {
-                        flush(&mut snapshot, &entries);
-                        break;
-                    }
+                    continue;
                 }
-            }
+                Err(RecvTimeoutError::Disconnected) => {
+                    if dirty {
+                        let _ = commit_history(&mut snapshot, &path, &entries);
+                    }
+                    break;
+                }
+            },
             None => match rx.recv() {
                 Ok(msg) => Some(msg),
                 Err(_) => break,
@@ -250,26 +283,90 @@ fn history_writer_loop(
         };
         match msg {
             Some(WriterMsg::Dirty) => {
-                if deadline.is_none() {
+                dirty = true;
+                if deadline.is_none() && retry_at.is_none() {
                     deadline = Some(Instant::now() + WRITE_DEBOUNCE);
                 }
             }
             Some(WriterMsg::Flush(ack)) => {
-                if deadline.is_some() {
-                    flush(&mut snapshot, &entries);
-                    deadline = None;
-                }
-                let _ = ack.send(());
+                let result = if dirty || deadline.is_some() || retry_at.is_some() {
+                    match commit_history(&mut snapshot, &path, &entries) {
+                        Ok(()) => {
+                            dirty = false;
+                            deadline = None;
+                            retry_at = None;
+                            set_writer_error(&error_state, None);
+                            Ok(())
+                        }
+                        Err(err) => {
+                            set_writer_error(&error_state, Some(err.clone()));
+                            dirty = true;
+                            deadline = None;
+                            retry_at = Some(Instant::now() + retry_delay);
+                            Err(err)
+                        }
+                    }
+                } else {
+                    Ok(())
+                };
+                let _ = ack.send(result);
             }
             Some(WriterMsg::Shutdown) => {
-                if deadline.is_some() {
-                    flush(&mut snapshot, &entries);
+                if dirty || deadline.is_some() || retry_at.is_some() {
+                    match commit_history(&mut snapshot, &path, &entries) {
+                        Ok(()) => set_writer_error(&error_state, None),
+                        Err(err) => set_writer_error(&error_state, Some(err)),
+                    }
                 }
                 break;
             }
             None => break,
         }
     }
+}
+
+fn set_writer_error(state: &Mutex<Option<String>>, error: Option<String>) {
+    let mut guard = lock(state);
+    if let Some(message) = &error {
+        if guard.as_deref() != Some(message.as_str()) {
+            eprintln!("{message}");
+        }
+    }
+    *guard = error;
+}
+
+/// 正常路径只克隆内存条目后写盘，不阻塞输入线程；遇到其他实例写入造成的冲突时重新加载并合并后再提交。
+fn commit_history(
+    snapshot: &mut Snapshot,
+    path: &Path,
+    entries: &Arc<Mutex<Vec<HistoryEntry>>>,
+) -> Result<(), String> {
+    let copy = lock(entries).clone();
+    let first_err = match snapshot.commit(&copy) {
+        Ok(()) => return Ok(()),
+        Err(err) => err,
+    };
+    let (mut latest, disk_entries) = Snapshot::load::<Vec<HistoryEntry>>(path.to_path_buf(), true)
+        .map_err(|load_err| format!("命令历史未保存，请检查数据目录。{first_err}（重载失败：{load_err}）"))?;
+    let mut memory = lock(entries);
+    let mut merged = disk_entries;
+    for entry in memory.iter() {
+        if let Some(existing) = merged.iter_mut().find(|item| item.id == entry.id) {
+            *existing = entry.clone();
+        } else {
+            merged.push(entry.clone());
+        }
+    }
+    if merged.len() > MAX_ENTRIES {
+        let extra = merged.len() - MAX_ENTRIES;
+        merged.drain(..extra);
+    }
+    latest
+        .commit(&merged)
+        .map_err(|err| format!("命令历史未保存，请检查数据目录。{err}"))?;
+    *memory = merged;
+    *snapshot = latest;
+    Ok(())
 }
 
 fn truncate_chars(text: &str, max: usize) -> String {
@@ -357,7 +454,7 @@ mod tests {
                 source: "interactive".into(),
             });
         }
-        history.flush();
+        history.flush().unwrap();
         let raw = fs::read_to_string(&path).unwrap();
         assert!(raw.contains("echo batch-99"), "后台线程应在 flush 后提交全部记录");
         drop(history);
@@ -366,5 +463,39 @@ mod tests {
         let recent = reloaded.search(Some("batch-99"), None, 5);
         assert_eq!(recent.len(), 1);
         assert_eq!(recent[0].exit_code, Some(0));
+    }
+
+    #[test]
+    fn concurrent_instances_merge_history_instead_of_failing_forever() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("command-history.json");
+        let first = CommandHistory::open(&path).unwrap();
+        let second = CommandHistory::open(&path).unwrap();
+        let draft = |command: &str| HistoryDraft {
+            host_id: None,
+            alias: None,
+            session_kind: "local".into(),
+            session_id: None,
+            command: command.into(),
+            cwd: None,
+            exit_code: Some(0),
+            ok: Some(true),
+            source: "test".into(),
+        };
+        first.record(draft("echo from-first")).unwrap();
+        first.flush().unwrap();
+        second.record(draft("echo from-second")).unwrap();
+        second.flush().unwrap();
+        assert_eq!(second.persistence_error(), None);
+        let merged = second.search(None, None, 10);
+        assert!(merged.iter().any(|entry| entry.command.contains("from-first")));
+        assert!(merged.iter().any(|entry| entry.command.contains("from-second")));
+        first.record(draft("echo from-first-again")).unwrap();
+        first.flush().unwrap();
+        assert_eq!(first.persistence_error(), None);
+        let raw = fs::read_to_string(&path).unwrap();
+        assert!(raw.contains("from-first"));
+        assert!(raw.contains("from-second"));
+        assert!(raw.contains("from-first-again"));
     }
 }

@@ -71,12 +71,29 @@ function matchColoredPrompt(term: Terminal) {
     expected = '';
     matched = 0;
   }
-  return { check, finishBatch };
+  return {
+    check,
+    finishBatch,
+    reset() {
+      expected = '';
+      matched = 0;
+    },
+  };
+}
+
+export interface TerminalOutputWriter {
+  (data: Uint8Array): Promise<void>;
+  /** 丢弃跨分块解析状态，供服务端重放前重置终端。 */
+  reset(): Promise<void>;
 }
 
 /** 每个 SSH 标签单独跟踪提示符，原始字节仍由 xterm 解码。 */
-export function createTerminalOutput(term: Terminal, kind: 'ssh' | 'local') {
-  if (kind === 'local') return (data: Uint8Array) => term.write(data);
+export function createTerminalOutput(term: Terminal, kind: 'ssh' | 'local'): TerminalOutputWriter {
+  if (kind === 'local') {
+    const local = ((data: Uint8Array) => term.write(data)) as TerminalOutputWriter;
+    local.reset = () => new Promise<void>(resolve => term.write('\x1bc', resolve));
+    return local;
+  }
   const decoder = new TextDecoder('latin1');
   const prompt = matchColoredPrompt(term);
   let suffix = '';
@@ -110,14 +127,25 @@ export function createTerminalOutput(term: Terminal, kind: 'ssh' | 'local') {
   }
 
   // 提示符和后续按键回显可能来自不同包，后一个包必须等前一个包处理完。
-  return (data: Uint8Array) => {
+  const write = ((data: Uint8Array) => {
     const current = pending.then(async () => {
       await writeChunk(data);
       if (pending === current) prompt.finishBatch();
     });
     pending = current;
     return current;
+  }) as TerminalOutputWriter;
+  write.reset = () => {
+    const current = pending.then(async () => {
+      suffix = '';
+      submitted = false;
+      prompt.reset();
+      await new Promise<void>(resolve => term.write('\x1bc', resolve));
+    });
+    pending = current;
+    return current;
   };
+  return write;
 }
 
 /** 新版 WebView 直接解码到字节数组，旧版按索引复制以减少迭代器开销。 */

@@ -68,6 +68,20 @@ async function replayOutput(chunks: string[], kind: 'ssh' | 'local' = 'ssh') {
 // Bash 5.2 伪终端录制。printf 不换行，↑ 后移到参数开头插入 X。
 const bashStart = '\x1b[?2004hbash-5.2$ ';
 const bashSubmit = '\r\n\x1b[?2004l\r';
+
+test('输出解析器 reset 丢弃跨包状态，重放不会继承旧后缀', async () => {
+  const term = new xterm.Terminal({ cols: 80, rows: 24 });
+  const output = createTerminalOutput(term, 'ssh');
+  try {
+    await output(Buffer.from('abc\x1b[?2004'));
+    await output.reset();
+    await output(Buffer.from(bashStart + 'ready'));
+    await new Promise<void>(resolve => term.write('', resolve));
+    assert.equal(term.buffer.active.getLine(0)?.translateToString(true), 'bash-5.2$ ready');
+  } finally {
+    term.dispose();
+  }
+});
 test('SSH 无尾换行时，历史命令行首编辑保留前一条输出且不残留旧命令', async () => {
   const command = 'printf 1234567890abcdef';
   const output = bashStart + command + bashSubmit + '1234567890abcdef' + bashStart;

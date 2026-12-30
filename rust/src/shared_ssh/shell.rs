@@ -1,13 +1,12 @@
 //! 交互终端独占 SSH 通道，只有 PTY 线程可以读写。
 
-use super::{emit_data, pty_actor_loop, HubEvent, PtyMsg, ShellIo};
+use super::{emit_data, pty_actor_loop, EventBus, PtyMsg, ShellIo};
 use serde_json::json;
 use ssh2::{Channel, Session};
 use std::io::{Read, Write};
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{self, SyncSender};
 use std::sync::Arc;
-use tokio::sync::broadcast;
 
 #[derive(Clone)]
 pub struct PtySsh {
@@ -18,7 +17,7 @@ impl PtySsh {
     pub fn spawn(
         session: Session,
         channel: Channel,
-        events: broadcast::Sender<HubEvent>,
+        events: Arc<EventBus>,
         id: String,
         stop: Arc<AtomicBool>,
     ) -> Self {
@@ -56,7 +55,7 @@ impl PtySsh {
 struct SshShell {
     session: Session,
     channel: Channel,
-    events: broadcast::Sender<HubEvent>,
+    events: Arc<EventBus>,
     id: String,
     buf: [u8; 8192],
 }
@@ -94,16 +93,14 @@ impl ShellIo for SshShell {
         }
         let _ = self.channel.close();
         let _ = self.channel.wait_close();
-        let _ = self
-            .events
-            .send(HubEvent::text(json!({"type": "term:closed", "sessionId": self.id}).to_string()));
+        self.events.send_text(json!({"type": "term:closed", "sessionId": self.id}).to_string());
     }
 }
 
 fn drain_shell(
     channel: &mut Channel,
     buf: &mut [u8],
-    events: &broadcast::Sender<HubEvent>,
+    events: &EventBus,
     id: &str,
 ) -> bool {
     // 每轮最多读取 128 KiB，持续输出时也要处理输入和关闭。

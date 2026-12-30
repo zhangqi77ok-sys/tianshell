@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -148,7 +149,7 @@ pub fn start_workbench(options: ServerOptions) -> Result<RunningServer, String> 
             settings,
             bindings,
             hub,
-            history,
+            history: history.clone(),
             token: token.clone(),
         })),
         transfers: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
@@ -161,7 +162,7 @@ pub fn start_workbench(options: ServerOptions) -> Result<RunningServer, String> 
         updater: Arc::new(UpdateManager::new(default_updates_dir())),
         stopping: Arc::new(std::sync::atomic::AtomicBool::new(false)),
     };
-    spawn_catalog_watch(state.clone());
+    spawn_catalog_watch(state.data_dir.clone(), state.hub.clone(), state.stopping.clone(), history.clone());
     let (ready_tx, ready_rx) = std::sync::mpsc::channel();
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
     let thread_state = state.clone();
@@ -216,6 +217,7 @@ pub fn start_workbench(options: ServerOptions) -> Result<RunningServer, String> 
                 let hub = thread_state.hub.clone();
                 let tunnels = thread_state.tunnels.clone();
                 let stopping = thread_state.stopping.clone();
+                let history = thread_state.history.clone();
                 let _ = axum::serve(listener, app)
                     .with_graceful_shutdown(async move {
                         let _ = shutdown_rx.await;
@@ -224,6 +226,9 @@ pub fn start_workbench(options: ServerOptions) -> Result<RunningServer, String> 
                 stopping.store(true, Ordering::Relaxed);
                 hub.close_all();
                 tunnels.stop_all();
+                if let Err(err) = history.flush() {
+                    eprintln!("命令历史在退出前保存失败：{err}");
+                }
                 if let Err(err) = remove_runtime(&data_dir, info.instance_id) {
                     eprintln!("未能清理工作台运行记录，请检查数据目录权限。{err}");
                 }
@@ -461,27 +466,51 @@ async fn favicon_svg(headers: HeaderMap) -> Response {
     ui_asset_response(&headers, "favicon.svg", "image/svg+xml")
 }
 
-/// 静态资源带 ETag 重新验证，未变化时返回 304，避免每次启动重新下载数百 KB 文本资源。
-fn ui_asset_response(headers: &HeaderMap, name: &str, content_type: &'static str) -> Response {
-    let body: Bytes = if name.ends_with(".ico") {
-        read_ui_bytes(name)
-    } else {
-        Bytes::from(read_ui(name).into_owned())
-    };
-    let etag = ui_etag(name, &body);
-    let not_modified = headers
+fn ui_etag_matches(headers: &HeaderMap, etag: &str) -> bool {
+    headers
         .get(axum::http::header::IF_NONE_MATCH)
         .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| value.split(',').any(|item| item.trim() == etag));
-    if not_modified {
+        .is_some_and(|value| {
+            value.split(',').any(|item| {
+                let item = item.trim();
+                item == "*" || item.trim_start_matches("W/") == etag
+            })
+        })
+}
+
+fn ui_not_modified(etag: String) -> Response {
+    (
+        StatusCode::NOT_MODIFIED,
+        [
+            (axum::http::header::ETAG, etag),
+            (axum::http::header::CACHE_CONTROL, "no-cache".to_string()),
+        ],
+    )
+        .into_response()
+}
+
+/// 静态资源带 ETag 重新验证，未变化时返回 304；先比对 ETag 再构造响应正文，避免 304 也复制整份脚本。
+fn ui_asset_response(headers: &HeaderMap, name: &str, content_type: &'static str) -> Response {
+    if name.ends_with(".ico") {
+        let body = read_ui_bytes(name);
+        let etag = ui_etag(name, &body);
+        if ui_etag_matches(headers, &etag) {
+            return ui_not_modified(etag);
+        }
         return (
-            StatusCode::NOT_MODIFIED,
             [
-                (axum::http::header::ETAG, etag),
+                (axum::http::header::CONTENT_TYPE, content_type.to_string()),
                 (axum::http::header::CACHE_CONTROL, "no-cache".to_string()),
+                (axum::http::header::ETAG, etag),
             ],
+            body,
         )
             .into_response();
+    }
+    let text = read_ui(name);
+    let etag = ui_etag(name, text.as_bytes());
+    if ui_etag_matches(headers, &etag) {
+        return ui_not_modified(etag);
     }
     (
         [
@@ -489,7 +518,7 @@ fn ui_asset_response(headers: &HeaderMap, name: &str, content_type: &'static str
             (axum::http::header::CACHE_CONTROL, "no-cache".to_string()),
             (axum::http::header::ETAG, etag),
         ],
-        body,
+        text.into_owned(),
     )
         .into_response()
 }
@@ -524,6 +553,54 @@ fn append_term_frame(buf: &mut Vec<u8>, session_id: &str, data: &[u8]) {
     buf.extend_from_slice(&data[..data_len]);
 }
 
+/// 给一个连接发送完整的会话状态：声明活跃会话、终止旧画面并按会话重放有界原始输出。
+async fn send_replay_bundle<S>(
+    writer: &mut S,
+    hub: &SessionHub,
+    floor: &mut HashMap<String, u64>,
+) -> bool
+where
+    S: futures_util::Sink<axum::extract::ws::Message> + Unpin,
+{
+    use axum::extract::ws::Message;
+    let sessions = hub.list_sessions();
+    for info in &sessions {
+        let text = json!({"type": "session:opened", "session": info}).to_string();
+        if writer.send(Message::Text(text)).await.is_err() {
+            return false;
+        }
+    }
+    let session_ids: Vec<String> = sessions.iter().map(|item| item.session_id.clone()).collect();
+    floor.retain(|id, _| session_ids.contains(id));
+    let mut replays = Vec::new();
+    for id in &session_ids {
+        if let Some(snapshot) = hub.replay_session(id) {
+            floor.insert(id.clone(), snapshot.last_seq);
+            replays.push((id.clone(), snapshot));
+        } else {
+            floor.remove(id);
+        }
+    }
+    let sync = json!({"type": "term:sync", "activeSessionIds": session_ids}).to_string();
+    if writer.send(Message::Text(sync)).await.is_err() {
+        return false;
+    }
+    for (id, snapshot) in replays {
+        let reset = json!({"type": "term:reset", "sessionId": id, "truncated": snapshot.truncated}).to_string();
+        if writer.send(Message::Text(reset)).await.is_err() {
+            return false;
+        }
+        for chunk in snapshot.bytes.chunks(64 * 1024) {
+            let mut buf = Vec::with_capacity(2 + id.len() + 4 + chunk.len());
+            append_term_frame(&mut buf, &id, chunk);
+            if writer.send(Message::Binary(buf)).await.is_err() {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 async fn ws_loop(socket: axum::extract::ws::WebSocket, state: AppState) {
     use axum::extract::ws::Message;
     use tokio::sync::broadcast::error::RecvError;
@@ -541,27 +618,32 @@ async fn ws_loop(socket: axum::extract::ws::WebSocket, state: AppState) {
         writer.send(Message::Binary(frame)).await.is_ok()
     }
 
+    let connection_id = Uuid::new_v4().to_string();
     let mut events = state.hub.subscribe();
     let (mut writer, mut reader) = socket.split();
-    for info in state.hub.list_sessions() {
-        let text = json!({"type": "session:opened", "session": info}).to_string();
-        if writer.send(Message::Text(text)).await.is_err() {
-            return;
-        }
+    let mut replay_floor: HashMap<String, u64> = HashMap::new();
+    if !send_replay_bundle(&mut writer, &state.hub, &mut replay_floor).await {
+        return;
     }
+    let outbound_hub = state.hub.clone();
     let outbound = tokio::spawn(async move {
-        // 同一连接内把 8ms 内的终端块合并为一个二进制帧，控制事件仍按顺序排在终端数据前后。
+        // 同一连接内把终端块合并为二进制帧；deadline 从首块开始计时，持续输出时也不会无限延后发送。
         let mut pending: Vec<u8> = Vec::with_capacity(16 * 1024);
+        let mut deadline: Option<tokio::time::Instant> = None;
         loop {
             let next = if pending.is_empty() {
+                deadline = None;
                 events.recv().await
             } else {
-                match tokio::time::timeout(FLUSH_INTERVAL, events.recv()).await {
+                let at = deadline.unwrap_or_else(|| tokio::time::Instant::now() + FLUSH_INTERVAL);
+                deadline = Some(at);
+                match tokio::time::timeout_at(at, events.recv()).await {
                     Ok(event) => event,
                     Err(_) => {
                         if !flush_pending(&mut writer, &mut pending).await {
                             break;
                         }
+                        deadline = None;
                         continue;
                     }
                 }
@@ -571,41 +653,51 @@ async fn ws_loop(socket: axum::extract::ws::WebSocket, state: AppState) {
                     if !flush_pending(&mut writer, &mut pending).await {
                         break;
                     }
+                    deadline = None;
                     if writer.send(Message::Text(text)).await.is_err() {
                         break;
                     }
                 }
-                Ok(HubEvent::Term { session_id, data }) => {
+                Ok(HubEvent::Term { seq, session_id, data }) => {
+                    if replay_floor.get(session_id.as_ref()).is_some_and(|&floor| seq <= floor) {
+                        continue;
+                    }
+                    if pending.is_empty() {
+                        deadline = Some(tokio::time::Instant::now() + FLUSH_INTERVAL);
+                    }
                     append_term_frame(&mut pending, &session_id, &data);
                     if pending.len() >= MAX_BATCH_BYTES && !flush_pending(&mut writer, &mut pending).await {
                         break;
                     }
                 }
                 Err(RecvError::Lagged(skipped)) => {
-                    // 丢字节时明确告知并断开，让前端重连/提示，而不是静默保留损坏的终端画面。
+                    // 积压后不丢状态：发送重置事件 + 有界原始输出回放，再把回放水位写入 floor 去重。
                     if !flush_pending(&mut writer, &mut pending).await {
                         break;
                     }
-                    let notice = json!({"type": "term:lagged", "dropped": skipped}).to_string();
-                    let _ = writer.send(Message::Text(notice)).await;
-                    let _ = writer.send(Message::Close(None)).await;
-                    break;
+                    deadline = None;
+                    let notice = json!({"type": "term:lagged", "dropped": skipped, "resynced": true}).to_string();
+                    if writer.send(Message::Text(notice)).await.is_err() {
+                        break;
+                    }
+                    if !send_replay_bundle(&mut writer, &outbound_hub, &mut replay_floor).await {
+                        break;
+                    }
                 }
                 Err(RecvError::Closed) => break,
             }
         }
     });
-    // 每条连接的输入按顺序由独立线程执行，历史落盘/关闭会话等同步磁盘操作不再阻塞网络和回放。
-    let hub = state.hub.clone();
+    // 输入按连接顺序交给阻塞线程池处理；断开后由该线程自行清理监控订阅，不阻塞网络任务退出。
     let (input_tx, input_rx) = std::sync::mpsc::sync_channel::<String>(256);
-    let input_thread = std::thread::Builder::new()
-        .name("ws-input".into())
-        .spawn(move || {
-            while let Ok(text) = input_rx.recv() {
-                hub.dispatch(&text);
-            }
-        })
-        .ok();
+    let input_hub = state.hub.clone();
+    let input_connection = connection_id.clone();
+    tokio::task::spawn_blocking(move || {
+        while let Ok(text) = input_rx.recv() {
+            input_hub.dispatch_connection(&input_connection, &text);
+        }
+        input_hub.clear_metrics_watch(&input_connection);
+    });
     while let Some(Ok(message)) = reader.next().await {
         match message {
             Message::Text(text) => {
@@ -618,9 +710,6 @@ async fn ws_loop(socket: axum::extract::ws::WebSocket, state: AppState) {
         }
     }
     drop(input_tx);
-    if let Some(handle) = input_thread {
-        let _ = handle.join();
-    }
     outbound.abort();
 }
 
@@ -1769,30 +1858,47 @@ fn notify_catalog(state: &AppState, kind: &str) {
     state.hub.broadcast(json!({"type": "catalog:changed", "kind": kind}));
 }
 
-fn spawn_catalog_watch(state: AppState) {
-    const FILES: [(&str, &str); 5] = [
+fn spawn_catalog_watch(
+    data_dir: PathBuf,
+    hub: Arc<SessionHub>,
+    stopping: Arc<AtomicBool>,
+    history: Arc<CommandHistory>,
+) {
+    const FILES: [(&str, &str); 6] = [
         ("hosts.json", "hosts"),
         ("snippets.json", "snippets"),
         ("tunnels.json", "tunnels"),
         ("settings.json", "settings"),
         ("bindings.json", "bindings"),
+        ("command-history.json", "history"),
     ];
     std::thread::spawn(move || {
-        let mut seen = catalog_stamp(&state.data_dir, &FILES);
-        while !state.stopping.load(Ordering::Relaxed) {
+        let mut seen = catalog_stamp(&data_dir, &FILES);
+        let mut last_history_error: Option<String> = None;
+        while !stopping.load(Ordering::Relaxed) {
             std::thread::sleep(std::time::Duration::from_millis(400));
-            let now = catalog_stamp(&state.data_dir, &FILES);
+            if stopping.load(Ordering::Relaxed) {
+                break;
+            }
+            let now = catalog_stamp(&data_dir, &FILES);
             for (index, (_, kind)) in FILES.iter().enumerate() {
-                if now[index] != seen[index] {
-                    state.hub.broadcast(json!({"type": "catalog:changed", "kind": kind}));
+                if now[index] != seen[index] && !hub.catalog_event_recent(kind, Duration::from_millis(1200)) {
+                    hub.broadcast(json!({"type": "catalog:changed", "kind": kind}));
                 }
             }
             seen = now;
+            let current_error = history.persistence_error();
+            if current_error != last_history_error {
+                if let Some(message) = &current_error {
+                    hub.broadcast(json!({"type": "history:error", "message": message}));
+                }
+                last_history_error = current_error;
+            }
         }
     });
 }
 
-/// 历史文件由终端回放和 MCP 在内存内主动通知，不再逐条命令触发磁盘轮询风暴。
+/// 历史文件既可能由本进程写入，也可能由独立 MCP 进程写入；本进程事件回声由 hub.catalog_event_recent 抑制。
 fn catalog_stamp(dir: &Path, files: &[(&str, &str)]) -> Vec<String> {
     files
         .iter()
@@ -2823,6 +2929,15 @@ mod tests {
         assert_eq!(first, ui_etag("test", b"alpha"));
         assert_ne!(first, ui_etag("test", b"beta"));
         assert!(first.starts_with('"') && first.ends_with('"'));
+        let mut headers = HeaderMap::new();
+        headers.insert(axum::http::header::IF_NONE_MATCH, first.parse().unwrap());
+        assert!(ui_etag_matches(&headers, &first));
+        headers.insert(axum::http::header::IF_NONE_MATCH, format!("W/{first}").parse().unwrap());
+        assert!(ui_etag_matches(&headers, &first));
+        headers.insert(axum::http::header::IF_NONE_MATCH, "\"other\"".parse().unwrap());
+        assert!(!ui_etag_matches(&headers, &first));
+        headers.insert(axum::http::header::IF_NONE_MATCH, "*".parse().unwrap());
+        assert!(ui_etag_matches(&headers, &first));
     }
 
     #[test]
