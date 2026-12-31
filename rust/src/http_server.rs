@@ -96,7 +96,9 @@ impl Drop for RunningServer {
 
 pub fn start_workbench(options: ServerOptions) -> Result<RunningServer, String> {
     // 随机端口用于隔离验证，不能将临时令牌同步给用户的 AI 客户端。
-    let listen_port = chosen_port(options.port)?;
+    let port_choice = chosen_port(options.port)?;
+    let listen_port = port_choice.port;
+    let allow_port_fallback = port_choice.allow_fallback;
     let sync_clients = listen_port != 0;
     let data_dir = options.data_dir.unwrap_or_else(resolve_data_dir);
     std::fs::create_dir_all(&data_dir).map_err(|err| err.to_string())?;
@@ -177,12 +179,10 @@ pub fn start_workbench(options: ServerOptions) -> Result<RunningServer, String> 
                 }
             };
             runtime.block_on(async move {
-                let listener = match tokio::net::TcpListener::bind(("127.0.0.1", listen_port)).await {
+                let listener = match bind_workbench_listener(listen_port, allow_port_fallback).await {
                     Ok(listener) => listener,
                     Err(err) => {
-                        let _ = ready_tx.send(Err(format!(
-                            "无法在 127.0.0.1:{listen_port} 启动工作台: {err}。如果已经有一个 TianShell 在运行，打开数据目录里的 runtime.json。"
-                        )));
+                        let _ = ready_tx.send(Err(err));
                         return;
                     }
                 };
@@ -2967,16 +2967,55 @@ fn encode_filename(name: &str) -> String {
     out
 }
 
+struct PortChoice {
+    port: u16,
+    /// 仅未显式指定端口/环境变量时允许在默认端口不可用时改用系统分配的可用端口。
+    allow_fallback: bool,
+}
+
 /// 只有未指定端口时才使用默认值，错误配置不能静默启动在另一端口。
-fn chosen_port(explicit: Option<u16>) -> Result<u16, String> {
+fn chosen_port(explicit: Option<u16>) -> Result<PortChoice, String> {
     if let Some(port) = explicit {
-        return Ok(port);
+        return Ok(PortChoice { port, allow_fallback: false });
     }
     const DEFAULT_PORT: u16 = 53921;
     match std::env::var("TIANSHELL_PORT") {
-        Err(std::env::VarError::NotPresent) => Ok(DEFAULT_PORT),
+        Err(std::env::VarError::NotPresent) => Ok(PortChoice { port: DEFAULT_PORT, allow_fallback: true }),
         value => value.ok().and_then(|v| v.trim().parse().ok())
+            .map(|port| PortChoice { port, allow_fallback: false })
             .ok_or_else(|| "TIANSHELL_PORT 无效，请填写 0 到 65535 的数字或移除该配置。".into()),
+    }
+}
+
+/// 绑定工作台监听端口。Windows 上 Hyper-V/WSL 等会动态保留大段端口，默认端口落入保留区间时
+/// bind 会返回 WSAEACCES（PermissionDenied）而非 AddrInUse；此时为默认端口自动改用系统分配的
+/// 可用端口，避免用户什么都没做却启动失败。显式 --port / TIANSHELL_PORT 仍然严格报错。
+async fn bind_workbench_listener(port: u16, allow_fallback: bool) -> Result<tokio::net::TcpListener, String> {
+    match tokio::net::TcpListener::bind(("127.0.0.1", port)).await {
+        Ok(listener) => Ok(listener),
+        Err(err)
+            if allow_fallback
+                && matches!(
+                    err.kind(),
+                    std::io::ErrorKind::AddrInUse | std::io::ErrorKind::PermissionDenied
+                ) =>
+        {
+            match tokio::net::TcpListener::bind(("127.0.0.1", 0)).await {
+                Ok(listener) => {
+                    let fallback_port = listener.local_addr().map(|addr| addr.port()).unwrap_or(0);
+                    eprintln!(
+                        "[tianshell] 默认端口 127.0.0.1:{port} 不可用（{err}），已自动改用 127.0.0.1:{fallback_port}"
+                    );
+                    Ok(listener)
+                }
+                Err(fallback_err) => Err(format!(
+                    "无法在 127.0.0.1:{port} 启动工作台: {err}；自动改用可用端口也失败: {fallback_err}。如果已经有一个 TianShell 在运行，打开数据目录里的 runtime.json。"
+                )),
+            }
+        }
+        Err(err) => Err(format!(
+            "无法在 127.0.0.1:{port} 启动工作台: {err}。如果已经有一个 TianShell 在运行，打开数据目录里的 runtime.json。"
+        )),
     }
 }
 
@@ -3024,6 +3063,22 @@ fn launch_browser(url: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn default_port_falls_back_when_occupied_but_explicit_port_does_not() {
+        let occupied = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let busy_port = occupied.local_addr().unwrap().port();
+
+        let fallback = bind_workbench_listener(busy_port, true)
+            .await
+            .expect("default port should fall back to an available port");
+        assert_ne!(fallback.local_addr().unwrap().port(), busy_port);
+
+        let err = bind_workbench_listener(busy_port, false)
+            .await
+            .expect_err("explicitly requested port must fail instead of silently moving");
+        assert!(err.contains(&format!("127.0.0.1:{busy_port}")), "unexpected error: {err}");
+    }
 
     #[tokio::test]
     async fn channel_reader_streams_multi_chunks_and_propagates_errors() {

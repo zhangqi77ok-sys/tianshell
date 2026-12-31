@@ -549,3 +549,11 @@ async function refreshLive(kind: string): Promise<void> {
 - 前端：`npm run typecheck`、`npm test` 55/55、`npm run build` 通过。
 - Rust：`cargo check --locked` 通过；`cargo test --locked --lib` 175 通过、4 个依赖 ConPTY 的 `hub::*` 本地终端测试因当前自动化会话无伪控制台（`HRESULT -2147024890`）失败（与基线一致）；新增 `saturated_drain_continues_without_waiting_for_input`、`dir_list_cache_hits_expires_and_invalidates_by_host` 测试通过；`sftp::tests` 25/25、`shared_ssh::tests` 12/12、`http_server::tests` 12/12。
 - 真实安装版端到端：终端 10 MiB 输出、SFTP 10,020 项目录打开/滚动/全选、首屏冷加载、监控采样；SFTP 缓存命中与写后失效通过真实 HTTP API 验证。
+
+---
+
+## 13. v0.0.8 默认端口被系统保留导致启动失败修复（2026-12-31）
+
+- **现象**：Windows 上启动 v0.0.7 弹窗报错 `无法在 127.0.0.1:53921 启动工作台: ... os error 10013`。排查确认 `netsh interface ipv4 show excludedportrange protocol=tcp` 中 `53875–53974` 被系统动态排除（Hyper-V/WSL 保留端口区间），默认端口 53921 无法绑定，返回 `WSAEACCES`（`PermissionDenied`），并非程序已被占用。
+- **修复**：`chosen_port` 返回是否允许回退；仅当未显式传 `--port` 且未设置 `TIANSHELL_PORT` 时，默认端口绑定遇到 `AddrInUse` / `PermissionDenied` 自动改用 `127.0.0.1:0`（系统分配可用端口），并用实际端口写入 `runtime.json`、启动日志和 MCP 客户端同步；显式指定端口仍严格失败，不静默改端口。帮助文案同步说明。
+- **验证**：新增 `default_port_falls_back_when_occupied_but_explicit_port_does_not` 测试（`http_server::tests` 13/13 通过）；真实启动验证默认端口落入本机排除区间时自动回退并正常监听、写入实际端口。

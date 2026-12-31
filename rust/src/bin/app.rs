@@ -199,7 +199,7 @@ TianShell {version}
   tianshell serve            只在浏览器中打开，不创建原生窗口
   tianshell --no-window      同 serve
   tianshell --no-open        不自动打开浏览器
-  tianshell --port <端口>    指定监听端口，默认 53921
+  tianshell --port <端口>    指定监听端口，默认 53921（默认端口不可用时自动改用系统分配的可用端口）
   tianshell --help           显示这份说明并退出，不启动工作台
 
 工作台只监听 127.0.0.1。MCP 随工作台一起启动。
