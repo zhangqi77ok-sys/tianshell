@@ -716,6 +716,7 @@ impl McpHandler {
             sftp::write_bytes(session, &remote_path, &bytes, |_, _| true)
                 .map_err(|err| SshOpError::from_sftp("SFTP 上传错误", err))
         })?;
+        self.invalidate_dir_cache(&host);
         Ok(tool_text(
             json_text(&json!({"path": path, "bytes": byte_len, "connection": conn_source})),
             false,
@@ -786,6 +787,9 @@ impl McpHandler {
             };
             res.map_err(|err| SshOpError::from_sftp("SFTP 直传错误", err))
         })?;
+        if is_upload {
+            self.invalidate_dir_cache(&host);
+        }
         let mut payload = serde_json::to_value(&report).unwrap_or_else(|_| json!({}));
         if let Some(obj) = payload.as_object_mut() {
             obj.insert("connection".into(), json!(conn_source));
@@ -818,6 +822,7 @@ impl McpHandler {
         let (_, conn) = self.with_host_ssh(&host, true, move |session| {
             sftp::rename(session, &from, &to).map_err(|err| SshOpError::from_sftp("SFTP 重命名错误", err))
         })?;
+        self.invalidate_dir_cache(&host);
         Ok(tool_text(
             json_text(&json!({"ok": true, "oldPath": old_path, "newPath": new_path, "connection": conn})),
             false,
@@ -833,6 +838,7 @@ impl McpHandler {
         let (_, conn) = self.with_host_ssh(&host, true, move |session| {
             sftp::chmod(session, &target, mode).map_err(|err| SshOpError::from_sftp("SFTP 修改权限错误", err))
         })?;
+        self.invalidate_dir_cache(&host);
         Ok(tool_text(
             json_text(&json!({"ok": true, "path": path, "modeOctal": format!("{mode:04o}"), "connection": conn})),
             false,
@@ -848,6 +854,7 @@ impl McpHandler {
             remove_path_guarded(session, &target, recursive)
                 .map_err(|err| SshOpError::from_sftp("SFTP 删除错误", err))
         })?;
+        self.invalidate_dir_cache(&host);
         Ok(tool_text(
             json_text(&json!({"ok": true, "deleted": path, "recursive": recursive, "connection": conn})),
             false,

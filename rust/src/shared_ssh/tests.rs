@@ -37,10 +37,15 @@ impl Write for FakeShell {
 impl ShellIo for FakeShell {
     fn set_blocking(&mut self, _blocking: bool) {}
 
-    fn drain(&mut self) -> bool {
+    fn drain(&mut self) -> DrainResult {
         self.drains.fetch_add(1, Ordering::SeqCst);
+        let bytes = self.pending.len();
         self.received.lock().unwrap().append(&mut self.pending);
-        true
+        if bytes > 0 {
+            DrainResult::Data { bytes, more: false }
+        } else {
+            DrainResult::Idle
+        }
     }
 
     /// 复用带未读回显的测试通道。
@@ -193,6 +198,55 @@ fn metrics_or_sftp_job_does_not_block_pty_write_or_drain() {
             "side job ended while checking pty drain"
         );
     });
+}
+
+#[test]
+fn saturated_drain_continues_without_waiting_for_input() {
+    struct SaturatedShell {
+        drains: Arc<AtomicU64>,
+        stop: Arc<AtomicBool>,
+    }
+    impl Write for SaturatedShell {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            Ok(data.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    impl ShellIo for SaturatedShell {
+        fn set_blocking(&mut self, _blocking: bool) {}
+        fn drain(&mut self) -> DrainResult {
+            let count = self.drains.fetch_add(1, Ordering::SeqCst) + 1;
+            if count >= 200 {
+                self.stop.store(true, Ordering::SeqCst);
+                return DrainResult::Data { bytes: 8192, more: true };
+            }
+            DrainResult::Data { bytes: 8192, more: true }
+        }
+        fn writer(&mut self) -> &mut dyn Write {
+            self
+        }
+        fn resize(&mut self, _cols: u32, _rows: u32) {}
+        fn shutdown(&mut self, _error: Option<std::io::Error>) {}
+    }
+
+    let (tx, rx) = mpsc::channel();
+    let stop = Arc::new(AtomicBool::new(false));
+    let drains = Arc::new(AtomicU64::new(0));
+    let started = Instant::now();
+    pty_actor_loop(
+        SaturatedShell { drains: Arc::clone(&drains), stop: Arc::clone(&stop) },
+        rx,
+        stop,
+    );
+    drop(tx);
+    assert!(drains.load(Ordering::SeqCst) >= 200);
+    assert!(
+        started.elapsed() < Duration::from_millis(250),
+        "saturated output must not wait 12ms per drain, took {:?}",
+        started.elapsed()
+    );
 }
 
 #[test]

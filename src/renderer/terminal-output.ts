@@ -74,6 +74,7 @@ function matchColoredPrompt(term: Terminal) {
   return {
     check,
     finishBatch,
+    isPending: () => expected.length > 0,
     reset() {
       expected = '';
       matched = 0;
@@ -102,9 +103,24 @@ export function createTerminalOutput(term: Terminal, kind: 'ssh' | 'local'): Ter
 
   /** 单字节映射只用于定位控制序列，跨包重叠部分不重复写入。 */
   async function writeChunk(data: Uint8Array): Promise<void> {
+    // 绝大多数终端输出是不含 ESC/BEL 的普通文本：直接交给 xterm 按字节流解码，
+    // 跳过 latin1 逐字节转字符串和全局正则扫描，避免大段输出时占满主线程。
+    if (
+      data.length >= 64 &&
+      !suffix &&
+      !prompt.isPending() &&
+      data.indexOf(0x1b) === -1 &&
+      data.indexOf(0x07) === -1
+    ) {
+      await new Promise<void>(resolve => term.write(data, resolve));
+      return;
+    }
     const text = suffix + decoder.decode(data);
     const overlap = suffix.length;
-    suffix = text.slice(-OVERLAP);
+    // 只在尾部仍可能延续控制序列时保留重叠窗口；普通文本不保留后缀，
+    // 这样下一块纯文本才能持续走无解码快速路径。
+    const tail = text.slice(-OVERLAP);
+    suffix = /[\r\x1b\x07]/.test(tail) ? tail : '';
     let start = 0;
     for (const match of text.matchAll(BOUNDARIES)) {
       const end = match.index + match[0].length - overlap;

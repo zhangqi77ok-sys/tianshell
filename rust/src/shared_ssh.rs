@@ -245,9 +245,16 @@ pub(crate) fn emit_data(events: &EventBus, session_id: &str, bytes: &[u8]) {
     events.send_term(session_id, bytes);
 }
 
+pub(crate) enum DrainResult {
+    Closed,
+    Idle,
+    /// 本次读到了字节；`more` 为 true 表示读满本轮预算，应该立即继续排空而不进入等待。
+    Data { bytes: usize, more: bool },
+}
+
 trait ShellIo {
     fn set_blocking(&mut self, blocking: bool);
-    fn drain(&mut self) -> bool;
+    fn drain(&mut self) -> DrainResult;
     /// 由同一个线程串行发送按键并读取回显。
     fn writer(&mut self) -> &mut dyn Write;
     fn resize(&mut self, cols: u32, rows: u32);
@@ -261,14 +268,35 @@ fn pty_actor_loop<I: ShellIo>(mut io: I, rx: Receiver<PtyMsg>, stop: Arc<AtomicB
     io.set_blocking(false);
     let mut last_keepalive = std::time::Instant::now();
     let write_error = loop {
-        if stop.load(Ordering::Relaxed) || !io.drain() {
+        if stop.load(Ordering::Relaxed) {
             break None;
         }
+        let (recent_output, more_output) = match io.drain() {
+            DrainResult::Closed => break None,
+            DrainResult::Idle => (false, false),
+            DrainResult::Data { bytes, more } => (bytes > 0, more),
+        };
         if last_keepalive.elapsed() >= Duration::from_secs(20) {
             io.send_keepalive();
             last_keepalive = std::time::Instant::now();
         }
-        match rx.recv_timeout(Duration::from_millis(12)) {
+        // 远端仍有数据可读时立即继续读取，避免把连续输出拆成 12ms 一次的慢速轮询；
+        // 同时用 try_recv 保证用户输入不会被大量输出长期饿死。
+        let msg: Result<PtyMsg, RecvTimeoutError> = if more_output {
+            match rx.try_recv() {
+                Ok(msg) => Ok(msg),
+                Err(std::sync::mpsc::TryRecvError::Empty) => continue,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => Err(RecvTimeoutError::Disconnected),
+            }
+        } else {
+            let wait = if recent_output {
+                Duration::from_millis(2)
+            } else {
+                Duration::from_millis(12)
+            };
+            rx.recv_timeout(wait)
+        };
+        match msg {
             Ok(PtyMsg::Write(data)) => {
                 io.set_blocking(true);
                 // libssh2 写入时也可能收包。flush 会丢弃这些未读回显，导致光标错位。

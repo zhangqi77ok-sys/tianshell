@@ -235,6 +235,7 @@ pub(super) async fn sftp_upload_complete(
     .await;
     match result {
         Ok(()) => {
+            state.hub.dir_cache().invalidate_host(&cs.host_id);
             emit_transfer_event(&state.hub, TransferEvent::done(&cs.upload_id, &cs.session_id, "upload", &cs.filename, &cs.remote_path, cs.total, cs.total, DEFAULT_PARALLEL_WORKERS));
             json_ok(json!({"tid": cs.upload_id, "bytes": cs.total}))
         }
@@ -271,5 +272,6 @@ pub(super) async fn sftp_upload_abort(
         Ok(())
     })
     .await;
+    state.hub.dir_cache().invalidate_host(&cs.host_id);
     json_ok(json!(true))
 }

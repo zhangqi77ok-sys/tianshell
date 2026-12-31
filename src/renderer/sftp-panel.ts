@@ -104,8 +104,17 @@ export class SftpController {
   private listedNames: string[] = [];
   private haveListing = false;
   private readonly dirCache = new Map<string, { list: SftpEntry[]; timestamp: number }>();
+  private dirCacheEntries = 0;
   private static readonly CACHE_TTL_MS = 30_000;
-  private static readonly MAX_CACHE_ENTRIES = 100;
+  private static readonly MAX_CACHE_ENTRIES = 50;
+  private static readonly MAX_CACHE_TOTAL_ENTRIES = 60_000;
+  private dataVersion = 0;
+  private sortedCacheKey = '';
+  private sortedCache: SftpEntry[] = [];
+  private filterCacheKey = '';
+  private filterCache: SftpEntry[] = [];
+  private readonly nameLowerCache = new WeakMap<SftpEntry, string>();
+  private static readonly NAME_COLLATOR = new Intl.Collator(undefined, { sensitivity: 'base', numeric: true });
 
   private readonly filterInput = document.getElementById('sftp-filter') as HTMLInputElement | null;
   private readonly fileContextMenu = document.getElementById('sftp-file-context-menu') as HTMLDivElement | null;
@@ -213,12 +222,88 @@ export class SftpController {
     const sid = this.deps.getActiveSshId();
     if (!sid) return;
     if (dirPath) {
-      this.dirCache.delete(this.getCacheKey(sid, dirPath));
+      this.deleteCacheKey(this.getCacheKey(sid, dirPath));
     } else {
-      for (const key of this.dirCache.keys()) {
-        if (key.startsWith(`${sid}:`)) this.dirCache.delete(key);
-      }
+      this.clearSessionCache(sid);
     }
+  }
+
+  private deleteCacheKey(key: string): void {
+    const existing = this.dirCache.get(key);
+    if (!existing) return;
+    this.dirCache.delete(key);
+    this.dirCacheEntries = Math.max(0, this.dirCacheEntries - existing.list.length);
+  }
+
+  private clearSessionCache(sid: string): void {
+    for (const key of Array.from(this.dirCache.keys())) {
+      if (key.startsWith(`${sid}:`)) this.deleteCacheKey(key);
+    }
+  }
+
+  /** 按目录数和总条目数双重预算做 LRU 缓存，避免打开多个大目录后常驻数百 MB。 */
+  private cacheListing(sid: string, dirPath: string, list: SftpEntry[]): void {
+    const key = this.getCacheKey(sid, dirPath);
+    this.deleteCacheKey(key);
+    if (list.length > SftpController.MAX_CACHE_TOTAL_ENTRIES) return;
+    while (
+      this.dirCache.size > 0 &&
+      (this.dirCache.size >= SftpController.MAX_CACHE_ENTRIES ||
+        this.dirCacheEntries + list.length > SftpController.MAX_CACHE_TOTAL_ENTRIES)
+    ) {
+      const oldest = this.dirCache.keys().next().value;
+      if (oldest === undefined) break;
+      this.deleteCacheKey(oldest);
+    }
+    this.dirCache.set(key, { list, timestamp: Date.now() });
+    this.dirCacheEntries += list.length;
+  }
+
+  /** 轻量滚动哈希签名：避免万项目录每次刷新构造数 MB 的临时签名大字符串。 */
+  private listingSignature(sid: string, dirPath: string, entries: SftpEntry[]): string {
+    let hash = 2166136261 >>> 0;
+    const mix = (value: number): void => {
+      hash ^= value & 0xff;
+      hash = Math.imul(hash, 16777619) >>> 0;
+    };
+    const mixNumber = (value: number): void => {
+      const low = value >>> 0;
+      mix(low);
+      mix(low >>> 8);
+      mix(low >>> 16);
+      mix(low >>> 24);
+      const high = Math.floor(value / 4294967296) >>> 0;
+      mix(high);
+      mix(high >>> 8);
+    };
+    for (const entry of entries) {
+      const name = entry.name;
+      for (let i = 0; i < name.length; i += 1) mix(name.charCodeAt(i));
+      mix(0);
+      mix(entry.kind.charCodeAt(0));
+      mixNumber(entry.size);
+      mixNumber(entry.mtimeMs || 0);
+      mixNumber(entry.mode);
+    }
+    return `${sid}|${dirPath}|${entries.length}|${hash.toString(16)}`;
+  }
+
+  private invalidateDerivedCaches(): void {
+    this.dataVersion += 1;
+    this.sortedCacheKey = '';
+    this.sortedCache = [];
+    this.filterCacheKey = '';
+    this.filterCache = [];
+  }
+
+  /** 列表内容变化时刷新排序/过滤缓存并重绘；签名相同则保持当前视图。 */
+  private showLoadedEntries(sid: string): void {
+    const visible = this.currentEntries;
+    const sig = this.listingSignature(sid, this.currentDir, visible);
+    if (sig === this.lastSig) return;
+    this.lastSig = sig;
+    this.invalidateDerivedCaches();
+    this.applyFilter();
   }
 
   private getCacheKey(sid: string, dirPath: string): string {
@@ -241,7 +326,9 @@ export class SftpController {
     if (switched) {
       this.loadTicket++;
       this.editorTicket++;
+      if (this.boundSession) this.clearSessionCache(this.boundSession);
       this.currentEntries = [];
+      this.invalidateDerivedCaches();
       this.tableEl.classList.remove('loading');
     }
     this.boundSession = sid;
@@ -285,6 +372,7 @@ export class SftpController {
 
   private showListingMessage(message: string, clearSig: boolean): void {
     if (clearSig) this.lastSig = '';
+    this.invalidateDerivedCaches();
     this.renderedEntries = [];
     this.virtualStart = -1;
     this.virtualEnd = -1;
@@ -366,6 +454,9 @@ export class SftpController {
     const cached = !force ? this.dirCache.get(cacheKey) : undefined;
 
     if (cached && (now - cached.timestamp < SftpController.CACHE_TTL_MS)) {
+      // LRU：命中后移到队尾，避免刚访问的大目录被淘汰。
+      this.dirCache.delete(cacheKey);
+      this.dirCache.set(cacheKey, cached);
       this.tableEl.classList.remove('loading');
       this.currentDir = requested;
       this.sessionDirMap.set(sid, this.currentDir);
@@ -375,13 +466,8 @@ export class SftpController {
       this.showPathInput(false);
       this.deps.onDirChange?.(this.currentDir);
       this.listedNames = cached.list.map((entry) => entry.name);
-      const visible = cached.list.filter((e) => this.showHidden || !e.name.startsWith('.'));
-      this.currentEntries = visible;
-      const sig = `${sid}|${this.currentDir}|${visible.map((e) => `${e.path}:${e.size}:${e.mtimeMs}:${e.mode}`).join('|')}`;
-      if (sig !== this.lastSig) {
-        this.lastSig = sig;
-        this.applyFilter();
-      }
+      this.currentEntries = cached.list.filter((e) => this.showHidden || !e.name.startsWith('.'));
+      this.showLoadedEntries(sid);
       return 'shown';
     }
 
@@ -391,18 +477,14 @@ export class SftpController {
       let resolvedDir = requested;
       let list: SftpEntry[];
       if (needsResolve) {
-        const res = await webApi.sftpListResolved(sid, requested);
+        const res = await webApi.sftpListResolved(sid, requested, force);
         resolvedDir = res.dir || '/';
         list = res.entries;
       } else {
-        list = await webApi.sftpList(sid, requested);
+        list = await webApi.sftpList(sid, requested, force);
       }
       if (!this.listingCurrent(sid, ticket)) return 'idle';
-      if (this.dirCache.size >= SftpController.MAX_CACHE_ENTRIES) {
-        const oldest = this.dirCache.keys().next().value;
-        if (oldest) this.dirCache.delete(oldest);
-      }
-      this.dirCache.set(this.getCacheKey(sid, resolvedDir), { list, timestamp: Date.now() });
+      this.cacheListing(sid, resolvedDir, list);
       this.currentDir = resolvedDir;
       this.sessionDirMap.set(sid, this.currentDir);
       this.pathInput.value = this.currentDir;
@@ -411,12 +493,8 @@ export class SftpController {
       this.showPathInput(false);
       this.deps.onDirChange?.(this.currentDir);
       this.listedNames = list.map((entry) => entry.name);
-      const visible = list.filter((e) => this.showHidden || !e.name.startsWith('.'));
-      this.currentEntries = visible;
-      const sig = `${sid}|${this.currentDir}|${visible.map((e) => `${e.path}:${e.size}:${e.mtimeMs}:${e.mode}`).join('|')}`;
-      if (sig === this.lastSig) return 'shown';
-      this.lastSig = sig;
-      this.applyFilter();
+      this.currentEntries = list.filter((e) => this.showHidden || !e.name.startsWith('.'));
+      this.showLoadedEntries(sid);
       return 'shown';
     } catch (err) {
       if (!this.listingCurrent(sid, ticket)) return 'idle';
@@ -511,7 +589,7 @@ export class SftpController {
 
       let cmp = 0;
       if (this.sortField === 'name') {
-        cmp = a.name.localeCompare(b.name, undefined, { sensitivity: 'base', numeric: true });
+        cmp = SftpController.NAME_COLLATOR.compare(a.name, b.name);
       } else if (this.sortField === 'size') {
         cmp = a.size - b.size;
       } else if (this.sortField === 'mtime') {
@@ -545,14 +623,45 @@ export class SftpController {
     this.applyFilter();
   }
 
-  private visibleEntries(): SftpEntry[] {
-    if (!this.filterQuery) return this.currentEntries;
-    const q = this.filterQuery.toLowerCase();
-    return this.currentEntries.filter((e) => e.name.toLowerCase().includes(q));
+  private lowerName(entry: SftpEntry): string {
+    let lowered = this.nameLowerCache.get(entry);
+    if (lowered === undefined) {
+      lowered = entry.name.toLowerCase();
+      this.nameLowerCache.set(entry, lowered);
+    }
+    return lowered;
   }
 
-  private applyFilter(resetScroll = true): void {
-    const sorted = this.sortEntries(this.visibleEntries());
+  private visibleEntries(): SftpEntry[] {
+    const key = `${this.filterQuery}|${this.dataVersion}`;
+    if (key === this.filterCacheKey) return this.filterCache;
+    let filtered: SftpEntry[];
+    if (!this.filterQuery) {
+      filtered = this.currentEntries;
+    } else {
+      const q = this.filterQuery.toLowerCase();
+      filtered = this.currentEntries.filter((e) => this.lowerName(e).includes(q));
+    }
+    this.filterCacheKey = key;
+    this.filterCache = filtered;
+    return filtered;
+  }
+
+  private applyFilter(resetScroll = true, selectionOnly = false): void {
+    if (selectionOnly) {
+      // 仅勾选状态变化时列表顺序/过滤未变，跳过高成本排序，只重绘视口与批量条。
+      this.renderEntries(this.renderedEntries, false, true);
+      return;
+    }
+    const key = `${this.sortField}|${this.sortOrder}|${this.filterQuery}|${this.dataVersion}`;
+    let sorted: SftpEntry[];
+    if (key === this.sortedCacheKey) {
+      sorted = this.sortedCache;
+    } else {
+      sorted = this.sortEntries(this.visibleEntries());
+      this.sortedCache = sorted;
+      this.sortedCacheKey = key;
+    }
     this.updateSortIndicators();
     this.renderEntries(sorted, resetScroll);
   }
@@ -568,11 +677,13 @@ export class SftpController {
     }
   }
 
-  private renderEntries(entries: SftpEntry[], resetScroll = true): void {
+  private renderEntries(entries: SftpEntry[], resetScroll = true, skipPrune = false): void {
     // 清理已不在当前目录中的勾选状态
-    const visibleSet = new Set(entries.map((e) => e.path));
-    for (const p of Array.from(this.selectedPaths)) {
-      if (!visibleSet.has(p)) this.selectedPaths.delete(p);
+    if (!skipPrune) {
+      const visibleSet = new Set(entries.map((e) => e.path));
+      for (const p of Array.from(this.selectedPaths)) {
+        if (!visibleSet.has(p)) this.selectedPaths.delete(p);
+      }
     }
     this.updateBatchBar();
     this.renderedEntries = entries;
@@ -1723,14 +1834,14 @@ export class SftpController {
       } else {
         this.selectedPaths.clear();
       }
-      this.applyFilter(false);
+      this.applyFilter(false, true);
     });
     document.getElementById('sftp-batch-targz')?.addEventListener('click', () => void this.downloadSelectedItems(true));
     document.getElementById('sftp-batch-tar')?.addEventListener('click', () => void this.downloadSelectedItems(false));
     document.getElementById('sftp-batch-delete')?.addEventListener('click', () => void this.deleteSelectedItems());
     document.getElementById('sftp-batch-clear')?.addEventListener('click', () => {
       this.selectedPaths.clear();
-      this.applyFilter(false);
+      this.applyFilter(false, true);
     });
     this.txSumEl?.addEventListener('click', (e) => {
       e.stopPropagation();

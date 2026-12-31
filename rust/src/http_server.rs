@@ -1204,16 +1204,39 @@ async fn sftp_list(_auth: Authed, State(state): State<AppState>, IdPath(id): IdP
         glob: query.glob.clone(),
         show_hidden: query.show_hidden.unwrap_or(true),
     };
-    match block(move || {
-        with_ssh(&state, &id, move |session| {
-            list_dir_resolved(session, &path).map_err(|err| err.to_string())
-        })
-    })
-    .await
-    {
+    let host_id = match resolve_ssh_host_id(&state, &id) {
+        Ok(host_id) => host_id,
+        Err(err) => return json_err(StatusCode::BAD_REQUEST, err),
+    };
+    let cache = state.hub.dir_cache();
+    let cached = if query.refresh.unwrap_or(false) {
+        None
+    } else {
+        cache.get(&host_id, &path)
+    };
+    let listed = match cached {
+        Some(hit) => Ok(hit),
+        None => {
+            let state_task = state.clone();
+            let id_task = id.clone();
+            let path_task = path.clone();
+            let host_task = host_id.clone();
+            let cache_task = cache.clone();
+            block(move || {
+                let list_path = path_task.clone();
+                let (resolved, entries) = with_ssh(&state_task, &id_task, move |session| {
+                    list_dir_resolved(session, &list_path).map_err(|err| err.to_string())
+                })?;
+                let shared = cache_task.insert(&host_task, &path_task, &resolved, entries);
+                Ok((resolved, shared))
+            })
+            .await
+        }
+    };
+    match listed {
         Ok((resolved, entries)) => {
             if paged {
-                let page = page_list_entries(&resolved, entries, &page_query);
+                let page = page_list_entries(&resolved, entries.as_slice(), &page_query);
                 json_ok(json!({
                     "dir": resolved,
                     "path": page.path,
@@ -1224,9 +1247,9 @@ async fn sftp_list(_auth: Authed, State(state): State<AppState>, IdPath(id): IdP
                     "entries": page.entries,
                 }))
             } else if include_dir {
-                json_ok(json!({ "dir": resolved, "entries": entries }))
+                json_ok(json!({ "dir": resolved, "entries": entries.as_ref() }))
             } else {
-                json_ok(json!(entries))
+                json_ok(json!(entries.as_ref()))
             }
         }
         Err(err) => json_err(StatusCode::BAD_REQUEST, err),
@@ -1261,6 +1284,8 @@ async fn sftp_write(_auth: Authed, State(state): State<AppState>, IdPath(id): Id
     let Some(content) = body.get("content").and_then(Value::as_str).map(str::to_owned) else {
         return json_err(StatusCode::BAD_REQUEST, "请提供文本字段 content，清空文件时请明确传入空字符串。");
     };
+    let host_id = resolve_ssh_host_id(&state, &id).ok();
+    let cache = state.hub.dir_cache();
     match block(move || {
         with_ssh(&state, &id, move |session| {
             sftp::write_text(session, &path, &content).map_err(|err| err.to_string())
@@ -1268,7 +1293,12 @@ async fn sftp_write(_auth: Authed, State(state): State<AppState>, IdPath(id): Id
     })
     .await
     {
-        Ok(()) => json_ok(json!(true)),
+        Ok(()) => {
+            if let Some(host_id) = host_id {
+                cache.invalidate_host(&host_id);
+            }
+            json_ok(json!(true))
+        }
         Err(err) => json_err(StatusCode::BAD_REQUEST, err),
     }
 }
@@ -1299,8 +1329,15 @@ async fn sftp_delete(_auth: Authed, State(state): State<AppState>, IdPath(id): I
 }
 
 async fn simple_sftp(state: AppState, id: String, op: impl FnOnce(&ssh2::Session) -> Result<(), String> + Send + 'static) -> Response {
+    let host_id = resolve_ssh_host_id(&state, &id).ok();
+    let cache = state.hub.dir_cache();
     match block(move || with_ssh(&state, &id, op)).await {
-        Ok(()) => json_ok(json!(true)),
+        Ok(()) => {
+            if let Some(host_id) = host_id {
+                cache.invalidate_host(&host_id);
+            }
+            json_ok(json!(true))
+        }
         Err(err) => json_err(StatusCode::BAD_REQUEST, err),
     }
 }
@@ -2120,6 +2157,8 @@ struct PathQuery {
     glob: Option<String>,
     show_hidden: Option<bool>,
     paged: Option<bool>,
+    /// 为 true 时跳过目录快照缓存，强制重新向远端列目录并更新快照（手动刷新/上传完成后使用）。
+    refresh: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]

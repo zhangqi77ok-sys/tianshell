@@ -1,6 +1,6 @@
 //! 交互终端独占 SSH 通道，只有 PTY 线程可以读写。
 
-use super::{emit_data, pty_actor_loop, EventBus, PtyMsg, ShellIo};
+use super::{emit_data, pty_actor_loop, DrainResult, EventBus, PtyMsg, ShellIo};
 use serde_json::json;
 use ssh2::{Channel, Session};
 use std::io::{Read, Write};
@@ -31,7 +31,7 @@ impl PtySsh {
                     channel,
                     events,
                     id,
-                    buf: [0u8; 8192],
+                    buf: [0u8; 32 * 1024],
                 };
                 pty_actor_loop(shell, rx, stop);
             })
@@ -57,7 +57,7 @@ struct SshShell {
     channel: Channel,
     events: Arc<EventBus>,
     id: String,
-    buf: [u8; 8192],
+    buf: [u8; 32 * 1024],
 }
 
 impl ShellIo for SshShell {
@@ -65,7 +65,7 @@ impl ShellIo for SshShell {
         self.session.set_blocking(blocking);
     }
 
-    fn drain(&mut self) -> bool {
+    fn drain(&mut self) -> DrainResult {
         drain_shell(&mut self.channel, &mut self.buf, &self.events, &self.id)
     }
 
@@ -102,25 +102,61 @@ fn drain_shell(
     buf: &mut [u8],
     events: &EventBus,
     id: &str,
-) -> bool {
-    // 每轮最多读取 128 KiB，持续输出时也要处理输入和关闭。
-    const READ_BUDGET: usize = 16;
-    for _ in 0..READ_BUDGET {
+) -> DrainResult {
+    // 每轮最多读取约 256 KiB，尽量一次排空内核缓冲；批内聚合成约 64 KiB 的事件再广播，
+    // 既减少广播/JSON/WebSocket 次数，也让 PTY 线程在读满预算后立即继续下一轮而不等待输入。
+    const READ_BUDGET: usize = 8;
+    const BATCH_BYTES: usize = 64 * 1024;
+    let mut total = 0usize;
+    let mut more = false;
+    let mut closed = false;
+    let mut batch: Vec<u8> = Vec::with_capacity(BATCH_BYTES + 32 * 1024);
+    for read_index in 0..READ_BUDGET {
         match channel.read(buf) {
-            Ok(0) => return false,
-            Ok(n) => emit_data(events, id, &buf[..n]),
+            Ok(0) => {
+                closed = true;
+                break;
+            }
+            Ok(n) => {
+                total += n;
+                batch.extend_from_slice(&buf[..n]);
+                if batch.len() >= BATCH_BYTES {
+                    emit_data(events, id, &batch);
+                    batch.clear();
+                }
+                if read_index + 1 == READ_BUDGET {
+                    more = true;
+                }
+            }
             Err(err) if is_retry(&err) => break,
-            Err(_) => return false,
+            Err(_) => {
+                closed = true;
+                break;
+            }
         }
     }
-    let mut stderr = channel.stderr();
-    match stderr.read(buf) {
-        Ok(n) if n > 0 => emit_data(events, id, &buf[..n]),
-        Ok(_) => {}
-        Err(err) if is_retry(&err) => {}
-        Err(_) => {}
+    if !closed {
+        let mut stderr = channel.stderr();
+        match stderr.read(buf) {
+            Ok(n) if n > 0 => {
+                total += n;
+                batch.extend_from_slice(&buf[..n]);
+            }
+            Ok(_) => {}
+            Err(err) if is_retry(&err) => {}
+            Err(_) => {}
+        }
     }
-    true
+    if !batch.is_empty() {
+        emit_data(events, id, &batch);
+    }
+    if closed {
+        DrainResult::Closed
+    } else if total == 0 {
+        DrainResult::Idle
+    } else {
+        DrainResult::Data { bytes: total, more }
+    }
 }
 
 fn is_retry(err: &std::io::Error) -> bool {

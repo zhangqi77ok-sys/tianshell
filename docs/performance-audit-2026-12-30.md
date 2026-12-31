@@ -515,3 +515,37 @@ async function refreshLive(kind: string): Promise<void> {
 - 前端：`npm run typecheck`、`npm test` 55/55（新增万项虚拟列表滚动窗口断言）、`npm run build` 通过。
 - Rust：`cargo test --locked --lib` 173 通过、4 个依赖 ConPTY 的本机终端测试受当前自动化会话 `HRESULT -2147024890` 环境限制（与基线一致）；新增 `page_list_entries` 目录优先分页、`Accept-Encoding` 解析、brotli/gzip 协商与 304/immutable 缓存响应测试。
 - 真实安装版 0.0.6 端到端覆盖：真实 SSH 会话、10 MiB 终端输出、8×8 MiB 并发上传、10,020 项 SFTP 目录打开/滚动/全选、监控采样与 450 台主机树；上传文件逐个校验为 8,388,608 B。
+---
+
+## 12. v0.0.7 终端吞吐与 SFTP 缓存优化（2026-12-31）
+
+### 12.1 本轮改动
+
+- **PTY 饱和读取与事件合并**：`shared_ssh.rs` 的 `ShellIo::drain` 返回 `DrainResult { bytes, more }`；`SshShell` 缓冲区从 8 KiB 增至 32 KiB，单轮最多读取 8 次（约 256 KiB），`drain_shell` 在批内聚合约 64 KiB 才广播一次事件。`pty_actor_loop` 读满预算（`more=true`）时用 `try_recv` 处理输入/关闭后立即继续读取，不进入 12ms 等待；有输出但未饱和等待 2ms，完全空闲才等待 12ms。保留现有 EventBus 背压与慢订阅者不丢字节语义。
+- **终端前端无控制字符快速路径**：`terminal-output.ts` 对长度 ≥64 字节、不含 ESC(0x1b)/BEL(0x07) 且无跨包后缀/待匹配彩色提示符的纯文本直接 `term.write(Uint8Array)` 并等待解析完成，跳过 latin1 逐字节转字符串与全局正则扫描；含控制序列、逐字节控制序列分包与提示符逻辑仍走原慢路径。
+- **SFTP 服务端目录快照缓存**：`sftp.rs` 新增 `DirListCache`（默认 TTL 3s，最多 32 目录、总条目 60,000 条，超预算大目录不缓存）；`SessionHub` 持有一份实例供 HTTP 与 MCP 共享，`McpHandler` 复用工作台 hub 的实例。HTTP `/api/sessions/:id/sftp/list` 和 MCP `sftp_list` 缓存未命中时才向远端列目录；HTTP 支持 `refresh=true` 强制重新列举并更新快照；`filter_list_entries/page_list_entries` 改为借用切片过滤，仅分页结果克隆；目录写操作（mkdir/rename/chmod/delete/write/upload complete/abort、MCP 对应工具）成功后按主机立即失效缓存。
+- **SFTP 前端去重、签名与缓存预算**：`sftp-panel.ts` 用滚动哈希签名替代 `visible.map(...).join('|')` 巨型字符串；排序/过滤缓存带列表数据版本 key，全选/清空调用 `applyFilter(false, true)` 跳过高成本排序仅重绘视口；排序使用复用的 `Intl.Collator`，过滤使用名称小写 `WeakMap` 缓存；前端目录列表缓存增加 LRU 命中更新、50 目录 / 60,000 条目双重预算、超大目录不缓存，并在会话切换时清理旧会话缓存；`load(..., force)` 将强制刷新传给 HTTP `refresh=true`。
+
+### 12.2 真实安装版端到端对比（本机无头 Chrome + Node ssh2 真实 SSH/SFTP）
+
+| 场景 | 指标 | v0.0.6 | v0.0.7 | 变化 |
+|---|---|---:|---:|---:|
+| 终端约 10 MiB 连续输出 | 首帧到 `BURST_DONE` | 1,278 ms | 600 ms（另两次 548 / 735 ms） | 约 **2.1×** |
+| 终端约 10 MiB 连续输出 | 平均帧间隔 / 主线程长任务 | 33.3 ms 最大帧 / 0 | 18.2 ms 平均、66.6 ms 最大 / 0 | 保持无长任务 |
+| SFTP 10,020 项目录打开 | 点击跳转到表格可交互 | 482–551 ms | 382 ms | 约 **1.3–1.4×** |
+| SFTP 10,020 项目录打开 | tbody 节点 / 按钮 / 复选框 | 444 / 145 / 33 | 444 / 145 / 33 | 保持虚拟列表 |
+| SFTP 10,020 项全选 | 点击到下一帧 | 82 ms | 30 ms | 约 **2.7×** |
+| SFTP 10,020 项滚动 | 平均帧间隔 / 最大 | 16.6 / 18.6 ms | 16.66 / 18.0 ms | 保持 60fps 附近 |
+| SFTP 10,020 项 HTTP 列表 | 首次（新缓存）/ 3s 内缓存命中 / `refresh=true` | — | 767 / 446 / 806 ms（含 PowerShell JSON 解析） | 缓存命中省去远端 100+ 次 READDIR 往返；采样用于验证缓存与强制刷新链路，非纯后端耗时对比 |
+| SFTP 写后可见性 | mkdir 后马上带缓存列目录 | — | 立即包含新目录（`contains=1`） | 写后按主机失效生效 |
+| 首屏冷加载 | DOMContentLoaded / load | 405 / 412 ms | 354 / 362 ms | 约 −12% |
+| 监控 6.2 s 采样 | 新建 DOM 元素 / DOM 变更 | 0 / 22 | 0 / 22 | 无回退 |
+
+- 测试方法沿用第 11 节：独立 `TIANSHELL_HOME`、`tianshell.exe serve --no-open --port 53994 --window-style Hidden`、无头 Chrome 驱动真实界面、本地 Node ssh2 服务预热 `/bigdir` 10,020 条目缓存；终端脚本从连接提示符稳定后发送 `BURST10MB` 到出现 `BURST_DONE` 计时；SFTP 脚本依次测量打开、滚动与全选。每次测量前重启测试 app 避免旧会话复用造成串扰。
+- 说明：SFTP 单次打开仍受远端列目录 100+ 次 READDIR 往返与 1.5 MB JSON 传输约束，服务端快照缓存主要消除重复列目录（HTTP 刷新、MCP 连续分页、前端缓存失效后的再访问）；本轮未改变前端一次性拉取完整目录以保留全选和上传冲突语义。
+
+### 12.3 验证
+
+- 前端：`npm run typecheck`、`npm test` 55/55、`npm run build` 通过。
+- Rust：`cargo check --locked` 通过；`cargo test --locked --lib` 175 通过、4 个依赖 ConPTY 的 `hub::*` 本地终端测试因当前自动化会话无伪控制台（`HRESULT -2147024890`）失败（与基线一致）；新增 `saturated_drain_continues_without_waiting_for_input`、`dir_list_cache_hits_expires_and_invalidates_by_host` 测试通过；`sftp::tests` 25/25、`shared_ssh::tests` 12/12、`http_server::tests` 12/12。
+- 真实安装版端到端：终端 10 MiB 输出、SFTP 10,020 项目录打开/滚动/全选、首屏冷加载、监控采样；SFTP 缓存命中与写后失效通过真实 HTTP API 验证。

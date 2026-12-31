@@ -296,6 +296,7 @@ pub struct SessionHub {
     metrics_watch: Arc<MetricsWatch>,
     /// 最近一次通过本进程广播的 catalog 类别时间，用于抑制文件监视器对自身写盘的回声。
     catalog_events: Mutex<HashMap<String, Instant>>,
+    dir_cache: Arc<crate::sftp::DirListCache>,
 }
 
 impl SessionHub {
@@ -315,6 +316,7 @@ impl SessionHub {
             interval: Arc::new(AtomicU64::new(interval_ms.clamp(1000, 10_000))),
             metrics_watch: Arc::new(MetricsWatch::new()),
             catalog_events: Mutex::new(HashMap::new()),
+            dir_cache: Arc::new(crate::sftp::DirListCache::new()),
         });
         // 回放线程不能持有永久发送端，否则最后一个工作台关闭后仍会阻塞。
         let weak = Arc::downgrade(&hub);
@@ -347,6 +349,10 @@ impl SessionHub {
 
     pub fn subscribe(&self) -> broadcast::Receiver<HubEvent> {
         self.events.subscribe()
+    }
+
+    pub fn dir_cache(&self) -> Arc<crate::sftp::DirListCache> {
+        self.dir_cache.clone()
     }
 
     pub(crate) fn replay_session(&self, session_id: &str) -> Option<crate::shared_ssh::ReplaySnapshot> {

@@ -13,8 +13,8 @@ use crate::paths::resolve_data_dir;
 use crate::redact::{redact_json_value, redact_secrets};
 use crate::runtime::MCP_PROTOCOL;
 use crate::sftp::{
-    filter_list_entries, list_dir, mkdir, patch_text, read_text_range, sha256_hex, slice_text_lines,
-    write_text, ListQuery, SftpError,
+    filter_list_entries, list_dir_resolved, mkdir, patch_text, read_text_range, sha256_hex,
+    slice_text_lines, write_text, DirListCache, ListQuery, SftpError,
 };
 use crate::ssh::{connect_chain, resolve_targets, HostProfile, SshError, SshTarget};
 use crate::util::lock;
@@ -250,6 +250,7 @@ pub struct McpHandler {
     pub(crate) ssh_pool: ConnectionPool<ssh2::Session>,
     pub(crate) host_profiles: Mutex<HashMap<String, (HostProfile, Instant)>>,
     pub(crate) active_jobs: Mutex<HashMap<String, String>>,
+    pub(crate) dir_cache: Arc<DirListCache>,
 }
 
 impl McpHandler {
@@ -279,6 +280,7 @@ impl McpHandler {
             ssh_pool: ConnectionPool::new(SSH_POOL_TTL, SSH_POOL_MAX_IDLE),
             host_profiles: Mutex::new(HashMap::new()),
             active_jobs: Mutex::new(HashMap::new()),
+            dir_cache: Arc::new(DirListCache::new()),
         })
     }
 
@@ -287,6 +289,10 @@ impl McpHandler {
     }
 
     pub fn with_terminals(hosts: Arc<Mutex<HostStore>>, terminals: Option<Arc<SessionHub>>) -> Self {
+        let dir_cache = terminals
+            .as_ref()
+            .map(|hub| hub.dir_cache())
+            .unwrap_or_else(|| Arc::new(DirListCache::new()));
         Self {
             hosts,
             snippets: None,
@@ -301,11 +307,13 @@ impl McpHandler {
             ssh_pool: ConnectionPool::new(SSH_POOL_TTL, SSH_POOL_MAX_IDLE),
             host_profiles: Mutex::new(HashMap::new()),
             active_jobs: Mutex::new(HashMap::new()),
+            dir_cache,
         }
     }
 
     pub fn for_workbench(parts: WorkbenchMcp) -> Self {
         parts.history.set_token(&parts.token);
+        let dir_cache = parts.hub.dir_cache();
         Self {
             hosts: parts.hosts,
             snippets: Some(parts.snippets),
@@ -320,6 +328,16 @@ impl McpHandler {
             ssh_pool: ConnectionPool::new(SSH_POOL_TTL, SSH_POOL_MAX_IDLE),
             host_profiles: Mutex::new(HashMap::new()),
             active_jobs: Mutex::new(HashMap::new()),
+            dir_cache,
+        }
+    }
+
+    /// 写操作完成后让该主机（含跳板链叶子主机）的目录快照立即失效。
+    pub(crate) fn invalidate_dir_cache(&self, host_query: &str) {
+        if let Ok(chain) = self.resolve_host_chain(host_query) {
+            if let Some(leaf) = chain.last() {
+                self.dir_cache.invalidate_host(&leaf.id);
+            }
         }
     }
 
@@ -716,11 +734,22 @@ impl McpHandler {
             offset: args.get("offset").and_then(|v| v.as_u64()).unwrap_or(0) as usize,
             limit: args.get("limit").and_then(|v| v.as_u64()).map(|l| l as usize),
         };
-        let target = path.clone();
-        let (entries, _) = self.with_host_ssh(host, true, move |session| {
-            list_dir(session, &target).map_err(|err| SshOpError::from_sftp("SFTP 列目录错误", err))
-        })?;
-        let page = filter_list_entries(&path, entries, &query);
+        let host_id = self
+            .resolve_host_chain(host)?
+            .last()
+            .map(|target| target.id.clone())
+            .ok_or("跳板机链为空")?;
+        let entries = if let Some((_resolved, entries)) = self.dir_cache.get(&host_id, &path) {
+            entries
+        } else {
+            let target = path.clone();
+            let ((resolved, entries), _) = self.with_host_ssh(host, true, move |session| {
+                list_dir_resolved(session, &target)
+                    .map_err(|err| SshOpError::from_sftp("SFTP 列目录错误", err))
+            })?;
+            self.dir_cache.insert(&host_id, &path, &resolved, entries)
+        };
+        let page = filter_list_entries(&path, entries.as_slice(), &query);
         Ok(tool_text(serde_json::to_string_pretty(&page).unwrap_or_default(), false))
     }
 
@@ -734,6 +763,7 @@ impl McpHandler {
         self.with_host_ssh(host, true, move |session| {
             mkdir(session, &target).map_err(|err| SshOpError::from_sftp("SFTP 建目录错误", err))
         })?;
+        self.invalidate_dir_cache(host);
         Ok(tool_text(format!("已创建目录 {path}"), false))
     }
 
@@ -803,6 +833,7 @@ impl McpHandler {
             patch_text(session, &path, &old_text, &new_text, replace_all, expected_sha256.as_deref())
                 .map_err(|err| SshOpError::from_sftp("SFTP 局部补丁错误", err))
         })?;
+        self.invalidate_dir_cache(host);
         Ok(tool_text(serde_json::to_string(&result).unwrap_or_default(), false))
     }
 
@@ -822,6 +853,7 @@ impl McpHandler {
         self.with_host_ssh(host, true, move |session| {
             write_text(session, &target_path, &body).map_err(|err| SshOpError::from_sftp("SFTP 写文件错误", err))
         })?;
+        self.invalidate_dir_cache(host);
         let receipt = json!({
             "ok": true,
             "path": path,

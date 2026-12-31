@@ -138,11 +138,13 @@ export const webApi = {
   closeSession: (sessionId: string) =>
     apiRequest<boolean>(`/api/sessions/${encodeURIComponent(sessionId)}`, { method: 'DELETE' }),
 
-  sftpList: (sid: string, dirPath: string) =>
-    apiRequest<SftpEntry[]>(`/api/sessions/${encodeURIComponent(sid)}/sftp/list?path=${encodeURIComponent(dirPath)}`),
-  sftpListResolved: (sid: string, dirPath: string) =>
+  sftpList: (sid: string, dirPath: string, refresh = false) =>
+    apiRequest<SftpEntry[]>(
+      `/api/sessions/${encodeURIComponent(sid)}/sftp/list?path=${encodeURIComponent(dirPath)}${refresh ? '&refresh=true' : ''}`,
+    ),
+  sftpListResolved: (sid: string, dirPath: string, refresh = false) =>
     apiRequest<{ dir: string; entries: SftpEntry[] }>(
-      `/api/sessions/${encodeURIComponent(sid)}/sftp/list?path=${encodeURIComponent(dirPath)}&includeDir=true`,
+      `/api/sessions/${encodeURIComponent(sid)}/sftp/list?path=${encodeURIComponent(dirPath)}&includeDir=true${refresh ? '&refresh=true' : ''}`,
     ),
   sftpReadText: (sid: string, filePath: string) =>
     apiRequest<{ content: string; truncated: boolean }>(`/api/sessions/${encodeURIComponent(sid)}/sftp/text?path=${encodeURIComponent(filePath)}`),
