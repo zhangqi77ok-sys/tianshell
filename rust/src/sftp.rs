@@ -79,8 +79,15 @@ impl DirListCache {
             inner.remove_key(&key);
             return None;
         }
-        let entry = inner.entries.get(&key)?;
-        Some((entry.resolved.clone(), entry.entries.clone()))
+        let (resolved, entries) = {
+            let entry = inner.entries.get(&key)?;
+            (entry.resolved.clone(), entry.entries.clone())
+        };
+        if let Some(pos) = inner.order.iter().position(|item| item == &key) {
+            inner.order.remove(pos);
+        }
+        inner.order.push_back(key);
+        Some((resolved, entries))
     }
 
     /// 存入快照并返回共享的 Arc 条目列表；超过总条目预算的大目录只返回不缓存，避免占满内存。
@@ -98,6 +105,15 @@ impl DirListCache {
         }
         let key = Self::key(host_id, path);
         let mut inner = crate::util::lock(&self.inner);
+        let expired: Vec<String> = inner
+            .entries
+            .iter()
+            .filter(|(_, entry)| entry.stored_at.elapsed() >= self.ttl)
+            .map(|(key, _)| key.clone())
+            .collect();
+        for stale_key in expired {
+            inner.remove_key(&stale_key);
+        }
         inner.remove_key(&key);
         inner.total_entries = inner.total_entries.saturating_add(count);
         inner.order.push_back(key.clone());
@@ -133,6 +149,13 @@ impl DirListCache {
         });
         inner.order.retain(|key| !key.starts_with(&prefix));
         inner.total_entries = inner.total_entries.saturating_sub(removed);
+    }
+
+    pub fn clear(&self) {
+        let mut inner = crate::util::lock(&self.inner);
+        inner.entries.clear();
+        inner.order.clear();
+        inner.total_entries = 0;
     }
 }
 

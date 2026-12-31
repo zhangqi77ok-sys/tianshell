@@ -43,7 +43,8 @@ struct PooledTransferConn {
     returned_at: Instant,
 }
 
-/// 独立于标签 `SideSsh` 的文件传输 SSH 连接池，避免大文件传输阻塞目录浏览、监控与并发任务。
+/// 独立于交互 PTY 的辅助 SSH 连接池：文件传输、目录/监控/MCP 短操作共享池但并发时各占独立连接，
+/// 避免单线程侧通道让大目录列举阻塞监控或 AI 操作。
 pub struct TransferPool {
     idle: Mutex<HashMap<String, Vec<PooledTransferConn>>>,
 }

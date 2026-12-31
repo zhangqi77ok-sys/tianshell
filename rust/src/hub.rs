@@ -13,11 +13,12 @@ use crate::history::{CommandHistory, HistoryDraft};
 use crate::monitor::{poll_probe, ProbeHistory, PROBE_COMMAND};
 use crate::pty::LocalShellSession;
 use crate::screen::{note_cd, parse_end_marker, transcript_before_marker, LineAssembler, Screen, ShellKind};
-use crate::shared_ssh::{emit_data, EventBus, HubEvent, PtySsh, SideSsh};
+use crate::shared_ssh::{emit_data, EventBus, HubEvent, PtySsh};
 use crate::ssh::{connect_chain, exec_command, truncate_output};
 use crate::util::lock;
 use crate::store::HostStore;
 use crate::terminal::TerminalView;
+use crate::transfer::TransferPool;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ConnectInfo {
@@ -35,9 +36,36 @@ pub struct ConnectInfo {
 }
 
 #[derive(Clone)]
+struct AuxSsh {
+    pool: Arc<TransferPool>,
+    hosts: Arc<Mutex<HostStore>>,
+    host_id: String,
+}
+
+impl AuxSsh {
+    /// 从共享辅助连接池借出一条独立 SSH 连接执行一次非 PTY 操作，完后归还。
+    /// 并发操作各自占用不同连接，互不排队；坏连接在错误后健康检查失败即丢弃。
+    fn call<T: Send + 'static>(
+        &self,
+        op: impl FnOnce(&Session) -> Result<T, String> + Send + 'static,
+    ) -> Result<T, String> {
+        let (session, key, _chain, _reused) = self.pool.acquire(&self.hosts, &self.host_id)?;
+        match op(&session) {
+            Ok(value) => {
+                self.pool.checkin(key, session);
+                Ok(value)
+            }
+            // 操作失败可能来自断线或已损坏的通道状态；保守丢弃该连接，下次操作自动拨新连接，
+            // 避免把半失效会话反复放回池里污染后续请求。
+            Err(err) => Err(err),
+        }
+    }
+}
+
+#[derive(Clone)]
 struct RemoteTab {
     pty: PtySsh,
-    side: SideSsh,
+    aux: AuxSsh,
     probes: Arc<Mutex<Option<ProbeHistory>>>,
 }
 
@@ -297,6 +325,8 @@ pub struct SessionHub {
     /// 最近一次通过本进程广播的 catalog 类别时间，用于抑制文件监视器对自身写盘的回声。
     catalog_events: Mutex<HashMap<String, Instant>>,
     dir_cache: Arc<crate::sftp::DirListCache>,
+    /// 独立于交互 PTY 的辅助 SSH 连接池：文件传输、目录/监控/MCP 短操作共享但并发时各占独立连接。
+    transfer_pool: Arc<TransferPool>,
 }
 
 impl SessionHub {
@@ -305,7 +335,8 @@ impl SessionHub {
         let screens = Arc::new(Mutex::new(HashMap::new()));
         let history = Arc::new(Mutex::new(None));
         let finished = Arc::new(Mutex::new(BoundedMap::new(MAX_FINISHED_JOBS)));
-        let mut pump_rx = events.subscribe();
+        let (pump_tx, pump_rx) = std::sync::mpsc::channel::<HubEvent>();
+        events.set_pump(pump_tx);
         let hub = Arc::new(Self {
             tabs: Mutex::new(HashMap::new()),
             screens,
@@ -317,20 +348,16 @@ impl SessionHub {
             metrics_watch: Arc::new(MetricsWatch::new()),
             catalog_events: Mutex::new(HashMap::new()),
             dir_cache: Arc::new(crate::sftp::DirListCache::new()),
+            transfer_pool: Arc::new(TransferPool::new()),
         });
         // 回放线程不能持有永久发送端，否则最后一个工作台关闭后仍会阻塞。
         let weak = Arc::downgrade(&hub);
         std::thread::Builder::new()
             .name("term-screen".into())
             .spawn(move || loop {
-                let raw = match pump_rx.blocking_recv() {
+                let raw = match pump_rx.recv() {
                     Ok(raw) => raw,
-                    Err(broadcast::error::RecvError::Lagged(n)) => {
-                        eprintln!("终端回放积压，已遗漏 {n} 条事件，请核对终端状态。");
-                        hub_notify_lagged(&weak, n);
-                        continue;
-                    }
-                    Err(broadcast::error::RecvError::Closed) => break,
+                    Err(_) => break,
                 };
                 let Some(hub) = weak.upgrade() else { break };
                 apply_terminal_output(&raw, &hub);
@@ -353,6 +380,10 @@ impl SessionHub {
 
     pub fn dir_cache(&self) -> Arc<crate::sftp::DirListCache> {
         self.dir_cache.clone()
+    }
+
+    pub fn transfer_pool(&self) -> Arc<TransferPool> {
+        self.transfer_pool.clone()
     }
 
     pub(crate) fn replay_session(&self, session_id: &str) -> Option<crate::shared_ssh::ReplaySnapshot> {
@@ -477,6 +508,16 @@ impl SessionHub {
         let cols = clamp_cols(cols, 80);
         let rows = clamp_rows(rows, 24);
         let channel = open_shell(&pty_session, cols, rows)?;
+        // 侧通道连接直接放入共享辅助池：首个目录列举/监控探针零握手复用，并可与其它并发操作各占连接。
+        // 首次连接刚记住主机指纹，池键必须用更新后的主机记录重新解析，否则键不一致会永久复用不到。
+        let pool_key = {
+            let guard = lock(hosts);
+            match crate::ssh::resolve_targets(&guard, &leaf.id) {
+                Ok(refreshed) => TransferPool::chain_key(&refreshed),
+                Err(_) => TransferPool::chain_key(&chain),
+            }
+        };
+        self.transfer_pool.checkin(pool_key, side_session);
 
         let id = Uuid::new_v4().to_string();
         let shell_kind = {
@@ -498,16 +539,20 @@ impl SessionHub {
         self.register_mind(&id, shell_kind, None, "ssh", &leaf.alias, Some(leaf.id.clone()));
         let stop = Arc::new(AtomicBool::new(false));
         let pty = PtySsh::spawn(pty_session, channel, self.events.clone(), id.clone(), stop.clone());
-        let side = SideSsh::spawn(side_session, id.clone());
         let probes = Arc::new(Mutex::new(None));
-        let remote = RemoteTab { pty, side: side.clone(), probes: probes.clone() };
+        let aux = AuxSsh {
+            pool: self.transfer_pool.clone(),
+            hosts: hosts.clone(),
+            host_id: leaf.id.clone(),
+        };
+        let remote = RemoteTab { pty, aux: aux.clone(), probes: probes.clone() };
 
         let metrics_id = id.clone();
         let metrics_stop = stop.clone();
         let metrics_events = self.events.clone();
         let interval = self.interval.clone();
         let watch = Arc::clone(&self.metrics_watch);
-        std::thread::spawn(move || metrics_loop(side, probes, metrics_events, metrics_stop, interval, metrics_id, watch));
+        std::thread::spawn(move || metrics_loop(aux, probes, metrics_events, metrics_stop, interval, metrics_id, watch));
 
         let info = ConnectInfo {
             session_id: id.clone(),
@@ -535,6 +580,7 @@ impl SessionHub {
     pub fn close_session(&self, session_id: &str) -> bool {
         let tab = lock(&self.tabs).remove(session_id);
         let Some(tab) = tab else { return false };
+        let closing_host_id = tab.host_id.clone();
         self.broadcast(json!({"type": "session:closed", "sessionId": session_id}));
         self.events.forget_session(session_id);
         self.metrics_watch.notify_all();
@@ -563,7 +609,15 @@ impl SessionHub {
             }
             TabIo::Remote(remote) => {
                 remote.pty.close();
-                remote.side.close();
+            }
+        }
+        // 该主机不再有任何打开标签时同步释放目录快照，避免缓存与已结束会话一起滞留。
+        if let Some(host_id) = closing_host_id {
+            let still_open = lock(&self.tabs)
+                .values()
+                .any(|tab| tab.host_id.as_deref() == Some(host_id.as_str()));
+            if !still_open {
+                self.dir_cache.invalidate_host(&host_id);
             }
         }
         true
@@ -574,6 +628,7 @@ impl SessionHub {
         for id in ids {
             self.close_session(&id);
         }
+        self.dir_cache.clear();
     }
 
     pub fn dispatch(&self, raw: &str) {
@@ -964,28 +1019,27 @@ impl SessionHub {
         }
     }
 
-    /// SFTP listings and transfers for this tab. `PtySsh` has no `call`, so this cannot enter the shell actor.
+    /// 非 PTY 操作通过共享辅助连接池执行；并发操作各占一条独立 SSH 连接，不会被单线程 actor 串行化。
     pub fn with_ssh<T: Send + 'static>(
         &self,
         session_id: &str,
         op: impl FnOnce(&Session) -> Result<T, String> + Send + 'static,
     ) -> Result<T, String> {
-        self.remote(session_id)?.side.call(op)?
+        self.remote(session_id)?.aux.call(op)
     }
 
-    /// 供流式大文件传输/目录打包使用，不受短请求 30 秒超时限制。
+    /// 兼容旧调用：辅助池本身没有 30 秒短请求墙钟限制，由具体 SSH 操作自身控制超时。
     pub fn with_ssh_unbounded<T: Send + 'static>(
         &self,
         session_id: &str,
         op: impl FnOnce(&Session) -> Result<T, String> + Send + 'static,
     ) -> Result<T, String> {
-        self.remote(session_id)?.side.call_unbounded(op)?
+        self.remote(session_id)?.aux.call(op)
     }
 
     pub fn sample_metrics(&self, session_id: &str) -> Result<crate::monitor::ServerMetrics, String> {
         let remote = self.remote(session_id)?;
-        let side = remote.side.clone();
-        sample_probe(&side, &remote.probes)
+        sample_probe(&remote.aux, &remote.probes)
     }
 
     fn remote(&self, session_id: &str) -> Result<RemoteTab, String> {
@@ -1136,12 +1190,6 @@ fn snapshot(session_id: &str, mind: &TabMind) -> Option<JobView> {
         streams: "merged".into(),
         waiting_for_input,
     })
-}
-
-fn hub_notify_lagged(weak: &std::sync::Weak<SessionHub>, dropped: u64) {
-    if let Some(hub) = weak.upgrade() {
-        hub.events.send_text(json!({"type": "term:lagged", "dropped": dropped}).to_string());
-    }
 }
 
 fn apply_terminal_output(event: &HubEvent, hub: &SessionHub) {

@@ -627,7 +627,8 @@ impl McpHandler {
             .map(|v| v.session_id)
     }
 
-    /// 统一获取主机 SSH 会话：短耗时操作优先复用工作台标签侧通道，其次借用空闲连接池，最后新建连接。
+    /// 统一获取主机 SSH 会话：短耗时操作优先复用工作台共享辅助连接池，其次借用 MCP 空闲连接池，最后新建连接。
+    /// 辅助池并发时会给每个操作分配独立连接，不会与大目录列举或监控探针串行排队。
     /// 一旦交给会话就不再重放操作，传输异常只淘汰借出的连接。
     pub(crate) fn with_host_ssh<T, F>(
         &self,
@@ -647,11 +648,15 @@ impl McpHandler {
         if prefer_tab_side {
             if let (Some(hub), Some(tab_id)) = (&self.terminals, self.find_open_ssh_tab(&leaf_id)) {
                 let op_clone = op.clone();
-                match hub.with_ssh(&tab_id, move |sess| Ok(op_clone(sess))) {
-                    Ok(Ok(val)) => return Ok((val, "tab_side")),
-                    Ok(Err(SshOpError::App(msg))) | Ok(Err(SshOpError::Discard(msg))) => return Err(msg),
-                    Ok(Err(SshOpError::Transport(msg))) => return Err(format!("连接中断，结果未确认，请先核对远端状态。{msg}")),
-                    Err(hub_err) => return Err(hub_err),
+                match hub.with_ssh(&tab_id, move |sess| match op_clone(sess) {
+                    Ok(val) => Ok(val),
+                    Err(SshOpError::App(msg)) | Err(SshOpError::Discard(msg)) => Err(msg),
+                    Err(SshOpError::Transport(msg)) => {
+                        Err(format!("连接中断，结果未确认，请先核对远端状态。{msg}"))
+                    }
+                }) {
+                    Ok(val) => return Ok((val, "tab_pool")),
+                    Err(err) => return Err(err),
                 }
             }
         }

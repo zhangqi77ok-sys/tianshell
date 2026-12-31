@@ -32,6 +32,7 @@ impl PtySsh {
                     events,
                     id,
                     buf: [0u8; 32 * 1024],
+                    batch: Vec::new(),
                 };
                 pty_actor_loop(shell, rx, stop);
             })
@@ -58,6 +59,8 @@ struct SshShell {
     events: Arc<EventBus>,
     id: String,
     buf: [u8; 32 * 1024],
+    /// 跨 drain 复用的事件聚合缓冲区，空闲轮询时不分配内存。
+    batch: Vec<u8>,
 }
 
 impl ShellIo for SshShell {
@@ -66,7 +69,7 @@ impl ShellIo for SshShell {
     }
 
     fn drain(&mut self) -> DrainResult {
-        drain_shell(&mut self.channel, &mut self.buf, &self.events, &self.id)
+        drain_shell(&mut self.channel, &mut self.buf, &mut self.batch, &self.events, &self.id)
     }
 
     /// 直接写 SSH 通道，不在本地缓存按键。
@@ -100,6 +103,7 @@ impl ShellIo for SshShell {
 fn drain_shell(
     channel: &mut Channel,
     buf: &mut [u8],
+    batch: &mut Vec<u8>,
     events: &EventBus,
     id: &str,
 ) -> DrainResult {
@@ -107,10 +111,10 @@ fn drain_shell(
     // 既减少广播/JSON/WebSocket 次数，也让 PTY 线程在读满预算后立即继续下一轮而不等待输入。
     const READ_BUDGET: usize = 8;
     const BATCH_BYTES: usize = 64 * 1024;
+    batch.clear();
     let mut total = 0usize;
     let mut more = false;
     let mut closed = false;
-    let mut batch: Vec<u8> = Vec::with_capacity(BATCH_BYTES + 32 * 1024);
     for read_index in 0..READ_BUDGET {
         match channel.read(buf) {
             Ok(0) => {
@@ -119,9 +123,12 @@ fn drain_shell(
             }
             Ok(n) => {
                 total += n;
+                if batch.capacity() == 0 {
+                    batch.reserve(BATCH_BYTES + 32 * 1024);
+                }
                 batch.extend_from_slice(&buf[..n]);
                 if batch.len() >= BATCH_BYTES {
-                    emit_data(events, id, &batch);
+                    emit_data(events, id, batch);
                     batch.clear();
                 }
                 if read_index + 1 == READ_BUDGET {
@@ -140,6 +147,9 @@ fn drain_shell(
         match stderr.read(buf) {
             Ok(n) if n > 0 => {
                 total += n;
+                if batch.capacity() == 0 {
+                    batch.reserve(BATCH_BYTES + 32 * 1024);
+                }
                 batch.extend_from_slice(&buf[..n]);
             }
             Ok(_) => {}
@@ -148,7 +158,8 @@ fn drain_shell(
         }
     }
     if !batch.is_empty() {
-        emit_data(events, id, &batch);
+        emit_data(events, id, batch);
+        batch.clear();
     }
     if closed {
         DrainResult::Closed

@@ -46,7 +46,7 @@ use crate::transfer::{
     choose_worker_count, download_archive_to_disk, download_sftp_file_to_disk,
     is_allowed_local_open_path, parse_http_range, stream_sftp_download_parallel,
     stream_sftp_download_single, ChunkUploadRegistry, ChunkUploadSession, DiskDownloadResult,
-    RangeParse, SpeedMeter, StreamDownloadResult, TransferPool, DEFAULT_PARALLEL_WORKERS,
+    RangeParse, SpeedMeter, StreamDownloadResult, DEFAULT_PARALLEL_WORKERS,
     PARALLEL_THRESHOLD_BYTES, UPLOAD_CHUNK_BYTES,
 };
 use crate::types::{effective_download_dir, AppSettings};
@@ -130,6 +130,7 @@ pub fn start_workbench(options: ServerOptions) -> Result<RunningServer, String> 
     let tunnels = Arc::new(TunnelManager::new());
     let bindings = Arc::new(BindingStore::open(data_dir.join("bindings.json")).map_err(|err| err.to_string())?);
     let desktop_grant = uuid::Uuid::new_v4().to_string();
+    let transfer_pool = hub.transfer_pool();
     let state = AppState {
         instance_id: uuid::Uuid::new_v4(),
         desktop_grant: desktop_grant.clone(),
@@ -155,7 +156,7 @@ pub fn start_workbench(options: ServerOptions) -> Result<RunningServer, String> 
             token: token.clone(),
         })),
         transfers: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
-        transfer_pool: Arc::new(TransferPool::new()),
+        transfer_pool,
         chunk_uploads: Arc::new(ChunkUploadRegistry::new()),
         downloaded_files: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
         download_grants: Arc::new(std::sync::Mutex::new(DownloadGrants::new())),
@@ -831,6 +832,7 @@ async fn save_host(_auth: Authed, State(state): State<AppState>, headers: Header
 async fn delete_host(_auth: Authed, State(state): State<AppState>, IdPath(id): IdPath<String>) -> Response {
     match lock(&state.hosts).delete(&id) {
         Ok(true) => {
+            state.hub.dir_cache().invalidate_host(&id);
             notify_catalog(&state, "hosts");
             json_ok(json!(true))
         }
@@ -920,6 +922,10 @@ async fn batch_delete_hosts(
     };
     match lock(&state.hosts).delete_hosts(&ids) {
         Ok(deleted) => {
+            let cache = state.hub.dir_cache();
+            for id in &ids {
+                cache.invalidate_host(id);
+            }
             notify_catalog(&state, "hosts");
             json_ok(json!({ "deleted": deleted }))
         }
@@ -2989,17 +2995,16 @@ fn chosen_port(explicit: Option<u16>) -> Result<PortChoice, String> {
 
 /// 绑定工作台监听端口。Windows 上 Hyper-V/WSL 等会动态保留大段端口，默认端口落入保留区间时
 /// bind 会返回 WSAEACCES（PermissionDenied）而非 AddrInUse；此时为默认端口自动改用系统分配的
-/// 可用端口，避免用户什么都没做却启动失败。显式 --port / TIANSHELL_PORT 仍然严格报错。
+/// 可用端口，避免用户什么都没做却启动失败。AddrInUse 说明已有进程占用，仍应报错而不是静默
+/// 启动第二实例；显式 --port / TIANSHELL_PORT 也始终严格报错。
+fn should_fallback_port(err: &std::io::Error, allow_fallback: bool) -> bool {
+    allow_fallback && err.kind() == std::io::ErrorKind::PermissionDenied
+}
+
 async fn bind_workbench_listener(port: u16, allow_fallback: bool) -> Result<tokio::net::TcpListener, String> {
     match tokio::net::TcpListener::bind(("127.0.0.1", port)).await {
         Ok(listener) => Ok(listener),
-        Err(err)
-            if allow_fallback
-                && matches!(
-                    err.kind(),
-                    std::io::ErrorKind::AddrInUse | std::io::ErrorKind::PermissionDenied
-                ) =>
-        {
+        Err(err) if should_fallback_port(&err, allow_fallback) => {
             match tokio::net::TcpListener::bind(("127.0.0.1", 0)).await {
                 Ok(listener) => {
                     let fallback_port = listener.local_addr().map(|addr| addr.port()).unwrap_or(0);
@@ -3064,19 +3069,23 @@ fn launch_browser(url: &str) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn only_permission_denied_errors_trigger_default_port_fallback() {
+        let denied = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        let in_use = std::io::Error::from(std::io::ErrorKind::AddrInUse);
+        assert!(should_fallback_port(&denied, true));
+        assert!(!should_fallback_port(&in_use, true));
+        assert!(!should_fallback_port(&denied, false));
+    }
+
     #[tokio::test]
-    async fn default_port_falls_back_when_occupied_but_explicit_port_does_not() {
+    async fn occupied_port_fails_instead_of_starting_second_instance() {
         let occupied = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let busy_port = occupied.local_addr().unwrap().port();
 
-        let fallback = bind_workbench_listener(busy_port, true)
+        let err = bind_workbench_listener(busy_port, true)
             .await
-            .expect("default port should fall back to an available port");
-        assert_ne!(fallback.local_addr().unwrap().port(), busy_port);
-
-        let err = bind_workbench_listener(busy_port, false)
-            .await
-            .expect_err("explicitly requested port must fail instead of silently moving");
+            .expect_err("occupied port must not silently fall back and start a second instance");
         assert!(err.contains(&format!("127.0.0.1:{busy_port}")), "unexpected error: {err}");
     }
 

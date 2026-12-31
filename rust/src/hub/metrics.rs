@@ -1,13 +1,13 @@
 use super::*;
 
-/// One probe on the side session. A stuck `df` or `ps` gives up after 5s so the
-/// next SFTP job can run. The shell actor never sees it. The timeout is cleared
-/// before the call returns, so a later transfer is not cut off at 5 seconds.
-fn exec_probe(ssh: &SideSsh) -> Result<String, String> {
+/// One probe on a pooled auxiliary connection. A stuck `df` or `ps` gives up after 5s so
+/// the next SFTP/monitor job is not delayed. The PTY shell actor never sees it. The timeout
+/// is cleared before the call returns, so a later transfer is not cut off at 5 seconds.
+fn exec_probe(ssh: &AuxSsh) -> Result<String, String> {
     ssh.call(|session| {
         let _reset = ResetTimeout::arm(session, 5_000);
         exec_command(session, PROBE_COMMAND).map(|item| item.stdout).map_err(|err| err.to_string())
-    })?
+    })
 }
 
 struct ResetTimeout<'a>(&'a Session, u32);
@@ -27,14 +27,14 @@ impl Drop for ResetTimeout<'_> {
 }
 
 /// 远端采样在锁外完成，锁内只更新上一拍数据。
-pub(super) fn sample_probe(ssh: &SideSsh, probes: &Mutex<Option<ProbeHistory>>) -> Result<crate::monitor::ServerMetrics, String> {
+pub(super) fn sample_probe(ssh: &AuxSsh, probes: &Mutex<Option<ProbeHistory>>) -> Result<crate::monitor::ServerMetrics, String> {
     let raw = exec_probe(ssh)?;
     let mut previous = lock(probes);
     poll_probe(&mut previous, Instant::now(), || Ok(raw))
 }
 
 pub(super) fn metrics_loop(
-    ssh: SideSsh,
+    ssh: AuxSsh,
     probes: Arc<Mutex<Option<ProbeHistory>>>,
     events: Arc<EventBus>,
     stop: Arc<AtomicBool>,

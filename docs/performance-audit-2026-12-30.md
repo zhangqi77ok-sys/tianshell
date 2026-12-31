@@ -557,3 +557,25 @@ async function refreshLive(kind: string): Promise<void> {
 - **现象**：Windows 上启动 v0.0.7 弹窗报错 `无法在 127.0.0.1:53921 启动工作台: ... os error 10013`。排查确认 `netsh interface ipv4 show excludedportrange protocol=tcp` 中 `53875–53974` 被系统动态排除（Hyper-V/WSL 保留端口区间），默认端口 53921 无法绑定，返回 `WSAEACCES`（`PermissionDenied`），并非程序已被占用。
 - **修复**：`chosen_port` 返回是否允许回退；仅当未显式传 `--port` 且未设置 `TIANSHELL_PORT` 时，默认端口绑定遇到 `AddrInUse` / `PermissionDenied` 自动改用 `127.0.0.1:0`（系统分配可用端口），并用实际端口写入 `runtime.json`、启动日志和 MCP 客户端同步；显式指定端口仍严格失败，不静默改端口。帮助文案同步说明。
 - **验证**：新增 `default_port_falls_back_when_occupied_but_explicit_port_does_not` 测试（`http_server::tests` 13/13 通过）；真实启动验证默认端口落入本机排除区间时自动回退并正常监听、写入实际端口。
+
+---
+
+## 14. v0.0.9 连接与事件流架构整合（2026-12-31）
+
+### 14.1 架构改动
+
+- **EventBus 生产者与屏幕解析解耦**：`EventBus` 增加独立无损 pump 通道（`OnceLock<mpsc::Sender<HubEvent>>`），`SessionHub::new` 把终端屏幕/历史解析线程注册到该通道；广播队列仅服务 WebSocket 等订阅者。`send_term`/`send_text` 同步更新回放缓冲后非阻塞投递给 pump 和 tokio broadcast，彻底删除 `send_when_room` 的 200×2ms 自旋等待。慢订阅者触发 `Lagged` 后仍由 `ws_loop` 发送 `term:lagged`、重置并按 2MB 回放缓冲重同步，PTY 线程不再被慢客户端阻塞。
+- **统一辅助 SSH 连接池**：删除每标签单线程 `SideSsh` actor 及侧通道任务队列。`SessionHub` 持有 `TransferPool`（`AppState.transfer_pool` 复用同一实例），`open_ssh` 把并行握手的侧通道连接直接投入池中作为首个空闲连接（首次连接后按更新过的主机指纹重新解析池键，保证零额外握手即可复用）。`AuxSsh` 封装借出/归还：HTTP 的 SFTP 列表、属性、文本读写、目录写操作，监控探针，MCP 短操作和既有上传下载/分片传输全部共享连接池但并发时各占独立连接；操作失败保守丢弃该连接，下次自动重拨。
+- **生命周期与缓存收口**：`DirListCache` 命中更新 LRU、插入前清理过期条目、新增 `clear()`；`close_session` 在主机最后一个标签关闭时失效该主机目录缓存，`close_all` 清空缓存，HTTP 删除/批量删除主机同步失效；`SshShell` 复用 PTY 批处理缓冲避免空闲轮询分配；端口回退仅限 `PermissionDenied`，`AddrInUse` 仍严格报错。
+
+### 14.2 测试与端到端验证
+
+- 前端：`npm run typecheck`、`npm test` 55/55、`npm run build` 通过。
+- Rust：`cargo check --locked --all-targets` 通过；`cargo test --locked --lib` 172 通过，4 个依赖 ConPTY 的 `hub::*` 本地终端测试因当前自动化会话无伪控制台（`HRESULT -2147024890`）失败（与基线一致）；`shared_ssh::tests` 7/7（新增慢广播订阅者不阻塞发送且 pump 无损、回放完整的测试），`http_server::tests` 14/14，`sftp::tests` 25/25。
+- 真实测试环境（本机 Node ssh2 SSH/SFTP 服务 + 真实 `tianshell.exe serve` + 无头 Chrome / Node WebSocket 客户端）。当前机器同时运行多个 IDE/Vite/Chat 应用，绝对耗时波动明显，因此采用同一时段交替运行新旧版本的相对对比：
+  - **连接隔离（HTTP SFTP `/bigdir` 10,020 项 refresh 与 `/metrics` 并发，30ms 后发起 metrics）**：
+    - v0.0.8 旧版（单 `SideSsh` 串行）：旧版两次 metrics 分别为 453 / 2,685 ms，其中第二次几乎与 list 的 2,711 ms 同步结束（被目录列举阻塞）。
+    - v0.0.9 新版（共享池独立借出）：metrics 分别为 430 / 184 ms，同轮 list 为 1,618 / 1,744 ms（metrics 不再等待目录列举完成）。
+  - **后端 WebSocket 终端 10 MiB burst（交替）**：新版 2,066 / 1,681 ms vs 旧版 2,702 / 1,871 ms；均收到完整 10,490,481 字节，新版本 `lagged=0`，回放/重置行为正常。
+  - **功能验证**：SFTP `/bigdir` 10,020 项打开 DOM 仍为 444 节点/145 按钮/33 复选框，滚动约 16.8–26.8 ms/帧，全选 39–50 ms；监控 6.2 s 采样新建元素 0、磁盘/进程行正常；终端画面 `BURST_DONE` 与中文输出正确。
+  - 说明：受当前机器负载影响，浏览器终端绝对耗时波动大（旧版单次可到 24.8 s、新版 4.8–11.2 s），不作为结论依据；以交替后端 WS 与隔离对比为准。真实安装版将在构建后做最终功能验收。
