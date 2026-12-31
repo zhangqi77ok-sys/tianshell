@@ -36,6 +36,8 @@ class FakeEl {
   disabled = false;
   type = '';
   files: FileList | null = null;
+  checked = false;
+  indeterminate = false;
   selectionStart = 0;
   selectionEnd = 0;
   shown = false;
@@ -134,6 +136,9 @@ function installDocument(): Map<string, FakeEl> {
     'sftp-table',
     'sftp-empty',
     'sftp-table-wrap',
+    'sftp-select-all',
+    'sftp-batch-count',
+    'sftp-batch-bar',
     'transfer-list',
     'transfer-summary',
     'editor-dialog',
@@ -222,8 +227,27 @@ export async function runSymlinkOpenFlow(): Promise<void> {
     entry('dangling', 'symlink'),
   ];
   const originalList = webApi.sftpList;
+  const originalPage = webApi.sftpListPage;
   const originalRead = webApi.sftpReadText;
   const originalWrite = webApi.sftpWriteText;
+  // 模拟服务端分页首屏：首屏只给第一页，完整列表仍通过 sftpList 补齐（与实际协议一致）。
+  webApi.sftpListPage = async (sid, path, opts = {}) => {
+    const all = await webApi.sftpList(sid, path, Boolean(opts.refresh));
+    const hidden = opts.showHidden ?? true;
+    const entries = all.filter((e) => hidden || !e.name.startsWith('.'));
+    const limit = opts.limit ?? 200;
+    const offset = opts.offset ?? 0;
+    const page = entries.slice(offset, offset + limit);
+    return {
+      dir: path,
+      path,
+      total: entries.length,
+      returned: page.length,
+      offset,
+      hasMore: offset + page.length < entries.length,
+      entries: page,
+    };
+  };
   webApi.sftpList = async (_sid, path) => {
     lists.push(path);
     await new Promise((resolve) => setTimeout(resolve, 20));
@@ -353,8 +377,35 @@ export async function runSymlinkOpenFlow(): Promise<void> {
     wrap.dispatch('scroll');
     await waitFor('滚动后应渲染中间行', () => namesIn(body).some((node) => node.textContent.includes('f-00500')));
     assert.ok(namesIn(body).length <= 40, `虚拟列表滚动后渲染行数过多: ${namesIn(body).length}`);
+
+    // 首屏补齐期间用户点全选：必须等完整列表到齐后选中全量，而不是只选首屏 200 项
+    let releaseFull!: () => void;
+    const fullGate = new Promise<void>((resolve) => { releaseFull = resolve; });
+    webApi.sftpListPage = async (_sid, path, opts = {}) => {
+      if (path !== '/delayed') throw new Error(`unexpected path ${path}`);
+      const limit = opts.limit ?? 200;
+      const page = bigEntries.slice(0, limit);
+      return {
+        dir: '/delayed', path: '/delayed', total: bigEntries.length, returned: page.length,
+        offset: 0, hasMore: page.length < bigEntries.length, entries: page,
+      };
+    };
+    webApi.sftpList = async (_sid, path) => {
+      if (path !== '/delayed') throw new Error(`unexpected path ${path}`);
+      await fullGate;
+      return bigEntries.map((item) => ({ ...item, path: `/delayed/${item.name}` }));
+    };
+    const delayedLoad = ctrl.load('/delayed', 'defer', true);
+    await waitFor('大目录应先显示首屏并标记补齐中', () => namesIn(body).length > 0 && byId.get('sftp-table')!.dataset.hydrating === '1');
+    const selectAll = byId.get('sftp-select-all') as FakeEl;
+    selectAll.checked = true;
+    selectAll.dispatch('change');
+    releaseFull();
+    await delayedLoad;
+    await waitFor('补齐完成后应按全量执行全选', () => (byId.get('sftp-batch-count')?.textContent || '').includes('10000'));
   } finally {
     webApi.sftpList = originalList;
+    webApi.sftpListPage = originalPage;
     webApi.sftpReadText = originalRead;
     webApi.sftpWriteText = originalWrite;
   }

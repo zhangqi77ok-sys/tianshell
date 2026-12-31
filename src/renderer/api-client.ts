@@ -7,6 +7,7 @@ import type {
   McpClientSyncItem,
   PublicHost,
   SftpEntry,
+  SftpListPage,
   TunnelRule,
   TunnelRuntime,
   UpdateState,
@@ -146,6 +147,31 @@ export const webApi = {
     apiRequest<{ dir: string; entries: SftpEntry[] }>(
       `/api/sessions/${encodeURIComponent(sid)}/sftp/list?path=${encodeURIComponent(dirPath)}&includeDir=true${refresh ? '&refresh=true' : ''}`,
     ),
+  sftpListPage: (
+    sid: string,
+    dirPath: string,
+    opts: {
+      offset?: number;
+      limit?: number;
+      sort?: 'name' | 'size' | 'mtime';
+      order?: 'asc' | 'desc';
+      showHidden?: boolean;
+      refresh?: boolean;
+    } = {},
+  ) => {
+    const params = new URLSearchParams({
+      path: dirPath,
+      includeDir: 'true',
+      paged: 'true',
+      offset: String(opts.offset ?? 0),
+      limit: String(opts.limit ?? 200),
+      showHidden: String(opts.showHidden ?? true),
+    });
+    if (opts.sort) params.set('sort', opts.sort);
+    if (opts.order) params.set('order', opts.order);
+    if (opts.refresh) params.set('refresh', 'true');
+    return apiRequest<SftpListPage>(`/api/sessions/${encodeURIComponent(sid)}/sftp/list?${params.toString()}`);
+  },
   sftpReadText: (sid: string, filePath: string) =>
     apiRequest<{ content: string; truncated: boolean }>(`/api/sessions/${encodeURIComponent(sid)}/sftp/text?path=${encodeURIComponent(filePath)}`),
   sftpWriteText: (sid: string, filePath: string, content: string) =>

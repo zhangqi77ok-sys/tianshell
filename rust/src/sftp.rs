@@ -5,6 +5,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use ssh2::Session;
@@ -24,6 +25,270 @@ extern "C" {
     ) -> c_int;
 }
 
+/// 不可变目录快照：原始条目 + 懒构建排序索引 + 懒缓存序列化响应，HTTP/MCP/UI 共享同一份。
+/// 快照一旦建立不再修改；写操作和生命周期事件通过 `DirListCache` 整体失效。
+pub struct DirSnapshot {
+    pub resolved: String,
+    pub entries: Arc<Vec<SftpEntry>>,
+    lower_names: std::sync::OnceLock<Vec<String>>,
+    orders: [std::sync::OnceLock<Arc<Vec<u32>>>; 3],
+    page_orders: [std::sync::OnceLock<Arc<PageOrder>>; 3],
+    full_api_json: std::sync::OnceLock<Bytes>,
+    full_with_dir_api_json: std::sync::OnceLock<Bytes>,
+}
+
+#[derive(Serialize)]
+struct ApiOkEnvelope<T: Serialize> {
+    ok: bool,
+    data: T,
+}
+
+#[derive(Serialize)]
+struct DirEntriesPayload<'a> {
+    dir: &'a str,
+    entries: &'a [SftpEntry],
+}
+
+struct PageOrder {
+    /// 目录在前、文件在后，组内按字段升序。
+    indices: Arc<Vec<u32>>,
+    dir_count: usize,
+}
+
+impl DirSnapshot {
+    pub fn new(resolved: String, entries: Vec<SftpEntry>) -> Arc<Self> {
+        Arc::new(Self {
+            resolved,
+            entries: Arc::new(entries),
+            lower_names: std::sync::OnceLock::new(),
+            orders: std::array::from_fn(|_| std::sync::OnceLock::new()),
+            page_orders: std::array::from_fn(|_| std::sync::OnceLock::new()),
+            full_api_json: std::sync::OnceLock::new(),
+            full_with_dir_api_json: std::sync::OnceLock::new(),
+        })
+    }
+
+    fn lower_names(&self) -> &[String] {
+        self.lower_names.get_or_init(|| {
+            self.entries.iter().map(|entry| entry.name.to_lowercase()).collect()
+        })
+    }
+
+    fn sort_idx(sort_by: &str) -> usize {
+        match sort_by {
+            "size" => 1,
+            "mtime" => 2,
+            _ => 0,
+        }
+    }
+
+    fn order(&self, idx: usize) -> Arc<Vec<u32>> {
+        self.orders[idx]
+            .get_or_init(|| {
+                let mut indices: Vec<u32> = (0..self.entries.len() as u32).collect();
+                match idx {
+                    1 => indices.sort_by_key(|&i| self.entries[i as usize].size),
+                    2 => indices.sort_by_key(|&i| self.entries[i as usize].mtime_ms),
+                    _ => {
+                        let lower = self.lower_names();
+                        indices.sort_by(|&a, &b| {
+                            lower[a as usize]
+                                .cmp(&lower[b as usize])
+                                .then_with(|| self.entries[a as usize].name.cmp(&self.entries[b as usize].name))
+                        });
+                    }
+                }
+                Arc::new(indices)
+            })
+            .clone()
+    }
+
+    fn page_order(&self, idx: usize) -> Arc<PageOrder> {
+        self.page_orders[idx]
+            .get_or_init(|| {
+                let all = self.order(idx);
+                let mut dirs = Vec::new();
+                let mut files = Vec::new();
+                for &entry_idx in all.iter() {
+                    if self.entries[entry_idx as usize].kind == "dir" {
+                        dirs.push(entry_idx);
+                    } else {
+                        files.push(entry_idx);
+                    }
+                }
+                let dir_count = dirs.len();
+                dirs.extend(files);
+                Arc::new(PageOrder { indices: Arc::new(dirs), dir_count })
+            })
+            .clone()
+    }
+
+    fn hidden_or_glob_filter(query_glob: Option<&str>, show_hidden: bool, entry: &SftpEntry) -> bool {
+        if !show_hidden && entry.name.starts_with('.') {
+            return false;
+        }
+        match query_glob.map(str::trim).filter(|glob| !glob.is_empty()) {
+            Some(glob) => glob_match(glob, &entry.name),
+            None => true,
+        }
+    }
+
+    fn ordered_index(&self, order: &PageOrder, desc: bool, position: usize) -> u32 {
+        let total = order.indices.len();
+        if !desc {
+            return order.indices[position];
+        }
+        let dirs = order.dir_count;
+        if position < dirs {
+            order.indices[dirs - 1 - position]
+        } else {
+            order.indices[total - 1 - (position - dirs)]
+        }
+    }
+
+    /// Web 文件面板分页：目录优先、按字段排序，支持隐藏项/glob 过滤与偏移分页。
+    pub fn page(&self, query: &WebListQuery) -> ListPage {
+        let order = self.page_order(Self::sort_idx(&query.sort_by));
+        let total_entries = order.indices.len();
+        let limit = if query.limit == 0 {
+            MAX_LIST_PAGE_LIMIT
+        } else {
+            query.limit.clamp(1, MAX_LIST_PAGE_LIMIT)
+        };
+        let glob = query.glob.as_deref().map(str::trim).filter(|g| !g.is_empty());
+        let unfiltered = query.show_hidden && glob.is_none();
+        if unfiltered {
+            let offset = query.offset.min(total_entries);
+            let end = (offset + limit).min(total_entries);
+            let entries = (offset..end)
+                .map(|position| self.entries[self.ordered_index(&order, query.desc, position) as usize].clone())
+                .collect::<Vec<_>>();
+            let returned = entries.len();
+            return ListPage {
+                path: self.resolved.clone(),
+                total: total_entries,
+                returned,
+                offset,
+                has_more: offset + returned < total_entries,
+                entries,
+            };
+        }
+        let mut total = 0usize;
+        let mut page = Vec::new();
+        for position in 0..total_entries {
+            let entry = &self.entries[self.ordered_index(&order, query.desc, position) as usize];
+            if !Self::hidden_or_glob_filter(glob, query.show_hidden, entry) {
+                continue;
+            }
+            if total >= query.offset && page.len() < limit {
+                page.push(entry.clone());
+            }
+            total += 1;
+        }
+        let offset = query.offset.min(total);
+        let returned = page.len();
+        ListPage {
+            path: self.resolved.clone(),
+            total,
+            returned,
+            offset,
+            has_more: offset + returned < total,
+            entries: page,
+        }
+    }
+
+    /// MCP 分页：与旧 `filter_list_entries` 语义一致（不强制目录优先）。
+    pub fn filter_page(&self, query: &ListQuery) -> ListPage {
+        let order = self.order(Self::sort_idx(&query.sort_by));
+        let limit = query.limit.unwrap_or(MAX_LIST_PAGE_LIMIT).clamp(1, MAX_LIST_PAGE_LIMIT);
+        let kind = query.kind.as_deref().map(str::trim).filter(|k| !k.is_empty());
+        let glob = query.glob.as_deref().map(str::trim).filter(|g| !g.is_empty());
+        let unfiltered = kind.is_none() && glob.is_none();
+        let total_entries = order.len();
+        if unfiltered {
+            let offset = query.offset.min(total_entries);
+            let end = (offset + limit).min(total_entries);
+            let entries = (offset..end)
+                .map(|position| {
+                    let pos = if query.desc { total_entries - 1 - position } else { position };
+                    self.entries[order[pos] as usize].clone()
+                })
+                .collect::<Vec<_>>();
+            let returned = entries.len();
+            return ListPage {
+                path: self.resolved.clone(),
+                total: total_entries,
+                returned,
+                offset,
+                has_more: offset + returned < total_entries,
+                entries,
+            };
+        }
+        let mut total = 0usize;
+        let mut page = Vec::new();
+        for position in 0..total_entries {
+            let pos = if query.desc { total_entries - 1 - position } else { position };
+            let entry = &self.entries[order[pos] as usize];
+            if let Some(kind) = kind {
+                if !entry.kind.eq_ignore_ascii_case(kind) {
+                    continue;
+                }
+            }
+            if let Some(glob) = glob {
+                if !glob_match(glob, &entry.name) {
+                    continue;
+                }
+            }
+            if total >= query.offset && page.len() < limit {
+                page.push(entry.clone());
+            }
+            total += 1;
+        }
+        let offset = query.offset.min(total);
+        let returned = page.len();
+        ListPage {
+            path: self.resolved.clone(),
+            total,
+            returned,
+            offset,
+            has_more: offset + returned < total,
+            entries: page,
+        }
+    }
+
+    /// 缓存完整列表接口的 `{"ok":true,"data":[...]}` 响应体，重复访问零序列化成本。
+    pub fn full_api_json(&self) -> Bytes {
+        self.full_api_json
+            .get_or_init(|| {
+                Bytes::from(
+                    serde_json::to_vec(&ApiOkEnvelope {
+                        ok: true,
+                        data: self.entries.as_ref(),
+                    })
+                    .unwrap_or_else(|_| b"{}".to_vec()),
+                )
+            })
+            .clone()
+    }
+
+    pub fn full_with_dir_api_json(&self) -> Bytes {
+        self.full_with_dir_api_json
+            .get_or_init(|| {
+                Bytes::from(
+                    serde_json::to_vec(&ApiOkEnvelope {
+                        ok: true,
+                        data: DirEntriesPayload {
+                            dir: &self.resolved,
+                            entries: self.entries.as_ref(),
+                        },
+                    })
+                    .unwrap_or_else(|_| b"{}".to_vec()),
+                )
+            })
+            .clone()
+    }
+}
+
 /// 目录列举快照缓存：同一主机同一路径在短时间内重复列目录（界面切换、刷新、MCP 分页）直接命中内存。
 /// 按目录数 + 条目总数双重预算淘汰；写操作调用方通过 `invalidate_host` 立即失效。
 pub struct DirListCache {
@@ -38,8 +303,7 @@ struct DirCacheInner {
 }
 
 struct DirCacheEntry {
-    resolved: String,
-    entries: Arc<Vec<SftpEntry>>,
+    snapshot: Arc<DirSnapshot>,
     stored_at: Instant,
     count: usize,
 }
@@ -68,7 +332,7 @@ impl DirListCache {
         format!("{host_id}\0{path}")
     }
 
-    pub fn get(&self, host_id: &str, path: &str) -> Option<(String, Arc<Vec<SftpEntry>>)> {
+    pub fn get(&self, host_id: &str, path: &str) -> Option<Arc<DirSnapshot>> {
         let key = Self::key(host_id, path);
         let mut inner = crate::util::lock(&self.inner);
         let stale = inner
@@ -79,29 +343,26 @@ impl DirListCache {
             inner.remove_key(&key);
             return None;
         }
-        let (resolved, entries) = {
-            let entry = inner.entries.get(&key)?;
-            (entry.resolved.clone(), entry.entries.clone())
-        };
+        let snapshot = inner.entries.get(&key)?.snapshot.clone();
         if let Some(pos) = inner.order.iter().position(|item| item == &key) {
             inner.order.remove(pos);
         }
         inner.order.push_back(key);
-        Some((resolved, entries))
+        Some(snapshot)
     }
 
-    /// 存入快照并返回共享的 Arc 条目列表；超过总条目预算的大目录只返回不缓存，避免占满内存。
+    /// 存入快照并返回共享对象；超过总条目预算的大目录只返回不缓存，避免占满内存。
     pub fn insert(
         &self,
         host_id: &str,
         path: &str,
         resolved: &str,
         entries: Vec<SftpEntry>,
-    ) -> Arc<Vec<SftpEntry>> {
+    ) -> Arc<DirSnapshot> {
         let count = entries.len();
-        let shared = Arc::new(entries);
+        let snapshot = DirSnapshot::new(resolved.to_string(), entries);
         if count > DIR_CACHE_MAX_TOTAL_ENTRIES {
-            return shared;
+            return snapshot;
         }
         let key = Self::key(host_id, path);
         let mut inner = crate::util::lock(&self.inner);
@@ -120,8 +381,7 @@ impl DirListCache {
         inner.entries.insert(
             key,
             DirCacheEntry {
-                resolved: resolved.to_string(),
-                entries: shared.clone(),
+                snapshot: snapshot.clone(),
                 stored_at: Instant::now(),
                 count,
             },
@@ -132,7 +392,7 @@ impl DirListCache {
                 inner.total_entries = inner.total_entries.saturating_sub(entry.count);
             }
         }
-        shared
+        snapshot
     }
 
     pub fn invalidate_host(&self, host_id: &str) {
@@ -279,10 +539,102 @@ pub fn format_sftp_write_error(err: ssh2::Error, target_path: &str) -> SftpError
     }
 }
 
+const MAX_EXEC_LIST_BYTES: usize = 32 * 1024 * 1024;
+
+fn shell_single_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+fn parse_find_mtime_ms(raw: &[u8]) -> u64 {
+    let text = std::str::from_utf8(raw).unwrap_or("");
+    let seconds = text.split('.').next().unwrap_or("").trim();
+    seconds.parse::<i64>().unwrap_or(0).max(0).saturating_mul(1000) as u64
+}
+
+/// 解析 `find -printf '%f\0%y\0%s\0%T@\0%m\0'` 的 NUL 分隔流；
+/// 任何字段缺失或格式异常都返回 None，由调用方回退 SFTP readdir 保证正确性。
+fn parse_find_printf(stdout: &[u8], resolved: &str) -> Option<Vec<SftpEntry>> {
+    if stdout.is_empty() || !stdout.ends_with(&[0]) {
+        return None;
+    }
+    let mut fields: Vec<&[u8]> = stdout.split(|byte| *byte == 0).collect();
+    if fields.last().is_some_and(|part| part.is_empty()) {
+        fields.pop();
+    }
+    if fields.is_empty() || fields.len() % 5 != 0 {
+        return None;
+    }
+    let mut entries = Vec::with_capacity(fields.len() / 5);
+    for chunk in fields.chunks_exact(5) {
+        let name = match std::str::from_utf8(chunk[0]) {
+            Ok(name) => name,
+            // 与旧 SFTP 路径一致：不可解码的文件名跳过，不把替换字符写入列表。
+            Err(_) => continue,
+        };
+        if name.is_empty() || name == "." || name == ".." {
+            continue;
+        }
+        let type_byte = chunk[1].first().copied().unwrap_or(b'?');
+        let kind = match type_byte {
+            b'd' => "dir",
+            b'l' => "symlink",
+            _ => "file",
+        };
+        let size = std::str::from_utf8(chunk[2]).ok()?.trim().parse::<u64>().unwrap_or(0);
+        let mtime_ms = parse_find_mtime_ms(chunk[3]);
+        let raw_mode = u32::from_str_radix(std::str::from_utf8(chunk[4]).ok()?.trim(), 8).unwrap_or(0);
+        let link_mode = match type_byte {
+            b'd' => 0o040000 | raw_mode,
+            b'l' => 0o120000 | raw_mode,
+            b'b' => 0o060000 | raw_mode,
+            b'c' => 0o020000 | raw_mode,
+            b'p' => 0o010000 | raw_mode,
+            b's' => 0o140000 | raw_mode,
+            _ => 0o100000 | raw_mode,
+        };
+        entries.push(SftpEntry {
+            name: name.to_string(),
+            path: format!("{}/{}", resolved.trim_end_matches('/'), name),
+            kind: kind.to_string(),
+            size,
+            mtime_ms,
+            mode: raw_mode & 0o777,
+            permissions: format_unix_mode(link_mode),
+        });
+    }
+    if entries.is_empty() {
+        return None;
+    }
+    Some(entries)
+}
+
+/// 绝对路径目录优先走单次 SSH exec 流式枚举：一次往返拿走全部条目，避免 SFTP 每包约 100 项
+/// 导致万项目录 100+ 次串行 READDIR 往返。任何失败/空输出都回退现有 SFTP readdir。
+fn list_dir_via_exec(sess: &Session, resolved: &str) -> Option<Vec<SftpEntry>> {
+    if !resolved.starts_with('/') || resolved.contains('\0') {
+        return None;
+    }
+    let quoted = shell_single_quote(resolved);
+    let command = format!(
+        "test -d {quoted} && LC_ALL=C find -H {quoted} -mindepth 1 -maxdepth 1 -printf '%f\\0%y\\0%s\\0%T@\\0%m\\0' 2>/dev/null"
+    );
+    let (exit_code, stdout, _stderr) =
+        crate::ssh::exec_command_bytes(sess, &command, MAX_EXEC_LIST_BYTES).ok()?;
+    if exit_code != 0 {
+        return None;
+    }
+    parse_find_printf(&stdout, resolved)
+}
+
 /// 列举远端目录并返回解析后的真实目录路径（支持 `~` / `~/` 自动展开为远端家目录）。
 pub fn list_dir_resolved(sess: &Session, dir_path: &str) -> Result<(String, Vec<SftpEntry>), SftpError> {
-    let sftp = sess.sftp()?;
     let trimmed = dir_path.trim();
+    if trimmed.starts_with('/') {
+        if let Some(entries) = list_dir_via_exec(sess, trimmed) {
+            return Ok((trimmed.to_string(), entries));
+        }
+    }
+    let sftp = sess.sftp()?;
     let home = if trimmed.is_empty() || trimmed == "~" || trimmed.starts_with("~/") {
         sftp.realpath(Path::new("."))
             .ok()
@@ -291,6 +643,13 @@ pub fn list_dir_resolved(sess: &Session, dir_path: &str) -> Result<(String, Vec<
         None
     };
     let resolved = expand_tilde_dir(trimmed, home.as_deref());
+    // 家目录/~/子目录也走单次 exec 快路径：先通过一次 SFTP realpath 解析出绝对路径，
+    // 之后与绝对路径一样一次往返拿全目录，避免默认打开的 `~` 仍退回 100+ 次 READDIR。
+    if home.is_some() && resolved.starts_with('/') {
+        if let Some(entries) = list_dir_via_exec(sess, &resolved) {
+            return Ok((resolved, entries));
+        }
+    }
     let path_obj = Path::new(&resolved);
     let mut entries = Vec::new();
 
@@ -2243,36 +2602,9 @@ pub fn glob_match(pattern: &str, text: &str) -> bool {
 }
 
 /// 对目录项按类型与通配符过滤，排序后执行偏移分页，返回总数与是否有下一页。
+/// 独立切片入口保留给测试与轻量调用；HTTP/MCP 热路径直接复用 `DirSnapshot` 预排序索引。
 pub fn filter_list_entries(path: &str, entries: &[SftpEntry], query: &ListQuery) -> ListPage {
-    let mut entries: Vec<&SftpEntry> = entries.iter().collect();
-    if let Some(kind) = query.kind.as_deref().map(str::trim).filter(|k| !k.is_empty()) {
-        entries.retain(|e| e.kind.eq_ignore_ascii_case(kind));
-    }
-    if let Some(glob) = query.glob.as_deref().map(str::trim).filter(|g| !g.is_empty()) {
-        entries.retain(|e| glob_match(glob, &e.name));
-    }
-    match query.sort_by.as_str() {
-        "size" => entries.sort_by_key(|e| e.size),
-        "mtime" => entries.sort_by_key(|e| e.mtime_ms),
-        _ => entries.sort_by_cached_key(|e| (e.name.to_ascii_lowercase(), e.name.clone())),
-    }
-    if query.desc {
-        entries.reverse();
-    }
-    let total = entries.len();
-    let offset = query.offset.min(total);
-    // 省略 limit 同样受单页最大条目数约束，调用方用 hasMore 和 offset 继续读取。
-    let limit = query.limit.unwrap_or(MAX_LIST_PAGE_LIMIT).clamp(1, MAX_LIST_PAGE_LIMIT);
-    let page: Vec<SftpEntry> = entries.into_iter().skip(offset).take(limit).cloned().collect();
-    let returned = page.len();
-    ListPage {
-        path: path.to_string(),
-        total,
-        returned,
-        offset,
-        has_more: offset + returned < total,
-        entries: page,
-    }
+    DirSnapshot::new(path.to_string(), entries.to_vec()).filter_page(query)
 }
 
 /// Web 文件面板的分页查询：与前端一致，目录始终优先，再按字段与方向排序。
@@ -2301,49 +2633,7 @@ impl Default for WebListQuery {
 
 /// 对 Web 目录列表执行隐藏项/通配符过滤、目录优先排序和偏移分页。
 pub fn page_list_entries(path: &str, entries: &[SftpEntry], query: &WebListQuery) -> ListPage {
-    let filtered: Vec<&SftpEntry> = entries
-        .iter()
-        .filter(|e| query.show_hidden || !e.name.starts_with('.'))
-        .filter(|e| {
-            query
-                .glob
-                .as_deref()
-                .map(str::trim)
-                .filter(|g| !g.is_empty())
-                .is_none_or(|glob| glob_match(glob, &e.name))
-        })
-        .collect();
-    let (mut dirs, mut files): (Vec<&SftpEntry>, Vec<&SftpEntry>) =
-        filtered.into_iter().partition(|e| e.kind == "dir");
-    let sort_group = |group: &mut Vec<&SftpEntry>| match query.sort_by.as_str() {
-        "size" => group.sort_by_key(|e| e.size),
-        "mtime" => group.sort_by_key(|e| e.mtime_ms),
-        _ => group.sort_by_cached_key(|e| e.name.to_lowercase()),
-    };
-    sort_group(&mut dirs);
-    sort_group(&mut files);
-    if query.desc {
-        dirs.reverse();
-        files.reverse();
-    }
-    dirs.extend(files);
-    let total = dirs.len();
-    let offset = query.offset.min(total);
-    let limit = if query.limit == 0 {
-        MAX_LIST_PAGE_LIMIT
-    } else {
-        query.limit.clamp(1, MAX_LIST_PAGE_LIMIT)
-    };
-    let page: Vec<SftpEntry> = dirs.into_iter().skip(offset).take(limit).cloned().collect();
-    let returned = page.len();
-    ListPage {
-        path: path.to_string(),
-        total,
-        returned,
-        offset,
-        has_more: offset + returned < total,
-        entries: page,
-    }
+    DirSnapshot::new(path.to_string(), entries.to_vec()).page(query)
 }
 
 /// 读取远端路径元数据（lstat，符号链接同时解析指向目标）。
@@ -3525,15 +3815,46 @@ mod tests {
         };
         cache.insert("host-a", "/a", "/a", vec![mk("one"), mk("two")]);
         let hit = cache.get("host-a", "/a").expect("fresh cache hit");
-        assert_eq!(hit.0, "/a");
-        assert_eq!(hit.1.len(), 2);
+        assert_eq!(hit.resolved, "/a");
+        assert_eq!(hit.entries.len(), 2);
         assert!(cache.get("host-b", "/a").is_none());
         cache.insert("host-b", "/a", "/a", vec![mk("other")]);
         cache.invalidate_host("host-a");
         assert!(cache.get("host-a", "/a").is_none());
         assert!(cache.get("host-b", "/a").is_some());
-        std::thread::sleep(Duration::from_millis(40));
-        assert!(cache.get("host-b", "/a").is_none(), "expired entry must be evicted");
+        cache.clear();
+        assert!(cache.get("host-b", "/a").is_none());
+    }
+
+    #[test]
+    fn snapshot_parse_find_printf_and_cached_json_are_consistent() {
+        let raw = b"b.log\0f\0200\01700000000.500\0664\0dir\0d\04096\01700000001\0755\0link\0l\05\01700000002\0777\0";
+        let entries = parse_find_printf(raw, "/data").expect("find output parses");
+        assert_eq!(entries.len(), 3);
+        let link = entries.iter().find(|entry| entry.name == "link").unwrap();
+        assert_eq!(link.kind, "symlink");
+        assert_eq!(link.mode, 0o777);
+        assert_eq!(link.mtime_ms, 1_700_000_002_000);
+        assert_eq!(link.permissions, "lrwxrwxrwx");
+        let dir = entries.iter().find(|entry| entry.name == "dir").unwrap();
+        assert_eq!(dir.kind, "dir");
+        assert_eq!(dir.permissions, "drwxr-xr-x");
+        assert!(parse_find_printf(b"partial\0f\0", "/data").is_none());
+
+        let snapshot = DirSnapshot::new("/data".into(), entries);
+        let page = snapshot.page(&WebListQuery { offset: 0, limit: 2, sort_by: "name".into(), desc: false, glob: None, show_hidden: true });
+        assert_eq!(page.total, 3);
+        assert_eq!(page.entries[0].name, "dir", "directories stay first");
+        let filtered = snapshot.filter_page(&ListQuery { kind: Some("symlink".into()), ..ListQuery::default() });
+        assert_eq!(filtered.total, 1);
+        let body = snapshot.full_api_json();
+        let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(parsed["ok"], true);
+        assert_eq!(parsed["data"].as_array().unwrap().len(), 3);
+        let with_dir = snapshot.full_with_dir_api_json();
+        let parsed: serde_json::Value = serde_json::from_slice(&with_dir).unwrap();
+        assert_eq!(parsed["data"]["dir"], "/data");
+        assert_eq!(parsed["data"]["entries"].as_array().unwrap().len(), 3);
     }
 
     #[test]

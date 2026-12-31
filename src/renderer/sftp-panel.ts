@@ -108,6 +108,7 @@ export class SftpController {
   private static readonly CACHE_TTL_MS = 30_000;
   private static readonly MAX_CACHE_ENTRIES = 50;
   private static readonly MAX_CACHE_TOTAL_ENTRIES = 60_000;
+  private static readonly FIRST_PAGE_SIZE = 200;
   private dataVersion = 0;
   private sortedCacheKey = '';
   private sortedCache: SftpEntry[] = [];
@@ -166,6 +167,8 @@ export class SftpController {
   private readonly retryableDownloads = new Map<string, { sid: string; remotePath: string; kind: 'file' | 'archive'; opts?: { compress?: boolean; items?: string[] } }>();
   private batchCancelGen = 0;
   private refreshTimer: number | null = null;
+  private hydrationPromise: Promise<void> | null = null;
+  private pendingSelectAll: boolean | null = null;
   private transferPanelOpen = false;
   private transferFilter: TransferFilter = 'all';
   private effectiveDownloadDir = '';
@@ -297,13 +300,13 @@ export class SftpController {
   }
 
   /** 列表内容变化时刷新排序/过滤缓存并重绘；签名相同则保持当前视图。 */
-  private showLoadedEntries(sid: string): void {
+  private showLoadedEntries(sid: string, preserveScroll = false): void {
     const visible = this.currentEntries;
     const sig = this.listingSignature(sid, this.currentDir, visible);
     if (sig === this.lastSig) return;
     this.lastSig = sig;
     this.invalidateDerivedCaches();
-    this.applyFilter();
+    this.applyFilter(!preserveScroll);
   }
 
   private getCacheKey(sid: string, dirPath: string): string {
@@ -451,6 +454,10 @@ export class SftpController {
     const cacheKey = this.getCacheKey(sid, requested);
     const now = Date.now();
     const ticket = ++this.loadTicket;
+    // 新的目录请求作废上一轮的“后台补齐”状态与延迟全选动作。
+    this.hydrationPromise = null;
+    this.pendingSelectAll = null;
+    delete this.tableEl.dataset.hydrating;
     const cached = !force ? this.dirCache.get(cacheKey) : undefined;
 
     if (cached && (now - cached.timestamp < SftpController.CACHE_TTL_MS)) {
@@ -474,17 +481,34 @@ export class SftpController {
     this.tableEl.classList.add('loading');
     try {
       const needsResolve = requested === '~' || requested.startsWith('~/');
-      let resolvedDir = requested;
-      let list: SftpEntry[];
-      if (needsResolve) {
-        const res = await webApi.sftpListResolved(sid, requested, force);
-        resolvedDir = res.dir || '/';
-        list = res.entries;
-      } else {
-        list = await webApi.sftpList(sid, requested, force);
-      }
+      // 首屏只取第一页并立即绘制；小目录 hasMore=false 时这就是全部数据，大目录再从同一次
+      // 服务端快照缓存补齐完整列表（零远端往返、零重复 JSON 序列化）。
+      const page = await webApi.sftpListPage(sid, requested, {
+        offset: 0,
+        limit: SftpController.FIRST_PAGE_SIZE,
+        sort: this.sortField,
+        order: this.sortOrder,
+        showHidden: this.showHidden,
+        refresh: force,
+      });
       if (!this.listingCurrent(sid, ticket)) return 'idle';
-      this.cacheListing(sid, resolvedDir, list);
+      const resolvedDir = page.dir || requested;
+      const firstEntries = page.entries;
+      if (!page.hasMore) {
+        this.cacheListing(sid, resolvedDir, firstEntries);
+        this.currentDir = resolvedDir;
+        this.sessionDirMap.set(sid, this.currentDir);
+        this.pathInput.value = this.currentDir;
+        this.renderBreadcrumbs(this.currentDir);
+        this.haveListing = true;
+        this.showPathInput(false);
+        this.deps.onDirChange?.(this.currentDir);
+        this.listedNames = firstEntries.map((entry) => entry.name);
+        this.currentEntries = firstEntries.filter((e) => this.showHidden || !e.name.startsWith('.'));
+        this.showLoadedEntries(sid);
+        return 'shown';
+      }
+
       this.currentDir = resolvedDir;
       this.sessionDirMap.set(sid, this.currentDir);
       this.pathInput.value = this.currentDir;
@@ -492,10 +516,59 @@ export class SftpController {
       this.haveListing = true;
       this.showPathInput(false);
       this.deps.onDirChange?.(this.currentDir);
-      this.listedNames = list.map((entry) => entry.name);
-      this.currentEntries = list.filter((e) => this.showHidden || !e.name.startsWith('.'));
+      this.listedNames = firstEntries.map((entry) => entry.name);
+      this.currentEntries = firstEntries.filter((e) => this.showHidden || !e.name.startsWith('.'));
       this.showLoadedEntries(sid);
-      return 'shown';
+      // 让浏览器在后台补齐前就把首屏画出来：loading 状态在此结束，后续补齐不阻塞首屏。
+      this.tableEl.classList.remove('loading');
+      this.tableEl.dataset.hydrating = '1';
+      let resolveHydration!: () => void;
+      const hydration = new Promise<void>((resolve) => {
+        resolveHydration = resolve;
+      });
+      this.hydrationPromise = hydration;
+
+      let fullResolved = resolvedDir;
+      let fullList: SftpEntry[];
+      try {
+        try {
+          if (needsResolve) {
+            const res = await webApi.sftpListResolved(sid, requested, false);
+            fullResolved = res.dir || fullResolved;
+            fullList = res.entries;
+          } else {
+            fullList = await webApi.sftpList(sid, requested, false);
+          }
+        } catch (err) {
+          if (!this.listingCurrent(sid, ticket)) return 'idle';
+          this.pendingSelectAll = null;
+          this.updateBatchBar();
+          const message = err instanceof Error ? err.message : 'SFTP 读取失败';
+          this.deps.toast(`完整目录加载失败：${message}`, 'error');
+          return 'shown';
+        }
+        if (!this.listingCurrent(sid, ticket)) return 'idle';
+        this.cacheListing(sid, fullResolved, fullList);
+        this.currentDir = fullResolved;
+        this.sessionDirMap.set(sid, this.currentDir);
+        this.pathInput.value = this.currentDir;
+        this.renderBreadcrumbs(this.currentDir);
+        this.deps.onDirChange?.(this.currentDir);
+        this.listedNames = fullList.map((entry) => entry.name);
+        this.currentEntries = fullList.filter((e) => this.showHidden || !e.name.startsWith('.'));
+        // 补齐时保持用户当前滚动位置，不把正在浏览的列表弹回顶部。
+        this.showLoadedEntries(sid, true);
+        if (this.pendingSelectAll !== null) {
+          const wantSelectAll = this.pendingSelectAll;
+          this.pendingSelectAll = null;
+          this.applySelectAll(wantSelectAll);
+        }
+        return 'shown';
+      } finally {
+        resolveHydration();
+        if (this.hydrationPromise === hydration) this.hydrationPromise = null;
+        if (this.listingCurrent(sid, ticket)) delete this.tableEl.dataset.hydrating;
+      }
     } catch (err) {
       if (!this.listingCurrent(sid, ticket)) return 'idle';
       if (failure === 'defer') return 'failed';
@@ -664,6 +737,15 @@ export class SftpController {
     }
     this.updateSortIndicators();
     this.renderEntries(sorted, resetScroll);
+  }
+
+  private applySelectAll(checked: boolean): void {
+    if (checked) {
+      for (const e of this.visibleEntries()) this.selectedPaths.add(e.path);
+    } else {
+      this.selectedPaths.clear();
+    }
+    this.applyFilter(false, true);
   }
 
   private updateBatchBar(): void {
@@ -1171,6 +1253,8 @@ export class SftpController {
   }
 
   private async uploadPreparedFiles(entries: Array<{ file: File; relativePath?: string }>): Promise<void> {
+    // 大目录首屏补齐期间上传先等同一次完整列表，避免冲突检测漏掉首屏之外的同名文件。
+    if (this.hydrationPromise) await this.hydrationPromise;
     const sid = this.deps.getActiveSshId();
     if (!sid || !entries.length) return;
     const dir = this.currentDir;
@@ -1829,12 +1913,13 @@ export class SftpController {
     this.archiveCurrentBtn?.addEventListener('click', () => void this.triggerArchiveDownload(this.currentDir, true));
     this.archiveFastBtn?.addEventListener('click', () => void this.triggerArchiveDownload(this.currentDir, false));
     this.selectAllEl?.addEventListener('change', () => {
-      if (this.selectAllEl?.checked) {
-        for (const e of this.visibleEntries()) this.selectedPaths.add(e.path);
-      } else {
-        this.selectedPaths.clear();
+      const checked = Boolean(this.selectAllEl?.checked);
+      if (this.hydrationPromise) {
+        // 完整列表尚未到齐：记录意图，待补齐完成后对全量可见项执行，不误选成首屏 200 项。
+        this.pendingSelectAll = checked;
+        return;
       }
-      this.applyFilter(false, true);
+      this.applySelectAll(checked);
     });
     document.getElementById('sftp-batch-targz')?.addEventListener('click', () => void this.downloadSelectedItems(true));
     document.getElementById('sftp-batch-tar')?.addEventListener('click', () => void this.downloadSelectedItems(false));

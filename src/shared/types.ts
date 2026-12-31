@@ -81,6 +81,16 @@ export interface SftpEntry {
   permissions: string;
 }
 
+export interface SftpListPage {
+  dir: string;
+  path: string;
+  total: number;
+  returned: number;
+  offset: number;
+  hasMore: boolean;
+  entries: SftpEntry[];
+}
+
 export interface TransferTask {
   id: string;
   sessionId: string;

@@ -35,7 +35,7 @@ use crate::paths::resolve_data_dir;
 use crate::runtime::{self, remove_runtime, write_runtime};
 use crate::sftp::{
     self, abort_staged_upload, chmod, finalize_staged_upload, list_dir_resolved, mkdir,
-    open_staged_upload, page_list_entries, read_text_limited, remove_path, rename,
+    open_staged_upload, read_text_limited, remove_path, rename,
     write_staged_chunk, write_stream_with_options, WebListQuery,
 };
 use crate::ssh::resolve_targets;
@@ -1234,17 +1234,17 @@ async fn sftp_list(_auth: Authed, State(state): State<AppState>, IdPath(id): IdP
                     list_dir_resolved(session, &list_path).map_err(|err| err.to_string())
                 })?;
                 let shared = cache_task.insert(&host_task, &path_task, &resolved, entries);
-                Ok((resolved, shared))
+                Ok(shared)
             })
             .await
         }
     };
     match listed {
-        Ok((resolved, entries)) => {
+        Ok(snapshot) => {
             if paged {
-                let page = page_list_entries(&resolved, entries.as_slice(), &page_query);
+                let page = snapshot.page(&page_query);
                 json_ok(json!({
-                    "dir": resolved,
+                    "dir": snapshot.resolved.as_str(),
                     "path": page.path,
                     "total": page.total,
                     "returned": page.returned,
@@ -1253,9 +1253,9 @@ async fn sftp_list(_auth: Authed, State(state): State<AppState>, IdPath(id): IdP
                     "entries": page.entries,
                 }))
             } else if include_dir {
-                json_ok(json!({ "dir": resolved, "entries": entries.as_ref() }))
+                json_bytes_ok(snapshot.full_with_dir_api_json())
             } else {
-                json_ok(json!(entries.as_ref()))
+                json_bytes_ok(snapshot.full_api_json())
             }
         }
         Err(err) => json_err(StatusCode::BAD_REQUEST, err),
@@ -2069,6 +2069,14 @@ fn catalog_stamp(dir: &Path, files: &[(&str, &str)]) -> Vec<String> {
 
 fn json_ok(data: Value) -> Response {
     Json(json!({"ok": true, "data": data})).into_response()
+}
+
+fn json_bytes_ok(body: bytes::Bytes) -> Response {
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(axum::http::header::CONTENT_TYPE, "application/json")
+        .body(Body::from(body))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
 fn json_err(status: StatusCode, message: impl Into<String>) -> Response {

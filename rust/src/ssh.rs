@@ -526,6 +526,84 @@ fn exec_bounded(sess: &Session, command: &str) -> Result<ExecResult, SshError> {
 }
 
 /// 截断过长输出时保留前 25% 头部与后 75% 尾部（保留最关键的末尾报错堆栈与摘要）。
+/// 以原始字节读取 exec 输出，供目录流式枚举等需要保留 NUL 分隔与任意 UTF-8 字节的场景使用。
+/// 走与普通 exec 相同的非阻塞双流排空与总时限，但不在热路径做 String 转换。
+fn drain_nonblocking_available(
+    reader: &mut impl Read,
+    out: &mut Vec<u8>,
+    chunk: &mut [u8],
+    max_bytes: usize,
+) -> Result<bool, std::io::Error> {
+    let mut got = false;
+    loop {
+        match reader.read(chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                got = true;
+                out.extend_from_slice(&chunk[..n]);
+                if out.len() > max_bytes {
+                    return Err(std::io::Error::other("目录枚举输出超过大小上限"));
+                }
+            }
+            Err(err) if is_retry_io(&err) => break,
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(got)
+}
+
+/// 读取 exec 的原始字节输出：只用于目录枚举等二进制/大输出场景。
+/// 每次唤醒尽量把 SSH 窗口内可读数据一次排空，减少非阻塞轮询的休眠次数。
+pub(crate) fn exec_command_bytes(
+    sess: &Session,
+    command: &str,
+    max_bytes: usize,
+) -> Result<(i32, Vec<u8>, String), SshError> {
+    let was_blocking = sess.is_blocking();
+    let result = (|| -> Result<(i32, Vec<u8>, String), SshError> {
+        let timeout = match sess.timeout() {
+            0 => 30_000,
+            ms => ms,
+        };
+        let deadline = std::time::Instant::now() + Duration::from_millis(u64::from(timeout));
+        sess.set_blocking(true);
+        let mut channel = sess.channel_session()?;
+        channel.exec(command)?;
+        sess.set_blocking(false);
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let mut chunk = vec![0u8; 64 * 1024];
+        let mut err_channel = channel.stderr();
+        let drain_res: Result<(), std::io::Error> = loop {
+            if std::time::Instant::now() >= deadline {
+                break Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "目录枚举命令执行超时 (timeout)",
+                ));
+            }
+            let got_out = drain_nonblocking_available(&mut channel, &mut stdout, &mut chunk, max_bytes)?;
+            let got_err =
+                drain_nonblocking_available(&mut err_channel, &mut stderr, &mut chunk, 1024 * 1024)?;
+            if got_out || got_err {
+                continue;
+            }
+            if channel.eof() {
+                break Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        sess.set_blocking(true);
+        if let Err(err) = drain_res {
+            return Err(err.into());
+        }
+        channel.wait_close()?;
+        let exit_code = channel.exit_status()?;
+        Ok((exit_code, stdout, String::from_utf8_lossy(&stderr).into_owned()))
+    })();
+    sess.set_blocking(was_blocking);
+    result
+}
+
 pub fn truncate_output(text: String, max_chars: usize) -> (String, bool) {
     let total = text.chars().count();
     if total <= max_chars {

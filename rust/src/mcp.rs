@@ -13,8 +13,8 @@ use crate::paths::resolve_data_dir;
 use crate::redact::{redact_json_value, redact_secrets};
 use crate::runtime::MCP_PROTOCOL;
 use crate::sftp::{
-    filter_list_entries, list_dir_resolved, mkdir, patch_text, read_text_range, sha256_hex,
-    slice_text_lines, write_text, DirListCache, ListQuery, SftpError,
+    list_dir_resolved, mkdir, patch_text, read_text_range, sha256_hex, slice_text_lines, write_text,
+    DirListCache, ListQuery, SftpError,
 };
 use crate::ssh::{connect_chain, resolve_targets, HostProfile, SshError, SshTarget};
 use crate::util::lock;
@@ -744,8 +744,8 @@ impl McpHandler {
             .last()
             .map(|target| target.id.clone())
             .ok_or("跳板机链为空")?;
-        let entries = if let Some((_resolved, entries)) = self.dir_cache.get(&host_id, &path) {
-            entries
+        let snapshot = if let Some(snapshot) = self.dir_cache.get(&host_id, &path) {
+            snapshot
         } else {
             let target = path.clone();
             let ((resolved, entries), _) = self.with_host_ssh(host, true, move |session| {
@@ -754,7 +754,7 @@ impl McpHandler {
             })?;
             self.dir_cache.insert(&host_id, &path, &resolved, entries)
         };
-        let page = filter_list_entries(&path, entries.as_slice(), &query);
+        let page = snapshot.filter_page(&query);
         Ok(tool_text(serde_json::to_string_pretty(&page).unwrap_or_default(), false))
     }
 
